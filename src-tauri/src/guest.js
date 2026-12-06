@@ -158,6 +158,12 @@
       paused = true;
     }
     const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
+    let trackUrl = location.href;
+    try {
+      const mp = document.querySelector('#movie_player');
+      const vid = mp && typeof mp.getVideoData === 'function' ? mp.getVideoData().video_id : '';
+      if (vid) trackUrl = `https://www.youtube.com/watch?v=${vid}`;
+    } catch {}
     send({
       type: 'track',
       track: {
@@ -165,6 +171,7 @@
         artist: info.artist || '',
         album: info.album || '',
         art,
+        url: trackUrl,
         time: curTime,
         duration: dur,
         paused,

@@ -4,6 +4,7 @@ mod lyrics;
 mod speech;
 mod transcribe;
 mod whisper_vulkan;
+mod yt_audio;
 
 use discord::{DiscordConfig, DiscordRpc, Presence};
 use link::LinkHub;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use tauri::{
     LogicalPosition, LogicalSize, Manager, State, WebviewBuilder, WebviewUrl, WindowBuilder,
 };
-use transcribe::{TranscribeRequest, TranscribeResponse, Transcriber};
+use transcribe::{TranscribeRequest, TranscribeResponse, TranscribeUrlRequest, Transcriber};
 
 const GUEST_TEMPLATE: &str = include_str!("guest.js");
 
@@ -175,6 +176,15 @@ async fn transcribe_audio(
 }
 
 #[tauri::command]
+async fn transcribe_url(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    payload: TranscribeUrlRequest,
+) -> Result<TranscribeResponse, String> {
+    Ok(state.transcriber.transcribe_url(app, payload).await)
+}
+
+#[tauri::command]
 fn web_open(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -313,6 +323,7 @@ pub fn run() {
             lyrics_get,
             lyrics_translate,
             transcribe_audio,
+            transcribe_url,
             web_open,
             web_bounds,
             web_back,

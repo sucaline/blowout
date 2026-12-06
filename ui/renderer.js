@@ -729,18 +729,26 @@ window.boost.onPcm((chunk) => {
 
 window.boost.onTranscribeProgress((p) => {
   if (!p || (!transcribingFile && !liveTranscribing)) return;
-  if (p.status === 'chunk' && Array.isArray(p.lines) && p.lines.length && transcribingFile) {
-    // Stream transcribed lines onto screen as each 30s segment completes!
-    if (!lyrics || !lyrics.timed) {
-      renderLyricsList(p.lines, true);
-    } else {
-      for (const line of p.lines) {
-        const el = makeLyricElement(line, true);
-        lyrics.lines.push(line);
-        lyrics.els.push(el);
-        box.appendChild(el);
+  if (p.status === 'chunk' && transcribingFile) {
+    if (Array.isArray(p.lines) && p.lines.length) {
+      if (!lyrics || !lyrics.timed) {
+        renderLyricsList(p.lines, true);
+      } else {
+        for (const line of p.lines) {
+          const el = makeLyricElement(line, true);
+          lyrics.lines.push(line);
+          lyrics.els.push(el);
+          box.appendChild(el);
+        }
       }
     }
+    if (typeof p.doneSec === 'number' && typeof p.totalSec === 'number' && p.totalSec > 0) {
+      const via = p.backend ? ` (${p.backend})` : '';
+      showStatus(`Transcribing ${fmt(p.doneSec)} / ${fmt(p.totalSec)}${via}…`);
+    }
+  } else if (p.status === 'stage' && p.text && transcribingFile) {
+    if (!lyrics) lyricsNote(p.text);
+    showStatus(p.text);
   } else if (p.status === 'progress' && typeof p.progress === 'number') {
     const label = `${p.label || 'Downloading Whisper model'}… ${p.progress}%`;
     if (!lyrics) lyricsNote(label);
@@ -749,6 +757,66 @@ window.boost.onTranscribeProgress((p) => {
     lyricsNote('Transcribing vocals locally…');
   }
 });
+
+async function transcribeYouTubeTrack() {
+  if (!track) return;
+  const mine = track.key;
+  const model = whisperModel();
+  const device = whisperDevice();
+  const cacheKey = `${mine}\n${model}`;
+  if (transcriptCache.has(cacheKey)) {
+    renderLyricsList(transcriptCache.get(cacheKey), true);
+    showStatus('Loaded cached local transcript.');
+    return;
+  }
+
+  transcribingFile = true;
+  updateTranscribeBtn();
+  lyricsNote('Fetching YouTube audio…');
+  try {
+    const res = await window.boost.transcribeUrl({
+      url: track.url || (source === 'web' ? view.getURL() : ''),
+      art: track.art || '',
+      title: track.title || '',
+      artist: track.artist || '',
+      model,
+      device,
+    });
+    if (!track || track.key !== mine) return;
+    if (res && res.error) {
+      if (res.error === 'Cancelled') return;
+      showStatus(`${res.error} — falling back to live capture.`);
+      transcribingFile = false;
+      updateTranscribeBtn();
+      startLiveCapture();
+      return;
+    }
+    const lines = (res && res.lines) || [];
+    if (!lines.length) {
+      lyricsNote('No vocals detected in this track.', true);
+      return;
+    }
+    transcriptCache.set(cacheKey, lines);
+    renderLyricsList(lines, true);
+    const via = res && res.backend ? ` (${res.backend})` : '';
+    showStatus(`Transcribed full song (${lines.length} lines${via}).`);
+  } finally {
+    transcribingFile = false;
+    updateTranscribeBtn();
+  }
+}
+
+function startLiveCapture() {
+  if (!track || (source !== 'web' && source !== 'chrome')) return;
+  liveTranscribing = true;
+  liveTarget = source;
+  liveTrackKey = track.key;
+  liveQueue = [];
+  liveAnnounced = false;
+  updateTranscribeBtn();
+  lyricsNote('Listening to clean audio and transcribing locally…');
+  window.boost.setCapture(true, source);
+}
 
 function startTranscribe() {
   if (!track) return;
@@ -760,14 +828,12 @@ function startTranscribe() {
   if (source === 'file') {
     transcribeLocalFile();
   } else if (source === 'web' || source === 'chrome') {
-    liveTranscribing = true;
-    liveTarget = source;
-    liveTrackKey = track.key;
-    liveQueue = [];
-    liveAnnounced = false;
-    updateTranscribeBtn();
-    lyricsNote('Listening to clean audio and transcribing locally…');
-    window.boost.setCapture(true, source);
+    const isYouTube = /(youtube\.com|youtu\.be)/i.test(`${track.host || ''} ${track.url || ''}`);
+    if (isYouTube && window.boost.transcribeUrl) {
+      transcribeYouTubeTrack();
+    } else {
+      startLiveCapture();
+    }
   }
 }
 

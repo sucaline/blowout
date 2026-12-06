@@ -3,11 +3,13 @@
 // DLL auto-discovery, Vulkan GPU fallback for AMD/Intel, and fast SIMD CPU fallback).
 use crate::speech;
 use crate::whisper_vulkan::{has_vulkan_runtime, VulkanWhisperEngine};
+use crate::yt_audio;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
@@ -22,6 +24,22 @@ pub struct TranscribeRequest {
     pub device: String,
     #[serde(rename = "offsetSec", default)]
     pub offset_sec: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TranscribeUrlRequest {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub art: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_device")]
+    pub device: String,
 }
 
 fn default_model() -> String {
@@ -171,24 +189,29 @@ struct ResidentWhisper {
 
 pub struct Transcriber {
     cache_dir: PathBuf,
+    tools_dir: PathBuf,
     http: reqwest::Client,
     loaded: Arc<Mutex<Option<ResidentWhisper>>>,
     vulkan: Arc<VulkanWhisperEngine>,
+    job_seq: AtomicU64,
 }
 
 impl Transcriber {
     pub fn new(app_data_dir: PathBuf) -> Arc<Self> {
         let http = reqwest::Client::builder()
-            .user_agent("BLOWOUT/2.0")
+            .user_agent("BLOWOUT/2.2")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let cache_dir = app_data_dir.join("whisper-models");
+        let tools_dir = app_data_dir.join("tools");
         let vulkan = Arc::new(VulkanWhisperEngine::new(&cache_dir));
         Arc::new(Self {
             cache_dir,
+            tools_dir,
             http,
             loaded: Arc::new(Mutex::new(None)),
             vulkan,
+            job_seq: AtomicU64::new(0),
         })
     }
 
@@ -277,6 +300,155 @@ impl Transcriber {
                 error: Some(err),
             },
         }
+    }
+
+    pub async fn transcribe_url(
+        &self,
+        app: AppHandle,
+        req: TranscribeUrlRequest,
+    ) -> TranscribeResponse {
+        let job_id = self.job_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        match self.transcribe_url_inner(&app, &req, job_id).await {
+            Ok(resp) => resp,
+            Err(err) => TranscribeResponse {
+                lines: Vec::new(),
+                model: req.model,
+                backend: "CPU".to_string(),
+                error: Some(err),
+            },
+        }
+    }
+
+    async fn transcribe_url_inner(
+        &self,
+        app: &AppHandle,
+        req: &TranscribeUrlRequest,
+        job_id: u64,
+    ) -> Result<TranscribeResponse, String> {
+        let target = if let Some(id) = yt_audio::extract_video_id(&req.url) {
+            format!("https://www.youtube.com/watch?v={id}")
+        } else if let Some(id) = yt_audio::extract_video_id(&req.art) {
+            format!("https://www.youtube.com/watch?v={id}")
+        } else {
+            let query = format!("{} {}", req.artist.trim(), req.title.trim())
+                .trim()
+                .to_string();
+            if query.is_empty() {
+                return Err("No YouTube URL or song title available".to_string());
+            }
+            format!("ytsearch1:{query}")
+        };
+
+        let spec = model_spec(&req.model);
+        let weights = self.resolve_model(&spec, app).await?;
+        let (pcm, samples_i16) =
+            yt_audio::fetch_youtube_pcm16k(&self.tools_dir, &self.http, app, &target).await?;
+
+        if self.job_seq.load(Ordering::SeqCst) != job_id {
+            return Err("Cancelled".to_string());
+        }
+
+        let pref = req.device.to_lowercase();
+        let use_vulkan = pref == "vulkan" && has_vulkan_runtime();
+        let has_cuda = cuda_runtime_available();
+        let use_gpu = match pref.as_str() {
+            "cpu" => false,
+            "cuda" => {
+                if !has_cuda {
+                    return Err(
+                        "CUDA 13 runtime DLLs were not found. Switch hardware to Auto or CPU."
+                            .to_string(),
+                    );
+                }
+                true
+            }
+            "vulkan" => false,
+            _ => has_cuda,
+        };
+        let backend_label = if use_vulkan {
+            "Vulkan"
+        } else if use_gpu {
+            "CUDA"
+        } else {
+            "CPU"
+        }
+        .to_string();
+
+        let total_sec = pcm.len() as f64 / 16_000.0;
+        let first_chunk = 16_000 * 12;
+        let step_chunk = 16_000 * 30;
+        let mut all_lines: Vec<TranscribeLine> = Vec::new();
+        let mut pos = 0usize;
+
+        while pos < pcm.len() {
+            if self.job_seq.load(Ordering::SeqCst) != job_id {
+                return Err("Cancelled".to_string());
+            }
+            let step = if pos == 0 { first_chunk } else { step_chunk };
+            let end = (pos + step).min(pcm.len());
+            let offset_sec = pos as f64 / 16_000.0;
+            let slice_f32 = pcm[pos..end].to_vec();
+            let slice_i16 = &samples_i16[pos..end];
+            pos = end;
+
+            let stats = speech::analyze(slice_i16);
+            if stats.has_speech() {
+                let raw_lines = if use_vulkan {
+                    let (lines, _) = self
+                        .vulkan
+                        .transcribe_with_weights(
+                            &self.http,
+                            app,
+                            slice_f32,
+                            &weights,
+                            offset_sec,
+                            true,
+                        )
+                        .await?;
+                    lines
+                } else {
+                    let loaded = Arc::clone(&self.loaded);
+                    let w = weights.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        run_whisper_clide(&loaded, &w, &slice_f32, offset_sec, use_gpu)
+                    })
+                    .await
+                    .map_err(|e| format!("Transcription worker failed: {e}"))??
+                };
+                let filtered = filter_lines(raw_lines, stats.speech);
+                if !filtered.is_empty() {
+                    let _ = app.emit(
+                        "transcribe:progress",
+                        json!({
+                            "status": "chunk",
+                            "lines": filtered,
+                            "doneSec": (pos as f64 / 16_000.0).min(total_sec),
+                            "totalSec": total_sec,
+                            "backend": backend_label
+                        }),
+                    );
+                    all_lines.extend(filtered);
+                } else {
+                    let _ = app.emit(
+                        "transcribe:progress",
+                        json!({
+                            "status": "chunk",
+                            "lines": [],
+                            "doneSec": (pos as f64 / 16_000.0).min(total_sec),
+                            "totalSec": total_sec,
+                            "backend": backend_label
+                        }),
+                    );
+                }
+            }
+        }
+
+        Ok(TranscribeResponse {
+            lines: all_lines,
+            model: spec.id.to_string(),
+            backend: backend_label,
+            error: None,
+        })
     }
 
     async fn transcribe_inner(

@@ -265,9 +265,19 @@
     transcribe: (payload) => invoke('transcribe_audio', {
       payload: {
         pcm: bytesToBase64(payload.pcm),
-        model: payload.model || 'tiny',
+        model: payload.model || 'base',
         device: payload.device || 'auto',
         offsetSec: payload.offsetSec || 0,
+      },
+    }).catch((err) => ({ error: String(err) })),
+    transcribeUrl: (payload) => invoke('transcribe_url', {
+      payload: {
+        url: payload.url || '',
+        art: payload.art || '',
+        title: payload.title || '',
+        artist: payload.artist || '',
+        model: payload.model || 'base',
+        device: payload.device || 'auto',
       },
     }).catch((err) => ({ error: String(err) })),
     onTranscribeProgress: (cb) => { listen('transcribe:progress', (e) => cb(e.payload)); },
