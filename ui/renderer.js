@@ -132,12 +132,26 @@ function showStatus(text) {
   statusTimer = setTimeout(() => { el.hidden = true; }, 6000);
 }
 
+let seekLockUntil = 0;
+let seekLockTarget = 0;
+function capMap(map, max = 25) {
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
 // Returns true when this is a different song from the one before.
 function setTrack(info) {
   const key = `${info.title}\n${info.artist}`;
   const fresh = !track || track.key !== key;
+  if (!fresh && performance.now() < seekLockUntil && typeof info.time === 'number') {
+    if (Math.abs(info.time - seekLockTarget) > 2.0) {
+      info = { ...info, time: track.time, at: track.at };
+    } else {
+      seekLockUntil = 0;
+    }
+  }
   track = { ...info, key };
   if (!fresh) return false;
+  seekLockUntil = 0;
 
   $('now-title').textContent = info.title;
   $('now-artist').textContent = info.artist;
@@ -169,7 +183,7 @@ function position() {
   const dur = track.duration || 0;
   if (track.paused) return dur > 0 ? Math.min(dur, Math.max(0, track.time)) : Math.max(0, track.time);
   const effRate = params.speed && params.speed !== 1 ? params.speed : (track.rate || 1);
-  const ageSec = Math.max(0, Math.min(1.5, (performance.now() - track.at) / 1000));
+  const ageSec = Math.max(0, Math.min(8.0, (performance.now() - track.at) / 1000));
   const est = Math.max(0, track.time + ageSec * effRate);
   return dur > 0 ? Math.min(dur, est) : est;
 }
@@ -186,7 +200,11 @@ function control(action, time) {
     return;
   }
   window.boost.control(action, time, source);
-  if (action === 'seek' && track) Object.assign(track, { time, at: performance.now() });
+  if (action === 'seek' && track) {
+    seekLockTarget = time;
+    seekLockUntil = performance.now() + 550;
+    Object.assign(track, { time, at: performance.now() });
+  }
 }
 
 const MUSIC_SITES = /^(music\.youtube\.com|open\.spotify\.com)$/;
@@ -489,7 +507,7 @@ function updateActiveWords(el, frac) {
   }
 }
 
-function renderLyricsList(lines, timed) {
+function renderLyricsList(lines, timed, skipTranslate = false) {
   const els = lines.map((line) => makeLyricElement(line, timed));
   lyrics = { timed, lines, els };
   active = -1;
@@ -497,7 +515,7 @@ function renderLyricsList(lines, timed) {
   box.classList.toggle('untimed', !timed);
   box.scrollTop = 0;
   $('sync-row').hidden = !timed;
-  if (translating) loadTranslation();
+  if (translating && !skipTranslate) loadTranslation();
 }
 
 const lyricsCache = new Map();
@@ -558,6 +576,7 @@ async function loadLyrics() {
   const timed = Boolean(hit.synced && hit.synced.length);
   const lines = timed ? hit.synced : hit.plain.split('\n').map((text) => ({ t: 0, text }));
   lyricsCache.set(mine, { lines, timed });
+  capMap(lyricsCache, 25);
   onlineLyrics = { lines, timed };
   showingTranscript = false;
   updateTranscribeBtn();
@@ -693,7 +712,7 @@ async function transcribeLocalFile(forceFresh = false) {
       if (chunkLines.length) {
         if (!allLines.length) {
           allLines.push(...chunkLines);
-          renderLyricsList(allLines, true);
+          renderLyricsList(allLines, true, true);
         } else {
           for (const line of chunkLines) {
             allLines.push(line);
@@ -714,7 +733,9 @@ async function transcribeLocalFile(forceFresh = false) {
       return;
     }
     transcriptCache.set(cacheKey, allLines);
+    capMap(transcriptCache, 25);
     showingTranscript = true;
+    renderLyricsList(allLines, true);
     const via = backend ? ` (${backend})` : '';
     showStatus(`Transcribed ${allLines.length} lines locally${via}.`);
   } catch (err) {
@@ -784,7 +805,7 @@ window.boost.onTranscribeProgress((p) => {
   if (p.status === 'chunk' && transcribingFile) {
     if (Array.isArray(p.lines) && p.lines.length) {
       if (!lyrics || !lyrics.timed) {
-        renderLyricsList(p.lines, true);
+        renderLyricsList(p.lines, true, true);
       } else {
         for (const line of p.lines) {
           const el = makeLyricElement(line, true);
@@ -854,6 +875,7 @@ async function transcribeYouTubeTrack(forceFresh = false) {
       return;
     }
     transcriptCache.set(cacheKey, lines);
+    capMap(transcriptCache, 25);
     showingTranscript = true;
     renderLyricsList(lines, true);
     const via = [res && res.model, res && res.backend].filter(Boolean).join(' · ');
@@ -959,18 +981,19 @@ function renderTranslate() {
 }
 
 async function loadTranslation() {
-  if (!lyrics) return;
+  if (!lyrics || !lyrics.lines.length) return;
   const lang = langSelect.value;
-  const mine = `${track.key}\n${lang}`;
   const wanted = lyrics;
+  const firstTxt = (wanted.lines[0] && wanted.lines[0].text) || '';
+  const lastTxt = (wanted.lines[wanted.lines.length - 1] && wanted.lines[wanted.lines.length - 1].text) || '';
+  const mine = `${track.key}\n${lang}\n${wanted.lines.length}\n${firstTxt}\n${lastTxt}`;
   if (!translations.has(mine)) {
     // Stored as a promise so asking twice in a row sends one request, not two.
-    translations.set(mine, window.boost.translate(lyrics.lines.map((line) => line.text), lang).then((result) => {
-      if (!result) return null;
-      // Lyrics already in that language come back unchanged; don't print them twice.
-      const same = result.from && result.from.split('-')[0] === lang.split('-')[0];
-      return same ? [] : result.lines;
+    translations.set(mine, window.boost.translate(wanted.lines.map((line) => line.text), lang).then((result) => {
+      if (!result || !Array.isArray(result.lines)) return null;
+      return result.lines;
     }));
+    capMap(translations, 25);
   }
   const lines = await translations.get(mine);
   if (!lines) {
@@ -978,11 +1001,14 @@ async function loadTranslation() {
     return showStatus("The translator isn't answering (it limits how often you can ask). Try again in a few minutes.");
   }
   if (lyrics !== wanted || !translating || langSelect.value !== lang) return;
-  if (!lines.length) showStatus(`These lyrics are already in ${langSelect.selectedOptions[0].textContent}.`);
+  let shownAny = false;
   wanted.els.forEach((el, i) => {
-    const text = lines[i] || '';
-    el.lastChild.textContent = text.toLowerCase() === wanted.lines[i].text.toLowerCase() ? '' : text;
+    const text = (lines[i] || '').trim();
+    const same = !text || text.toLowerCase() === (wanted.lines[i].text || '').trim().toLowerCase();
+    el.lastChild.textContent = same ? '' : text;
+    if (!same) shownAny = true;
   });
+  if (!shownAny) showStatus(`These lyrics are already in ${langSelect.selectedOptions[0].textContent}.`);
 }
 
 $('translate').addEventListener('click', () => {
@@ -1075,6 +1101,10 @@ let meterIdleFrames = 0;
 let displayBars = [];
 let lastRms = 0;
 function draw() {
+  if (document.hidden) {
+    requestAnimationFrame(draw);
+    return;
+  }
   const nowTs = performance.now();
   const age = nowTs - meterAt;
   const stale = age > 2200;

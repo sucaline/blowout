@@ -476,6 +476,7 @@ impl Transcriber {
 
         let lang = clean_language(&req.language)
             .or_else(|| infer_language_from_metadata(&req.title, &req.artist));
+        let speed_scale = whisper_speed_scale(&req.title);
         let lines = if use_vulkan {
             let (raw, _) = self
                 .vulkan
@@ -501,6 +502,7 @@ impl Transcriber {
                     &w,
                     &pcm,
                     0.0,
+                    speed_scale,
                     use_gpu,
                     lang.as_deref(),
                     Some(StreamHooks {
@@ -516,6 +518,8 @@ impl Transcriber {
             .await
             .map_err(|e| format!("Transcription worker failed: {e}"))??
         };
+
+        self.schedule_idle_unload(job_id);
 
         if self.job_seq.load(Ordering::SeqCst) != job_id {
             return Err("Cancelled".to_string());
@@ -609,12 +613,15 @@ impl Transcriber {
         let speech_dur = speech_stats.speech;
         let lang = clean_language(&req.language)
             .or_else(|| infer_language_from_metadata(&req.title, &req.artist));
+        let speed_scale = whisper_speed_scale(&req.title);
+        let my_seq = self.job_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let lines = tauri::async_runtime::spawn_blocking(move || {
             run_whisper_streaming(
                 &loaded,
                 &weights,
                 &pcm,
                 offset_sec,
+                speed_scale,
                 use_gpu,
                 lang.as_deref(),
                 None,
@@ -622,6 +629,8 @@ impl Transcriber {
         })
         .await
         .map_err(|e| format!("Transcription worker failed: {e}"))??;
+
+        self.schedule_idle_unload(my_seq);
 
         let filtered = dedupe_and_filter(lines, speech_dur);
         Ok(TranscribeResponse {
@@ -631,6 +640,73 @@ impl Transcriber {
             error: None,
         })
     }
+
+    /// Release Whisper's ~380 MB RAM + ~950 MB VRAM state after 30s of inactivity so BLOWOUT
+    /// returns to minimal idle memory while keeping back-to-back song switches instant.
+    fn schedule_idle_unload(&self, expected_seq: u64) {
+        let loaded = Arc::clone(&self.loaded);
+        let job_seq = Arc::clone(&self.job_seq);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if job_seq.load(Ordering::SeqCst) != expected_seq {
+                return;
+            }
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(mut guard) = loaded.try_lock() {
+                    if job_seq.load(Ordering::SeqCst) == expected_seq && guard.is_some() {
+                        *guard = None;
+                        trim_process_memory();
+                    }
+                }
+            })
+            .await;
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn trim_process_memory() {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            process: *mut std::ffi::c_void,
+            min: usize,
+            max: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_process_memory() {}
+
+/// Detect slowed/daycore uploads from title so Whisper hears vocals near normal human pitch/speed
+/// (resampling 1.25x before Whisper and scaling output timestamps back by 1.25x).
+fn whisper_speed_scale(title: &str) -> f64 {
+    let lower = title.to_lowercase();
+    if lower.contains("slowed") || lower.contains("daycore") {
+        1.25
+    } else {
+        1.0
+    }
+}
+
+fn resample_speed(audio: &[f32], speed: f64) -> Vec<f32> {
+    if audio.len() < 4 || (speed - 1.0).abs() < 0.01 {
+        return audio.to_vec();
+    }
+    let out_len = ((audio.len() as f64) / speed).max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * speed;
+        let idx = (pos as usize).min(audio.len() - 1);
+        let next = (idx + 1).min(audio.len() - 1);
+        let frac = (pos - idx as f64) as f32;
+        out.push(audio[idx] * (1.0 - frac) + audio[next] * frac);
+    }
+    out
 }
 
 struct StreamHooks {
@@ -699,6 +775,7 @@ fn run_whisper_streaming(
     weights: &Path,
     audio: &[f32],
     offset_sec: f64,
+    speed_scale: f64,
     use_gpu: bool,
     language: Option<&str>,
     hooks: Option<StreamHooks>,
@@ -708,6 +785,14 @@ fn run_whisper_streaming(
 
     let Some(resident) = guard.as_mut() else {
         return Err("Whisper model is not loaded".to_string());
+    };
+
+    let resampled_buf;
+    let decode_audio: &[f32] = if (speed_scale - 1.0).abs() >= 0.01 {
+        resampled_buf = resample_speed(audio, speed_scale);
+        &resampled_buf
+    } else {
+        audio
     };
 
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -720,7 +805,7 @@ fn run_whisper_streaming(
     // Keep strictly deterministic T=0.0: escalating temperature to 0.6-1.0 on sung/noisy audio
     // causes random multilingual token salad and 5x slower decoding.
     params.set_temperature_inc(0.0);
-    if let Some(ctx_frames) = audio_context_for(audio.len()) {
+    if let Some(ctx_frames) = audio_context_for(decode_audio.len()) {
         params.set_audio_ctx(ctx_frames);
     }
     params.set_suppress_blank(true);
@@ -763,7 +848,8 @@ fn run_whisper_streaming(
         let mut repeat_count = 0usize;
         params.set_segment_callback_safe_lossy(move |seg: whisper_rs::SegmentCallbackData| {
             let text = clean_lyric_line(&seg.text);
-            let done_sec = ((offset_sec + seg.end_timestamp as f64 / 100.0).min(total_sec)
+            let done_sec = ((offset_sec + (seg.end_timestamp as f64 / 100.0) * speed_scale)
+                .min(total_sec)
                 * 10.0)
                 .round()
                 / 10.0;
@@ -790,7 +876,9 @@ fn run_whisper_streaming(
                 last_norm = norm;
                 repeat_count = 0;
             }
-            let t = ((offset_sec + seg.start_timestamp as f64 / 100.0) * 100.0).round() / 100.0;
+            let t = ((offset_sec + (seg.start_timestamp as f64 / 100.0) * speed_scale) * 100.0)
+                .round()
+                / 100.0;
             let _ = emit_app.emit(
                 "transcribe:progress",
                 json!({
@@ -804,7 +892,7 @@ fn run_whisper_streaming(
         });
     }
 
-    let full_res = resident.state.full(params, audio);
+    let full_res = resident.state.full(params, decode_audio);
     let was_aborted = abort_ctx.as_ref().map(|a| a.is_aborted()).unwrap_or(false);
     drop(abort_ctx);
     if let Err(err) = full_res {
@@ -828,7 +916,9 @@ fn run_whisper_streaming(
         if text.is_empty() {
             continue;
         }
-        let t = ((offset_sec + seg.start_timestamp() as f64 / 100.0) * 100.0).round() / 100.0;
+        let t = ((offset_sec + (seg.start_timestamp() as f64 / 100.0) * speed_scale) * 100.0)
+            .round()
+            / 100.0;
         out.push(TranscribeLine { t, text });
     }
     Ok(dedupe_and_filter(out, speech_dur))
@@ -897,12 +987,12 @@ mod tests {
             .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.05)
             .collect();
         let t0 = std::time::Instant::now();
-        let res = run_whisper_streaming(&loaded, &clide_model, &audio, 0.0, use_gpu, None, None);
+        let res = run_whisper_streaming(&loaded, &clide_model, &audio, 0.0, 1.0, use_gpu, None, None);
         println!("Turbo cold load + decode: {} ms -> {:?}", t0.elapsed().as_millis(), res);
         assert!(res.is_ok(), "Run 1 failed: {res:?}");
 
         let t1 = std::time::Instant::now();
-        let res2 = run_whisper_streaming(&loaded, &clide_model, &audio, 3.0, use_gpu, Some("de"), None);
+        let res2 = run_whisper_streaming(&loaded, &clide_model, &audio, 3.0, 1.0, use_gpu, Some("de"), None);
         println!("Turbo warm decode (de): {} ms -> {:?}", t1.elapsed().as_millis(), res2);
         assert!(res2.is_ok(), "Run 2 failed: {res2:?}");
 

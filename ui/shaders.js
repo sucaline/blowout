@@ -180,20 +180,27 @@ void main() {
   }
 
   function createShaderBg(canvas) {
-    const gl = canvas.getContext('webgl', { antialias: false, depth: false, stencil: false, alpha: false, powerPreference: 'low-power' });
-    if (!gl) return { set() {}, setBass() {}, setPaused() {} };
-
+    let gl = null;
+    let vs = null;
+    let buf = null;
     const programs = {};
-    const vs = gl.createShader(gl.VERTEX_SHADER);
-    gl.shaderSource(vs, VERT);
-    gl.compileShader(vs);
 
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    function ensureGl() {
+      if (gl) return gl;
+      gl = canvas.getContext('webgl', { antialias: false, depth: false, stencil: false, alpha: false, powerPreference: 'low-power' });
+      if (!gl) return null;
+      vs = gl.createShader(gl.VERTEX_SHADER);
+      gl.shaderSource(vs, VERT);
+      gl.compileShader(vs);
+      buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      return gl;
+    }
 
     function getProgram(name) {
       if (programs[name]) return programs[name];
+      if (!ensureGl()) return null;
       const spec = MODES[name];
       if (!spec) return null;
       const fs = gl.createShader(gl.FRAGMENT_SHADER);

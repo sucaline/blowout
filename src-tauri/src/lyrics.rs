@@ -380,11 +380,18 @@ fn is_tempo_edit(title: &str) -> bool {
 
 fn tidy_title(title: &str) -> String {
     static CLUTTER_RE: OnceLock<Regex> = OnceLock::new();
+    static FEAT_RE: OnceLock<Regex> = OnceLock::new();
     let re = CLUTTER_RE.get_or_init(|| {
         Regex::new(r"(?i)\s*[(\[][^)\]]*\b(official|video|audio|lyrics?|visuali[sz]er|remaster(ed)?|hd|4k|mv|explicit|sped[\s-]*up|speed(ed)?[\s-]*up|slow(ed)?|nightcore|daycore|reverb(ed)?|pitched|8d|tiktok|[01]\.\d+x)\b[^)\]]*[)\]]").unwrap()
     });
-    let head = title.split(" | ").next().unwrap_or(title);
-    re.replace_all(head, "").split_whitespace().collect::<Vec<_>>().join(" ")
+    let feat = FEAT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*[(\[]\s*(?:ft\.?|feat\.?|featuring)\b[^)\]]*[)\]]").unwrap()
+    });
+    // Strip trailing pipe metadata such as " | Official Audio" or " || Slowed + Reverb"
+    let head = title.split('|').next().unwrap_or(title);
+    let step1 = re.replace_all(head, "");
+    let step2 = feat.replace_all(&step1, "");
+    step2.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn tidy_artist(artist: &str) -> String {

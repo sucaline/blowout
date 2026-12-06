@@ -298,7 +298,7 @@ pub fn run() {
             let ui_builder = WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
                 .background_color(tauri::window::Color(11, 12, 14, 255))
                 .disable_drag_drop_handler()
-                .additional_browser_args("--autoplay-policy=no-user-gesture-required")
+                .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-extensions --disable-component-update --disable-background-networking --disk-cache-size=10485760")
                 .auto_resize();
 
             win.add_child(

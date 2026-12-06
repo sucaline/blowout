@@ -120,32 +120,24 @@ pub fn is_repetitive_hallucination(text: &str) -> bool {
     if words.len() < 4 {
         return false;
     }
-    // Same word repeated 4+ times in a row (e.g. "you you you you", "लिवा लिवा लिवा लिवा")
-    let mut run = 1usize;
-    for i in 1..words.len() {
-        if words[i] == words[i - 1] {
-            run += 1;
-            if run >= 4 {
-                return true;
-            }
-        } else {
-            run = 1;
+    // Same 1..=4 word phrase repeated 4+ times in a row (e.g. "I'm not a man, I'm not a man...")
+    for n in 1..=4 {
+        if words.len() < n * 4 {
+            continue;
         }
-    }
-    // Same 2-word phrase repeated 4+ times (e.g. "ask me ask me ask me ask me")
-    if words.len() >= 8 {
-        let mut pair_run = 1usize;
-        let mut i = 2;
-        while i + 1 < words.len() {
-            if words[i] == words[i - 2] && words[i + 1] == words[i - 1] {
-                pair_run += 1;
-                if pair_run >= 4 {
+        let mut run = 1usize;
+        let mut i = n;
+        while i + n <= words.len() {
+            if words[i..i + n] == words[i - n..i] {
+                run += 1;
+                if run >= 4 {
                     return true;
                 }
+                i += n;
             } else {
-                pair_run = 1;
+                run = 1;
+                i += 1;
             }
-            i += 2;
         }
     }
     false

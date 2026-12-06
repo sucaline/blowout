@@ -149,18 +149,24 @@
       metaSwitchedAt = Date.now();
     }
     const el = playing();
-    const dur = el && Number.isFinite(el.duration) ? el.duration : 0;
-    let curTime = el ? el.currentTime : 0;
-    let paused = !el || el.paused;
+    const mp = document.querySelector('#movie_player');
+    const mpDur = mp && typeof mp.getDuration === 'function' ? Number(mp.getDuration()) : 0;
+    const mpTime = mp && typeof mp.getCurrentTime === 'function' ? Number(mp.getCurrentTime()) : NaN;
+    const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
+    const dur = Number.isFinite(mpDur) && mpDur > 0 ? mpDur : (el && Number.isFinite(el.duration) ? el.duration : 0);
+    let curTime = Number.isFinite(mpTime) && mpTime >= 0 && mpDur > 0 ? mpTime : (el ? el.currentTime : 0);
+    let paused = mpState === 1 ? false : (mpState === 2 || mpState === 0 ? true : (!el || el.paused));
     // Right after metadata changes, sites briefly keep the previous song's tail currentTime
-    if (Date.now() - metaSwitchedAt < 1200 && el && (el.readyState < 2 || el.seeking || (dur > 10 && curTime > dur - 2.5))) {
+    if (Date.now() - metaSwitchedAt < 1400 && (
+      (el && (el.readyState < 2 || el.seeking))
+      || (dur > 10 && curTime > dur - 3.0)
+    )) {
       curTime = 0;
       paused = true;
     }
     const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
     let trackUrl = location.href;
     try {
-      const mp = document.querySelector('#movie_player');
       const vid = mp && typeof mp.getVideoData === 'function' ? mp.getVideoData().video_id : '';
       if (vid) trackUrl = `https://www.youtube.com/watch?v=${vid}`;
     } catch {}
@@ -183,8 +189,11 @@
   }
 
   const playing = () => {
+    const mpVideo = document.querySelector('#movie_player video');
+    if (mpVideo && mpVideo.isConnected) return mpVideo;
     let fallback = null;
-    for (const el of hooked) {
+    for (const el of [...hooked]) {
+      if (!el.isConnected && el.paused && el.ended) { hooked.delete(el); continue; }
       if (!el.paused && !el.ended) return el;
       if (el.currentTime > 0) fallback = el;
     }
@@ -285,8 +294,16 @@
           if (action === 'next') { act('nexttrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
           else if (action === 'prev') { act('previoustrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
           else if (action === 'seek') {
-            if (!act('seekto', time) && el) el.currentTime = time;
+            const mp = document.querySelector('#movie_player');
+            if (mp && typeof mp.seekTo === 'function') {
+              try { mp.seekTo(time, true); } catch {}
+            } else if (el) {
+              el.currentTime = time;
+            } else {
+              act('seekto', time);
+            }
             setTimeout(reportTrack, 40);
+            setTimeout(reportTrack, 180);
           } else if (action === 'toggle' && el) {
             if (!act(el.paused ? 'play' : 'pause')) {
               if (el.paused) el.play().catch(() => {});
