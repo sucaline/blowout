@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 // ---------- settings (kept in this window's storage) ----------
-const OPT_DEFAULTS = { autonow: true, lyrics: true, calm: false, snow: false, top: false, login: false };
+const OPT_DEFAULTS = { autonow: true, lyrics: true, alwaysTranscribe: false, calm: false, snow: false, top: false, login: false };
 const opt = (name) => {
   const saved = localStorage.getItem('opt-' + name);
   return saved === null ? OPT_DEFAULTS[name] : saved === 'on';
@@ -148,6 +148,8 @@ function setTrack(info) {
   $('now-page').hidden = source !== 'web';
   $('loop').hidden = source !== 'file';
   $('now-next').disabled = source === 'file';
+  transcribeGen++;
+  transcribingFile = false;
   stopLiveTranscribe();
   updateNav();
   updateEngineStatus(false);
@@ -500,13 +502,23 @@ const lyricsCache = new Map();
 
 async function loadLyrics() {
   const mine = track.key;
+
+  // Option: skip online lookup and always transcribe locally
+  if (opt('alwaysTranscribe')) {
+    startTranscribe();
+    return;
+  }
+
   if (!opt('lyrics')) return lyricsNote('Lyrics are turned off in Settings.', true);
 
   // Instant hit if we already fetched lyrics for this song
   if (lyricsCache.has(mine)) {
     const cached = lyricsCache.get(mine);
     if (cached.instrumental) return lyricsNote('Instrumental. Just vibes.', true);
-    if (!cached.lines) return lyricsNote('No lyrics found for this one.', true);
+    if (!cached.lines) {
+      startTranscribe();
+      return;
+    }
     renderLyricsList(cached.lines, cached.timed);
     return;
   }
@@ -532,7 +544,8 @@ async function loadLyrics() {
   }
   if (!hit || (!hit.synced && !hit.plain)) {
     lyricsCache.set(mine, { lines: null });
-    return lyricsNote('No lyrics found for this one.', true);
+    startTranscribe();
+    return;
   }
 
   const timed = Boolean(hit.synced && hit.synced.length);
@@ -543,6 +556,7 @@ async function loadLyrics() {
 
 // ---------- Local Whisper Transcription ----------
 const transcriptCache = new Map();
+let transcribeGen = 0;
 let transcribingFile = false;
 let liveTranscribing = false;
 let liveTarget = null;
@@ -609,12 +623,13 @@ async function transcribeLocalFile() {
     return;
   }
 
+  const myGen = ++transcribeGen;
   transcribingFile = true;
   updateTranscribeBtn();
   lyricsNote('Decoding audio locally…');
   try {
     const pcm16 = await decodeFileTo16kInt16(currentFile);
-    if (!track || track.key !== mine) return;
+    if (myGen !== transcribeGen || !track || track.key !== mine) return;
 
     // Decode opening 8s first so lyrics pop in immediately, then stream in full 30s Whisper windows
     const FIRST_CHUNK = 16000 * 8;
@@ -625,7 +640,7 @@ async function transcribeLocalFile() {
 
     lyricsNote('Transcribing locally with Whisper…');
     for (let pos = 0; pos < pcm16.length;) {
-      if (!track || track.key !== mine) return;
+      if (myGen !== transcribeGen || !track || track.key !== mine) return;
       const step = pos === 0 ? FIRST_CHUNK : CHUNK_SAMPLES;
       const end = Math.min(pcm16.length, pos + step);
       const slice = pcm16.subarray(pos, end);
@@ -637,7 +652,7 @@ async function transcribeLocalFile() {
         device,
         offsetSec,
       });
-      if (!track || track.key !== mine) return;
+      if (myGen !== transcribeGen || !track || track.key !== mine) return;
       if (res && res.error) {
         lyricsNote(`Local transcription failed: ${res.error}`, true);
         return;
@@ -671,10 +686,12 @@ async function transcribeLocalFile() {
     const via = backend ? ` (${backend})` : '';
     showStatus(`Transcribed ${allLines.length} lines locally${via}.`);
   } catch (err) {
-    lyricsNote(`Couldn't decode audio: ${err.message || err}`, true);
+    if (myGen === transcribeGen) lyricsNote(`Couldn't decode audio: ${err.message || err}`, true);
   } finally {
-    transcribingFile = false;
-    updateTranscribeBtn();
+    if (myGen === transcribeGen) {
+      transcribingFile = false;
+      updateTranscribeBtn();
+    }
   }
 }
 
@@ -770,6 +787,7 @@ async function transcribeYouTubeTrack() {
     return;
   }
 
+  const myGen = ++transcribeGen;
   transcribingFile = true;
   updateTranscribeBtn();
   lyricsNote('Fetching YouTube audio…');
@@ -782,7 +800,7 @@ async function transcribeYouTubeTrack() {
       model,
       device,
     });
-    if (!track || track.key !== mine) return;
+    if (myGen !== transcribeGen || !track || track.key !== mine) return;
     if (res && res.error) {
       if (res.error === 'Cancelled') return;
       showStatus(`${res.error} — falling back to live capture.`);
@@ -801,8 +819,10 @@ async function transcribeYouTubeTrack() {
     const via = res && res.backend ? ` (${res.backend})` : '';
     showStatus(`Transcribed full song (${lines.length} lines${via}).`);
   } finally {
-    transcribingFile = false;
-    updateTranscribeBtn();
+    if (myGen === transcribeGen) {
+      transcribingFile = false;
+      updateTranscribeBtn();
+    }
   }
 }
 
@@ -1242,6 +1262,7 @@ bindSwitch('set-snow', ...flip('snow', syncSnow));
 bindSwitch('set-calm', ...flip('calm', calmBody));
 bindSwitch('set-autonow', ...flip('autonow'));
 bindSwitch('set-lyrics', ...flip('lyrics', () => { if (track) loadLyrics(); }));
+bindSwitch('set-always-transcribe', ...flip('alwaysTranscribe', () => { if (track) loadLyrics(); }));
 bindSwitch('set-top', ...flip('top', hostFlags));
 bindSwitch('set-login', ...flip('login', hostFlags));
 calmBody();

@@ -362,9 +362,16 @@
                 <div class="opt">
                   <div class="opt-text">
                     <p class="opt-name">Look up lyrics</p>
-                    <p class="hint" id="set-lyrics-hint">Sends song title and artist to LRCLIB, NetEase, and lyrics.ovh. Off sends nothing.</p>
+                    <p class="hint" id="set-lyrics-hint">Sends song title and artist to LRCLIB, NetEase, and lyrics.ovh. Auto-transcribes locally if none are found.</p>
                   </div>
                   <button id="set-lyrics" class="switch" role="switch" aria-checked="false" aria-label="Look up lyrics"><span></span></button>
+                </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Always transcribe locally</p>
+                    <p class="hint">Skip online lyrics and always transcribe every song locally with Whisper.</p>
+                  </div>
+                  <button id="set-always-transcribe" class="switch" role="switch" aria-checked="false" aria-label="Always transcribe locally"><span></span></button>
                 </div>
                 <div class="opt">
                   <div class="opt-text">
