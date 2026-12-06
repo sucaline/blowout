@@ -1,6 +1,6 @@
 [package]
 name = "blowout"
-version = "2.0.0"
+version = "2.1.0"
 description = "Bass boost and loud the hell out of any song, live."
 authors = ["sucaline"]
 license = "GPL-3.0-or-later"
@@ -26,16 +26,16 @@ regex = "1"
 urlencoding = "2"
 base64 = "0.22"
 rand = "0.8"
-candle-core = "0.8"
-candle-nn = "0.8"
-candle-transformers = "0.8"
-tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 libloading = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+whisper-rs = { version = "0.16", default-features = false }
 
 [features]
 default = []
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+cuda = ["whisper-rs/cuda"]
+
+[patch.crates-io]
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
 
 [profile.release]
 panic = "abort"

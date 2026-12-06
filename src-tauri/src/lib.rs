@@ -1,6 +1,7 @@
 mod discord;
 mod link;
 mod lyrics;
+mod speech;
 mod transcribe;
 mod whisper_vulkan;
 

@@ -170,7 +170,6 @@ unsafe impl Send for CachedContext {}
 
 pub struct VulkanWhisperEngine {
     runtime_dir: PathBuf,
-    models_dir: PathBuf,
     libs: Mutex<Option<LoadedLibs>>,
     ctx: Mutex<Option<CachedContext>>,
 }
@@ -238,7 +237,6 @@ impl VulkanWhisperEngine {
     pub fn new(cache_root: &Path) -> Self {
         Self {
             runtime_dir: cache_root.join(format!("vulkan-{NUPKG_VERSION}")),
-            models_dir: cache_root.join("ggml"),
             libs: Mutex::new(None),
             ctx: Mutex::new(None),
         }
@@ -326,64 +324,6 @@ impl VulkanWhisperEngine {
         Ok(())
     }
 
-    async fn ensure_model(
-        &self,
-        http: &reqwest::Client,
-        model_key: &str,
-        app: &AppHandle,
-    ) -> Result<PathBuf, String> {
-        let filename = if model_key == "base" {
-            "ggml-base.bin"
-        } else {
-            "ggml-tiny.bin"
-        };
-        let dest = self.models_dir.join(filename);
-        if dest.exists() && std::fs::metadata(&dest).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-            return Ok(dest);
-        }
-        std::fs::create_dir_all(&self.models_dir).map_err(|e| e.to_string())?;
-        let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{filename}");
-        let res = http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Failed downloading {filename}: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("HTTP {} downloading {filename}", res.status()));
-        }
-        let total = res.content_length().unwrap_or(0);
-        let tmp = dest.with_extension("part");
-        let mut out = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
-        let mut stream = res.bytes_stream();
-        let mut got = 0u64;
-        let mut last_pct = 999u64;
-
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| e.to_string())?;
-            out.write_all(&bytes).await.map_err(|e| e.to_string())?;
-            got += bytes.len() as u64;
-            if total > 0 {
-                let pct = (got * 100 / total).min(100);
-                if pct != last_pct && (pct % 3 == 0 || pct == 100) {
-                    last_pct = pct;
-                    let _ = app.emit(
-                        "transcribe:progress",
-                        json!({
-                            "status": "progress",
-                            "label": "Downloading Whisper model",
-                            "file": filename,
-                            "progress": pct
-                        }),
-                    );
-                }
-            }
-        }
-        out.flush().await.map_err(|e| e.to_string())?;
-        drop(out);
-        tokio::fs::rename(&tmp, &dest).await.map_err(|e| e.to_string())?;
-        Ok(dest)
-    }
-
     fn load_libraries(&self) -> Result<(), String> {
         let mut guard = self.libs.lock().map_err(|e| e.to_string())?;
         if guard.is_some() {
@@ -444,23 +384,27 @@ impl VulkanWhisperEngine {
         Ok(())
     }
 
-    pub async fn transcribe(
+    pub async fn transcribe_with_weights(
         self: &Arc<Self>,
         http: &reqwest::Client,
         app: &AppHandle,
         pcm: Vec<f32>,
-        model_key: &str,
+        weights: &Path,
         offset_sec: f64,
         use_gpu: bool,
     ) -> Result<(Vec<TranscribeLine>, String), String> {
         self.ensure_runtime(http, app).await?;
-        let model_path = self.ensure_model(http, model_key, app).await?;
 
         let _ = app.emit("transcribe:progress", json!({ "status": "transcribing" }));
 
         let this = Arc::clone(self);
         let app_clone = app.clone();
-        let model_owned = model_key.to_string();
+        let model_path = weights.to_path_buf();
+        let model_owned = weights
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model")
+            .to_string();
         tokio::task::spawn_blocking(move || {
             this.run_blocking(&app_clone, &pcm, &model_owned, &model_path, offset_sec, use_gpu)
         })
@@ -539,7 +483,8 @@ impl VulkanWhisperEngine {
                 let mut cparams = *cparams_ptr;
                 fn_free_ctx_params(cparams_ptr);
                 cparams.use_gpu = actual_gpu;
-                cparams.flash_attn = actual_gpu;
+                // clide_stt fix: flash_attn=false prevents Vulkan/GPU hangs
+                cparams.flash_attn = false;
                 cparams.gpu_device = 0;
 
                 let path_c =
@@ -580,6 +525,13 @@ impl VulkanWhisperEngine {
             fparams.print_timestamps = false;
             fparams.suppress_blank = true;
             fparams.suppress_nst = true;
+            fparams.temperature = 0.0;
+            fparams.temperature_inc = 0.0;
+            fparams.no_speech_thold = 0.6;
+            fparams.greedy_best_of = 1;
+            if let Some(ctx_frames) = crate::transcribe::audio_context_for(pcm.len()) {
+                fparams.audio_ctx = ctx_frames;
+            }
             fparams.language = std::ptr::null(); // auto-detect language
 
             let mut stream_state = StreamState {
@@ -642,7 +594,6 @@ mod tests {
         }
         let engine = VulkanWhisperEngine {
             runtime_dir: dir,
-            models_dir: PathBuf::new(),
             libs: Mutex::new(None),
             ctx: Mutex::new(None),
         };

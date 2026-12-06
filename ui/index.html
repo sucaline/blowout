@@ -375,22 +375,23 @@
                 <div class="opt">
                   <div class="opt-text">
                     <p class="opt-name">Local transcription model</p>
-                    <p class="hint">GPU-accelerated via Vulkan (AMD / Intel / NVIDIA) or Rust fallback. Downloads once on first use.</p>
+                    <p class="hint">Powered by whisper.cpp (adapted from clide_stt). Reuses Clide models if installed, or downloads once.</p>
                   </div>
                   <select id="set-whisper" class="select" aria-label="Local transcription model">
-                    <option value="tiny">Fast (whisper-tiny · ~75 MB)</option>
-                    <option value="base">Accurate (whisper-base · ~142 MB)</option>
+                    <option value="tiny">Fast (Whisper Tiny Q5 · ~32 MB)</option>
+                    <option value="base">Balanced (Whisper Base · ~141 MB)</option>
+                    <option value="turbo">Studio (Large v3 Turbo Q5 · ~547 MB)</option>
                   </select>
                 </div>
                 <div class="opt">
                   <div class="opt-text">
                     <p class="opt-name">Transcription hardware</p>
-                    <p class="hint">Uses Vulkan GPU (works on AMD, Intel &amp; NVIDIA), CUDA, or CPU.</p>
+                    <p class="hint">Uses native CUDA 13 (RTX 20/30/40/50), Vulkan (AMD/Intel), or CPU.</p>
                   </div>
                   <select id="set-whisper-device" class="select" aria-label="Transcription hardware">
-                    <option value="auto">Auto (Vulkan → CUDA → CPU)</option>
-                    <option value="vulkan">Vulkan (AMD / Intel / NVIDIA)</option>
-                    <option value="cuda">CUDA (NVIDIA)</option>
+                    <option value="auto">Auto (CUDA → CPU)</option>
+                    <option value="cuda">CUDA (NVIDIA GPU)</option>
+                    <option value="vulkan">Vulkan (AMD / Intel GPU)</option>
                     <option value="cpu">CPU only</option>
                   </select>
                 </div>

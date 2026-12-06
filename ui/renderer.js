@@ -527,7 +527,7 @@ let liveTrackKey = null;
 let liveQueue = [];
 let liveBusy = false;
 
-const whisperModel = () => localStorage.getItem('whisper-model') || 'tiny';
+const whisperModel = () => localStorage.getItem('whisper-model') || 'base';
 const whisperDevice = () => localStorage.getItem('whisper-device') || 'auto';
 
 function updateTranscribeBtn() {
@@ -591,27 +591,57 @@ async function transcribeLocalFile() {
   try {
     const pcm16 = await decodeFileTo16kInt16(currentFile);
     if (!track || track.key !== mine) return;
+
+    // Stream in 20-second slices so IPC stays light, UI never freezes, and lyrics appear within ~1s
+    const CHUNK_SAMPLES = 16000 * 20;
+    const totalSec = pcm16.length / 16000;
+    const allLines = [];
+    let backend = '';
+
     lyricsNote('Transcribing locally with Whisper…');
-    const res = await window.boost.transcribe({
-      pcm: new Uint8Array(pcm16.buffer),
-      model,
-      device,
-      offsetSec: 0,
-    });
-    if (!track || track.key !== mine) return;
-    if (res && res.error) {
-      lyricsNote(`Local transcription failed: ${res.error}`, true);
-      return;
+    for (let pos = 0; pos < pcm16.length; pos += CHUNK_SAMPLES) {
+      if (!track || track.key !== mine) return;
+      const slice = pcm16.subarray(pos, Math.min(pcm16.length, pos + CHUNK_SAMPLES));
+      const offsetSec = pos / 16000;
+      const res = await window.boost.transcribe({
+        pcm: new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength),
+        model,
+        device,
+        offsetSec,
+      });
+      if (!track || track.key !== mine) return;
+      if (res && res.error) {
+        lyricsNote(`Local transcription failed: ${res.error}`, true);
+        return;
+      }
+      if (res && res.backend) backend = res.backend;
+      const chunkLines = (res && res.lines) || [];
+      if (chunkLines.length) {
+        if (!allLines.length) {
+          allLines.push(...chunkLines);
+          renderLyricsList(allLines, true);
+        } else {
+          for (const line of chunkLines) {
+            allLines.push(line);
+            const el = makeLyricElement(line, true);
+            lyrics.lines.push(line);
+            lyrics.els.push(el);
+            box.appendChild(el);
+          }
+        }
+      }
+      const doneSec = Math.min(totalSec, (pos + CHUNK_SAMPLES) / 16000);
+      const via = backend ? ` (${backend})` : '';
+      showStatus(`Transcribing ${fmt(doneSec)} / ${fmt(totalSec)}${via}…`);
     }
-    const lines = (res && res.lines) || [];
-    if (!lines.length) {
+
+    if (!allLines.length) {
       lyricsNote('No vocals detected in this track.', true);
       return;
     }
-    transcriptCache.set(cacheKey, lines);
-    renderLyricsList(lines, true);
-    const via = res && res.backend ? ` (${res.backend})` : '';
-    showStatus(`Transcribed ${lines.length} lines locally${via}.`);
+    transcriptCache.set(cacheKey, allLines);
+    const via = backend ? ` (${backend})` : '';
+    showStatus(`Transcribed ${allLines.length} lines locally${via}.`);
   } catch (err) {
     lyricsNote(`Couldn't decode audio: ${err.message || err}`, true);
   } finally {
