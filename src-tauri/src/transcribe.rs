@@ -22,6 +22,12 @@ pub struct TranscribeRequest {
     pub model: String,
     #[serde(default = "default_device")]
     pub device: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
     #[serde(rename = "offsetSec", default)]
     pub offset_sec: f64,
 }
@@ -40,10 +46,12 @@ pub struct TranscribeUrlRequest {
     pub model: String,
     #[serde(default = "default_device")]
     pub device: String,
+    #[serde(default)]
+    pub language: String,
 }
 
 fn default_model() -> String {
-    "base".to_string()
+    "auto".to_string()
 }
 fn default_device() -> String {
     "auto".to_string()
@@ -70,24 +78,117 @@ struct ModelSpec {
     clide_subdir: &'static str,
 }
 
-fn model_spec(id: &str) -> ModelSpec {
-    match id {
-        "tiny" | "tiny-q5" | "whisper-tiny-q5" => ModelSpec {
-            id: "tiny",
-            filename: "ggml-tiny-q5_1.bin",
-            clide_subdir: "whisper-tiny-q5",
-        },
-        "turbo" | "turbo-q5" | "whisper-large-v3-turbo-q5" => ModelSpec {
-            id: "turbo",
-            filename: "ggml-large-v3-turbo-q5_0.bin",
-            clide_subdir: "whisper-large-v3-turbo-q5",
-        },
-        _ => ModelSpec {
-            id: "base",
-            filename: "ggml-base.bin",
-            clide_subdir: "whisper-base",
-        },
+fn find_local_model(cache_dir: &Path, spec: &ModelSpec) -> Option<PathBuf> {
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        let clide_path = PathBuf::from(roaming)
+            .join("com.staraep.clide")
+            .join("models")
+            .join(spec.clide_subdir)
+            .join(spec.filename);
+        if clide_path.is_file()
+            && std::fs::metadata(&clide_path)
+                .map(|m| m.len() > 1_000_000)
+                .unwrap_or(false)
+        {
+            return Some(clide_path);
+        }
     }
+    let local = cache_dir.join("ggml").join(spec.filename);
+    if local.is_file()
+        && std::fs::metadata(&local)
+            .map(|m| m.len() > 1_000_000)
+            .unwrap_or(false)
+    {
+        return Some(local);
+    }
+    None
+}
+
+fn model_spec(id: &str, cache_dir: &Path, has_cuda: bool) -> ModelSpec {
+    let tiny = ModelSpec {
+        id: "tiny",
+        filename: "ggml-tiny-q5_1.bin",
+        clide_subdir: "whisper-tiny-q5",
+    };
+    let base = ModelSpec {
+        id: "base",
+        filename: "ggml-base.bin",
+        clide_subdir: "whisper-base",
+    };
+    let turbo = ModelSpec {
+        id: "turbo",
+        filename: "ggml-large-v3-turbo-q5_0.bin",
+        clide_subdir: "whisper-large-v3-turbo-q5",
+    };
+    match id {
+        "tiny" | "tiny-q5" | "whisper-tiny-q5" => tiny,
+        "base" | "whisper-base" => base,
+        "turbo" | "turbo-q5" | "whisper-large-v3-turbo-q5" => turbo,
+        // "auto": prefer Large v3 Turbo Q5 whenever CUDA is available and it's already installed
+        // (dramatically better for singing & non-English songs), otherwise Whisper Base.
+        _ => {
+            if has_cuda && find_local_model(cache_dir, &turbo).is_some() {
+                turbo
+            } else {
+                base
+            }
+        }
+    }
+}
+
+fn clean_language(lang: &str) -> Option<String> {
+    let s = lang.trim().to_lowercase();
+    if s.is_empty() || s == "auto" {
+        return None;
+    }
+    let code = s.split('-').next().unwrap_or(&s);
+    if code.len() >= 2 && code.len() <= 3 && code.chars().all(|c| c.is_ascii_alphabetic()) {
+        Some(code.to_string())
+    } else {
+        None
+    }
+}
+
+/// Infer an unmistakable script language from song title/artist when language is set to Auto,
+/// preventing Whisper from misdetecting e.g. Cyrillic Russian songs as Hindi on sped-up audio.
+fn infer_language_from_metadata(title: &str, artist: &str) -> Option<String> {
+    let text = format!("{title} {artist}");
+    let mut cyrillic = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut arabic = 0usize;
+    let mut devanagari = 0usize;
+    let mut cjk = 0usize;
+    for c in text.chars() {
+        match c as u32 {
+            0x0400..=0x04FF => cyrillic += 1,
+            0x3040..=0x30FF => kana += 1,
+            0xAC00..=0xD7AF => hangul += 1,
+            0x0600..=0x06FF => arabic += 1,
+            0x0900..=0x097F => devanagari += 1,
+            0x4E00..=0x9FFF => cjk += 1,
+            _ => {}
+        }
+    }
+    if kana >= 2 {
+        return Some("ja".to_string());
+    }
+    if hangul >= 2 {
+        return Some("ko".to_string());
+    }
+    if cyrillic >= 3 {
+        return Some("ru".to_string());
+    }
+    if arabic >= 3 {
+        return Some("ar".to_string());
+    }
+    if devanagari >= 3 {
+        return Some("hi".to_string());
+    }
+    if cjk >= 2 {
+        return Some("zh".to_string());
+    }
+    None
 }
 
 /// Encoder frames per second of audio (from clide_stt).
@@ -193,7 +294,7 @@ pub struct Transcriber {
     http: reqwest::Client,
     loaded: Arc<Mutex<Option<ResidentWhisper>>>,
     vulkan: Arc<VulkanWhisperEngine>,
-    job_seq: AtomicU64,
+    job_seq: Arc<AtomicU64>,
 }
 
 impl Transcriber {
@@ -211,37 +312,18 @@ impl Transcriber {
             http,
             loaded: Arc::new(Mutex::new(None)),
             vulkan,
-            job_seq: AtomicU64::new(0),
+            job_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
     /// Reuse an already-downloaded Clide model if present on disk, otherwise download once.
     async fn resolve_model(&self, spec: &ModelSpec, app: &AppHandle) -> Result<PathBuf, String> {
-        if let Ok(roaming) = std::env::var("APPDATA") {
-            let clide_path = PathBuf::from(roaming)
-                .join("com.staraep.clide")
-                .join("models")
-                .join(spec.clide_subdir)
-                .join(spec.filename);
-            if clide_path.exists()
-                && std::fs::metadata(&clide_path)
-                    .map(|m| m.len() > 1_000_000)
-                    .unwrap_or(false)
-            {
-                return Ok(clide_path);
-            }
+        if let Some(existing) = find_local_model(&self.cache_dir, spec) {
+            return Ok(existing);
         }
 
         let dir = self.cache_dir.join("ggml");
         let dest = dir.join(spec.filename);
-        if dest.exists()
-            && std::fs::metadata(&dest)
-                .map(|m| m.len() > 1_000_000)
-                .unwrap_or(false)
-        {
-            return Ok(dest);
-        }
-
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let url = format!(
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
@@ -339,7 +421,8 @@ impl Transcriber {
             format!("ytsearch1:{query}")
         };
 
-        let spec = model_spec(&req.model);
+        let has_cuda = cuda_runtime_available();
+        let spec = model_spec(&req.model, &self.cache_dir, has_cuda);
         let weights = self.resolve_model(&spec, app).await?;
         let (pcm, samples_i16) =
             yt_audio::fetch_youtube_pcm16k(&self.tools_dir, &self.http, app, &target).await?;
@@ -348,9 +431,18 @@ impl Transcriber {
             return Err("Cancelled".to_string());
         }
 
+        let stats = speech::analyze(&samples_i16);
+        if !stats.has_speech() {
+            return Ok(TranscribeResponse {
+                lines: Vec::new(),
+                model: spec.id.to_string(),
+                backend: if has_cuda { "CUDA" } else { "CPU" }.to_string(),
+                error: None,
+            });
+        }
+
         let pref = req.device.to_lowercase();
         let use_vulkan = pref == "vulkan" && has_vulkan_runtime();
-        let has_cuda = cuda_runtime_available();
         let use_gpu = match pref.as_str() {
             "cpu" => false,
             "cuda" => {
@@ -374,77 +466,63 @@ impl Transcriber {
         }
         .to_string();
 
-        let total_sec = pcm.len() as f64 / 16_000.0;
-        let first_chunk = 16_000 * 12;
-        let step_chunk = 16_000 * 30;
-        let mut all_lines: Vec<TranscribeLine> = Vec::new();
-        let mut pos = 0usize;
+        let _ = app.emit(
+            "transcribe:progress",
+            json!({
+                "status": "stage",
+                "text": format!("Transcribing with Whisper {} ({backend_label})…", spec.id)
+            }),
+        );
 
-        while pos < pcm.len() {
-            if self.job_seq.load(Ordering::SeqCst) != job_id {
-                return Err("Cancelled".to_string());
-            }
-            let step = if pos == 0 { first_chunk } else { step_chunk };
-            let end = (pos + step).min(pcm.len());
-            let offset_sec = pos as f64 / 16_000.0;
-            let slice_f32 = pcm[pos..end].to_vec();
-            let slice_i16 = &samples_i16[pos..end];
-            pos = end;
+        let lang = clean_language(&req.language)
+            .or_else(|| infer_language_from_metadata(&req.title, &req.artist));
+        let lines = if use_vulkan {
+            let (raw, _) = self
+                .vulkan
+                .transcribe_with_weights(&self.http, app, pcm, &weights, 0.0, true)
+                .await?;
+            dedupe_and_filter(raw, stats.speech)
+        } else {
+            // Single-pass whole-song Whisper decode:
+            // - Detects language consistently across the song instead of flip-flopping per chunk
+            // - Never slices sung words in half at arbitrary 30s boundaries
+            // - Streams every decoded lyric line live via set_segment_callback_safe_lossy
+            // - Cancels immediately if the user switches songs
+            let loaded = Arc::clone(&self.loaded);
+            let job_seq = Arc::clone(&self.job_seq);
+            let app_clone = app.clone();
+            let backend_clone = backend_label.clone();
+            let w = weights.clone();
+            let total_sec = pcm.len() as f64 / 16_000.0;
+            let speech_dur = stats.speech;
+            tauri::async_runtime::spawn_blocking(move || {
+                run_whisper_streaming(
+                    &loaded,
+                    &w,
+                    &pcm,
+                    0.0,
+                    use_gpu,
+                    lang.as_deref(),
+                    Some(StreamHooks {
+                        app: app_clone,
+                        total_sec,
+                        backend: backend_clone,
+                        job_seq,
+                        job_id,
+                        speech_dur,
+                    }),
+                )
+            })
+            .await
+            .map_err(|e| format!("Transcription worker failed: {e}"))??
+        };
 
-            let stats = speech::analyze(slice_i16);
-            if stats.has_speech() {
-                let raw_lines = if use_vulkan {
-                    let (lines, _) = self
-                        .vulkan
-                        .transcribe_with_weights(
-                            &self.http,
-                            app,
-                            slice_f32,
-                            &weights,
-                            offset_sec,
-                            true,
-                        )
-                        .await?;
-                    lines
-                } else {
-                    let loaded = Arc::clone(&self.loaded);
-                    let w = weights.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        run_whisper_clide(&loaded, &w, &slice_f32, offset_sec, use_gpu)
-                    })
-                    .await
-                    .map_err(|e| format!("Transcription worker failed: {e}"))??
-                };
-                let filtered = filter_lines(raw_lines, stats.speech);
-                if !filtered.is_empty() {
-                    let _ = app.emit(
-                        "transcribe:progress",
-                        json!({
-                            "status": "chunk",
-                            "lines": filtered,
-                            "doneSec": (pos as f64 / 16_000.0).min(total_sec),
-                            "totalSec": total_sec,
-                            "backend": backend_label
-                        }),
-                    );
-                    all_lines.extend(filtered);
-                } else {
-                    let _ = app.emit(
-                        "transcribe:progress",
-                        json!({
-                            "status": "chunk",
-                            "lines": [],
-                            "doneSec": (pos as f64 / 16_000.0).min(total_sec),
-                            "totalSec": total_sec,
-                            "backend": backend_label
-                        }),
-                    );
-                }
-            }
+        if self.job_seq.load(Ordering::SeqCst) != job_id {
+            return Err("Cancelled".to_string());
         }
 
         Ok(TranscribeResponse {
-            lines: all_lines,
+            lines,
             model: spec.id.to_string(),
             backend: backend_label,
             error: None,
@@ -476,22 +554,21 @@ impl Transcriber {
             });
         }
 
-        // clide_stt silence gate: skip pure silence / dead air so Whisper never hallucinates
         let speech_stats = speech::analyze(&samples_i16);
+        let has_cuda = cuda_runtime_available();
         if !speech_stats.has_speech() {
             return Ok(TranscribeResponse {
                 lines: Vec::new(),
                 model: req.model.clone(),
-                backend: if cuda_runtime_available() { "CUDA" } else { "CPU" }.to_string(),
+                backend: if has_cuda { "CUDA" } else { "CPU" }.to_string(),
                 error: None,
             });
         }
 
-        let spec = model_spec(&req.model);
+        let spec = model_spec(&req.model, &self.cache_dir, has_cuda);
         let weights = self.resolve_model(&spec, app).await?;
         let pref = req.device.to_lowercase();
 
-        // Explicit Vulkan preference (for AMD/Intel GPUs)
         if pref == "vulkan" && has_vulkan_runtime() {
             match self
                 .vulkan
@@ -499,7 +576,7 @@ impl Transcriber {
                 .await
             {
                 Ok((lines, backend)) => {
-                    let filtered = filter_lines(lines, speech_stats.speech);
+                    let filtered = dedupe_and_filter(lines, speech_stats.speech);
                     return Ok(TranscribeResponse {
                         lines: filtered,
                         model: spec.id.to_string(),
@@ -511,7 +588,6 @@ impl Transcriber {
             }
         }
 
-        let has_cuda = cuda_runtime_available();
         let use_gpu = match pref.as_str() {
             "cpu" => false,
             "cuda" => {
@@ -523,23 +599,31 @@ impl Transcriber {
                 }
                 true
             }
-            _ => has_cuda, // auto: native clide_stt CUDA 13 first, then whisper.cpp CPU
+            _ => has_cuda,
         };
 
-        // In auto mode on non-NVIDIA machines (no CUDA), try Vulkan only if explicitly requested;
-        // otherwise whisper-rs native CPU with Q5 quantized models + clide_stt params is fast & crash-proof.
         let _ = app.emit("transcribe:progress", json!({ "status": "transcribing" }));
 
         let loaded = Arc::clone(&self.loaded);
         let offset_sec = req.offset_sec;
         let speech_dur = speech_stats.speech;
+        let lang = clean_language(&req.language)
+            .or_else(|| infer_language_from_metadata(&req.title, &req.artist));
         let lines = tauri::async_runtime::spawn_blocking(move || {
-            run_whisper_clide(&loaded, &weights, &pcm, offset_sec, use_gpu)
+            run_whisper_streaming(
+                &loaded,
+                &weights,
+                &pcm,
+                offset_sec,
+                use_gpu,
+                lang.as_deref(),
+                None,
+            )
         })
         .await
         .map_err(|e| format!("Transcription worker failed: {e}"))??;
 
-        let filtered = filter_lines(lines, speech_dur);
+        let filtered = dedupe_and_filter(lines, speech_dur);
         Ok(TranscribeResponse {
             lines: filtered,
             model: spec.id.to_string(),
@@ -547,6 +631,15 @@ impl Transcriber {
             error: None,
         })
     }
+}
+
+struct StreamHooks {
+    app: AppHandle,
+    total_sec: f64,
+    backend: String,
+    job_seq: Arc<AtomicU64>,
+    job_id: u64,
+    speech_dur: std::time::Duration,
 }
 
 fn ensure_loaded(
@@ -561,12 +654,10 @@ fn ensure_loaded(
         return Ok(());
     }
 
-    // Drop old model before loading a new one so VRAM/RAM never spikes
     *guard = None;
 
     let mut cparams = WhisperContextParameters::default();
     cparams.use_gpu(use_gpu);
-    // clide_stt critical fix: flash_attn=false prevents hangs & corrupted decoding
     cparams.flash_attn(false);
 
     let ctx = WhisperContext::new_with_params(weights.to_string_lossy().as_ref(), cparams)
@@ -583,13 +674,15 @@ fn ensure_loaded(
     Ok(())
 }
 
-/// Core inference adapted directly from sucaline/clide_stt's `providers/local/whisper.rs`.
-fn run_whisper_clide(
+/// Core inference adapted from sucaline/clide_stt with anti-hallucination thresholds & live streaming.
+fn run_whisper_streaming(
     loaded: &Mutex<Option<ResidentWhisper>>,
     weights: &Path,
     audio: &[f32],
     offset_sec: f64,
     use_gpu: bool,
+    language: Option<&str>,
+    hooks: Option<StreamHooks>,
 ) -> Result<Vec<TranscribeLine>, String> {
     let mut guard = loaded.lock().unwrap_or_else(|e| e.into_inner());
     ensure_loaded(&mut guard, weights, use_gpu)?;
@@ -598,6 +691,9 @@ fn run_whisper_clide(
         return Err("Whisper model is not loaded".to_string());
     };
 
+    let mut pcm_clean = audio.to_vec();
+    speech::preprocess_for_whisper(&mut pcm_clean);
+
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8) as i32)
@@ -605,26 +701,92 @@ fn run_whisper_clide(
     params.set_n_threads(threads);
     params.set_no_context(true);
     params.set_temperature(0.0);
-    params.set_temperature_inc(0.0);
-    if let Some(ctx_frames) = audio_context_for(audio.len()) {
+    // Allow temperature fallback when whisper.cpp detects a repetition/low-confidence loop
+    params.set_temperature_inc(0.2);
+    if let Some(ctx_frames) = audio_context_for(pcm_clean.len()) {
         params.set_audio_ctx(ctx_frames);
     }
     params.set_suppress_blank(true);
-    // Higher no_speech_thold (0.85) so heavily slowed/reverb music vocals aren't dropped
-    params.set_no_speech_thold(0.85);
+    params.set_suppress_nst(true);
+    // Anti-hallucination thresholds tuned for singing over music:
+    params.set_no_speech_thold(0.62);
+    params.set_entropy_thold(2.2);
+    params.set_logprob_thold(-1.0);
     params.set_print_progress(false);
     params.set_print_special(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
-    params.set_language(None);
+    params.set_language(language);
 
-    if let Err(err) = resident.state.full(params, audio) {
+    let speech_dur = hooks
+        .as_ref()
+        .map(|h| h.speech_dur)
+        .unwrap_or(std::time::Duration::from_secs(10));
+
+    if let Some(h) = hooks {
+        let abort_seq = Arc::clone(&h.job_seq);
+        let abort_id = h.job_id;
+        params.set_abort_callback_safe(move || abort_seq.load(Ordering::SeqCst) != abort_id);
+
+        let emit_app = h.app;
+        let total_sec = h.total_sec;
+        let backend = h.backend;
+        let mut last_norm = String::new();
+        let mut repeat_count = 0usize;
+        params.set_segment_callback_safe_lossy(move |seg: whisper_rs::SegmentCallbackData| {
+            let text = clean_lyric_line(&seg.text);
+            let done_sec = ((offset_sec + seg.end_timestamp as f64 / 100.0).min(total_sec)
+                * 10.0)
+                .round()
+                / 10.0;
+            if text.is_empty() || speech::is_phantom_transcript(&text, speech_dur) {
+                let _ = emit_app.emit(
+                    "transcribe:progress",
+                    json!({
+                        "status": "chunk",
+                        "lines": [],
+                        "doneSec": done_sec,
+                        "totalSec": total_sec,
+                        "backend": backend
+                    }),
+                );
+                return;
+            }
+            let norm = text.to_lowercase();
+            if norm == last_norm {
+                repeat_count += 1;
+                if repeat_count >= 2 {
+                    return;
+                }
+            } else {
+                last_norm = norm;
+                repeat_count = 0;
+            }
+            let t = ((offset_sec + seg.start_timestamp as f64 / 100.0) * 100.0).round() / 100.0;
+            let _ = emit_app.emit(
+                "transcribe:progress",
+                json!({
+                    "status": "chunk",
+                    "lines": [TranscribeLine { t, text }],
+                    "doneSec": done_sec,
+                    "totalSec": total_sec,
+                    "backend": backend
+                }),
+            );
+        });
+    }
+
+    if let Err(err) = resident.state.full(params, &pcm_clean) {
         *guard = None;
         return Err(format!("Transcription failed: {err}"));
     }
 
     let mut out = Vec::new();
     for seg in resident.state.as_iter() {
+        // Drop instrumental-only hallucinated segments where Whisper itself has high no_speech_prob
+        if seg.no_speech_probability() > 0.72 {
+            continue;
+        }
         let Ok(raw) = seg.to_str_lossy() else {
             continue;
         };
@@ -635,7 +797,7 @@ fn run_whisper_clide(
         let t = ((offset_sec + seg.start_timestamp() as f64 / 100.0) * 100.0).round() / 100.0;
         out.push(TranscribeLine { t, text });
     }
-    Ok(out)
+    Ok(dedupe_and_filter(out, speech_dur))
 }
 
 fn clean_lyric_line(raw: &str) -> String {
@@ -649,11 +811,31 @@ fn clean_lyric_line(raw: &str) -> String {
     s.replace('♪', "").trim().to_string()
 }
 
-fn filter_lines(lines: Vec<TranscribeLine>, speech_dur: std::time::Duration) -> Vec<TranscribeLine> {
-    lines
-        .into_iter()
-        .filter(|line| !speech::is_phantom_transcript(&line.text, speech_dur))
-        .collect()
+/// Remove phantom phrases, repetitive token loops, and >2 identical consecutive duplicate lines.
+fn dedupe_and_filter(
+    lines: Vec<TranscribeLine>,
+    speech_dur: std::time::Duration,
+) -> Vec<TranscribeLine> {
+    let mut out: Vec<TranscribeLine> = Vec::with_capacity(lines.len());
+    let mut last_norm = String::new();
+    let mut streak = 0usize;
+    for line in lines {
+        if speech::is_phantom_transcript(&line.text, speech_dur) {
+            continue;
+        }
+        let norm = line.text.to_lowercase();
+        if norm == last_norm {
+            streak += 1;
+            if streak >= 2 {
+                continue;
+            }
+        } else {
+            last_norm = norm;
+            streak = 0;
+        }
+        out.push(line);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -665,27 +847,85 @@ mod tests {
         let clide_model = PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
             .join("com.staraep.clide")
             .join("models")
-            .join("whisper-base")
-            .join("ggml-base.bin");
+            .join("whisper-large-v3-turbo-q5")
+            .join("ggml-large-v3-turbo-q5_0.bin");
         if !clide_model.exists() {
-            println!("Skipping live test (no local ggml-base.bin)");
+            println!("Skipping live test (no local turbo model)");
             return;
         }
         let use_gpu = cuda_runtime_available();
-        println!("Testing clide_stt Whisper engine: use_gpu={use_gpu}, model={}", clide_model.display());
+        println!(
+            "Testing Large v3 Turbo Q5 on CUDA: use_gpu={use_gpu}, model={}",
+            clide_model.display()
+        );
         let loaded = Mutex::new(None);
-        // 3 seconds of quiet sine wave
         let audio: Vec<f32> = (0..(16_000 * 3))
             .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.05)
             .collect();
         let t0 = std::time::Instant::now();
-        let res = run_whisper_clide(&loaded, &clide_model, &audio, 0.0, use_gpu);
-        println!("Run 1 (cold load + decode): {} ms -> {:?}", t0.elapsed().as_millis(), res);
+        let res = run_whisper_streaming(&loaded, &clide_model, &audio, 0.0, use_gpu, None, None);
+        println!("Turbo cold load + decode: {} ms -> {:?}", t0.elapsed().as_millis(), res);
         assert!(res.is_ok(), "Run 1 failed: {res:?}");
 
         let t1 = std::time::Instant::now();
-        let res2 = run_whisper_clide(&loaded, &clide_model, &audio, 3.0, use_gpu);
-        println!("Run 2 (warm resident decode): {} ms -> {:?}", t1.elapsed().as_millis(), res2);
+        let res2 = run_whisper_streaming(&loaded, &clide_model, &audio, 3.0, use_gpu, Some("de"), None);
+        println!("Turbo warm decode (de): {} ms -> {:?}", t1.elapsed().as_millis(), res2);
         assert!(res2.is_ok(), "Run 2 failed: {res2:?}");
+
+        // Real end-to-end YouTube audio decode + Large v3 Turbo Q5 CUDA accuracy test
+        let ytdlp = PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
+            .join("io.github.sucaline.blowout")
+            .join("tools")
+            .join("yt-dlp.exe");
+        if ytdlp.is_file() {
+            for (label, url) in [
+                ("Me at the zoo (speech)", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+                ("Abracadabra slowed+reverb (song)", "https://www.youtube.com/watch?v=uq1RGogOm18"),
+            ] {
+                let tmp = std::env::temp_dir().join("blowout-e2e-test.%(ext)s");
+                let out = std::process::Command::new(&ytdlp)
+                    .args([
+                        "--no-playlist",
+                        "--no-warnings",
+                        "--no-part",
+                        "--print",
+                        "after_move:filepath",
+                        "-f",
+                        "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio",
+                        "-o",
+                        tmp.to_string_lossy().as_ref(),
+                        url,
+                    ])
+                    .output()
+                    .expect("yt-dlp failed");
+                if !out.status.success() {
+                    println!("Skipping {label} (yt-dlp failed)");
+                    continue;
+                }
+                let p = PathBuf::from(
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap()
+                        .trim(),
+                );
+                let (pcm, _i16) = yt_audio::decode_file_to_16k(&p).expect("decode failed");
+                let _ = std::fs::remove_file(&p);
+                let t2 = std::time::Instant::now();
+                let lines = run_whisper_streaming(&loaded, &clide_model, &pcm, 0.0, use_gpu, None, None)
+                    .expect("whisper failed");
+                println!(
+                    "\n=== {label} ({:.1}s audio, decoded in {} ms, {} lines) ===",
+                    pcm.len() as f64 / 16000.0,
+                    t2.elapsed().as_millis(),
+                    lines.len()
+                );
+                for l in lines.iter().take(15) {
+                    println!("  [{:6.2}s] {}", l.t, l.text);
+                }
+                assert!(!lines.is_empty(), "{label} returned 0 lines");
+            }
+        }
     }
 }

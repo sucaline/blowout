@@ -233,7 +233,7 @@ fn decode_symphonia(path: &Path) -> Result<(Vec<f32>, Vec<i16>), String> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| "No decodable audio track found".to_string())?;
     let track_id = track.id;
-    let src_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let mut src_rate = track.codec_params.sample_rate.unwrap_or(44_100);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Unsupported audio codec: {e}"))?;
@@ -265,6 +265,9 @@ fn decode_symphonia(path: &Path) -> Result<(Vec<f32>, Vec<i16>), String> {
         };
 
         let spec = *decoded.spec();
+        if spec.rate > 0 {
+            src_rate = spec.rate;
+        }
         let channels = spec.channels.count().max(1);
         let cap = decoded.capacity() as u64;
         if sample_buf

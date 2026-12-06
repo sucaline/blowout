@@ -577,8 +577,9 @@ let liveQueue = [];
 let liveBusy = false;
 let liveAnnounced = false;
 
-const whisperModel = () => localStorage.getItem('whisper-model') || 'base';
+const whisperModel = () => localStorage.getItem('whisper-model') || 'auto';
 const whisperDevice = () => localStorage.getItem('whisper-device') || 'auto';
+const whisperLang = () => localStorage.getItem('whisper-lang') || 'auto';
 
 function updateTranscribeBtn() {
   const btn = $('transcribe');
@@ -640,7 +641,8 @@ async function transcribeLocalFile(forceFresh = false) {
   const mine = track.key;
   const model = whisperModel();
   const device = whisperDevice();
-  const cacheKey = `${mine}\n${model}`;
+  const language = whisperLang();
+  const cacheKey = `${mine}\n${model}\n${language}`;
   if (!forceFresh && transcriptCache.has(cacheKey)) {
     showingTranscript = true;
     updateTranscribeBtn();
@@ -676,6 +678,9 @@ async function transcribeLocalFile(forceFresh = false) {
         pcm: new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength),
         model,
         device,
+        language,
+        title: track.title || '',
+        artist: track.artist || '',
         offsetSec,
       });
       if (myGen !== transcribeGen || !track || track.key !== mine) return;
@@ -732,6 +737,9 @@ async function drainLiveQueue() {
       pcm: chunk.pcm,
       model: whisperModel(),
       device: whisperDevice(),
+      language: whisperLang(),
+      title: (track && track.title) || '',
+      artist: (track && track.artist) || '',
       offsetSec: chunk.startTime || 0,
     });
     if (!liveTranscribing || !track || track.key !== mine) return;
@@ -807,7 +815,8 @@ async function transcribeYouTubeTrack(forceFresh = false) {
   const mine = track.key;
   const model = whisperModel();
   const device = whisperDevice();
-  const cacheKey = `${mine}\n${model}`;
+  const language = whisperLang();
+  const cacheKey = `${mine}\n${model}\n${language}`;
   if (!forceFresh && transcriptCache.has(cacheKey)) {
     showingTranscript = true;
     updateTranscribeBtn();
@@ -828,6 +837,7 @@ async function transcribeYouTubeTrack(forceFresh = false) {
       artist: track.artist || '',
       model,
       device,
+      language,
     });
     if (myGen !== transcribeGen || !track || track.key !== mine) return;
     if (res && res.error) {
@@ -846,8 +856,8 @@ async function transcribeYouTubeTrack(forceFresh = false) {
     transcriptCache.set(cacheKey, lines);
     showingTranscript = true;
     renderLyricsList(lines, true);
-    const via = res && res.backend ? ` (${res.backend})` : '';
-    showStatus(`Transcribed full song (${lines.length} lines${via}).`);
+    const via = [res && res.model, res && res.backend].filter(Boolean).join(' · ');
+    showStatus(`Transcribed full song (${lines.length} lines${via ? ` · ${via}` : ''}).`);
   } finally {
     if (myGen === transcribeGen) {
       transcribingFile = false;
@@ -890,7 +900,7 @@ function startTranscribe(fromUserClick = false) {
       return;
     }
     // No online lyrics exist: force a fresh re-transcribe instead of staying stuck on cache
-    transcriptCache.delete(`${track.key}\n${whisperModel()}`);
+    transcriptCache.delete(`${track.key}\n${whisperModel()}\n${whisperLang()}`);
   }
   const forceFresh = Boolean(fromUserClick && showingTranscript);
   if (source === 'file') {
@@ -1130,8 +1140,16 @@ function draw() {
         }
       }
     }
-    // Output level in dBFS (0 = digital maximum). Stays live while bars are active.
-    const rmsVal = meter.rms > 0 ? meter.rms : (barsVisible ? lastRms : 0);
+    // Output level in dBFS (0 = digital maximum). Estimate from bars if older Chrome extension omits rms.
+    let rmsVal = meter.rms > 0 ? meter.rms : (barsVisible ? lastRms : 0);
+    if (rmsVal <= 0 && barsVisible) {
+      let sq = 0;
+      for (let i = 0; i < displayBars.length; i++) {
+        const v = displayBars[i] / 255;
+        sq += v * v;
+      }
+      rmsVal = Math.sqrt(sq / displayBars.length) * 0.7;
+    }
     const target = rmsVal > 0 ? Math.max(-60, 20 * Math.log10(rmsVal)) : -60;
     shownDb += (target - shownDb) * (target > shownDb ? 0.5 : 0.15);
     setText($('level'), rmsVal > 0 ? `${shownDb.toFixed(1)} dBFS` : '— dBFS');
@@ -1358,6 +1376,13 @@ if (whisperDeviceSelect) {
   whisperDeviceSelect.value = whisperDevice();
   whisperDeviceSelect.addEventListener('change', () => {
     localStorage.setItem('whisper-device', whisperDeviceSelect.value);
+  });
+}
+const whisperLangSelect = $('set-whisper-lang');
+if (whisperLangSelect) {
+  whisperLangSelect.value = whisperLang();
+  whisperLangSelect.addEventListener('change', () => {
+    localStorage.setItem('whisper-lang', whisperLangSelect.value);
   });
 }
 

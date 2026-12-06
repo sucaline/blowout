@@ -944,22 +944,29 @@
     const cur = playing();
     capStart = cur ? cur.currentTime : 0;
     const ratio = ctx.sampleRate / 16000;
-    capProc = ctx.createScriptProcessor(4096, 1, 1);
+    capProc = ctx.createScriptProcessor(4096, 2, 1);
     capSink = ctx.createGain();
     capSink.gain.value = 0;
     capProc.onaudioprocess = (ev) => {
       const activeEl = playing();
       if (!activeEl || activeEl.paused || activeEl.ended) return;
       if (capBuf.length === 0) capStart = activeEl.currentTime;
-      const src = ev.inputBuffer.getChannelData(0);
+      const inBuf = ev.inputBuffer;
+      const ch0 = inBuf.getChannelData(0);
+      const ch1 = inBuf.numberOfChannels > 1 ? inBuf.getChannelData(1) : null;
       let pos = capCarry;
-      while (pos < src.length) {
-        const i = Math.floor(pos);
-        const s = Math.max(-1, Math.min(1, src[i]));
+      while (pos < ch0.length) {
+        const start = Math.floor(pos);
+        const end = Math.min(ch0.length, Math.max(start + 1, Math.ceil(pos + ratio)));
+        let sum = 0;
+        for (let k = start; k < end; k++) {
+          sum += ch1 ? (ch0[k] + ch1[k]) * 0.5 : ch0[k];
+        }
+        const s = Math.max(-1, Math.min(1, sum / (end - start)));
         capBuf.push((s * 32767) | 0);
         pos += ratio;
       }
-      capCarry = pos - src.length;
+      capCarry = pos - ch0.length;
       if (capBuf.length >= 16000 * 3) {
         const pcm = Int16Array.from(capBuf);
         const startTime = capStart;

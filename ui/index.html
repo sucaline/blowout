@@ -382,12 +382,36 @@
                 <div class="opt">
                   <div class="opt-text">
                     <p class="opt-name">Local transcription model</p>
-                    <p class="hint">Powered by whisper.cpp (adapted from clide_stt). Reuses Clide models if installed, or downloads once.</p>
+                    <p class="hint">Studio (Large v3 Turbo Q5) is far more accurate for singing &amp; non-English songs.</p>
                   </div>
                   <select id="set-whisper" class="select" aria-label="Local transcription model">
-                    <option value="tiny">Fast (Whisper Tiny Q5 · ~32 MB)</option>
-                    <option value="base">Balanced (Whisper Base · ~141 MB)</option>
+                    <option value="auto">Auto (Turbo on CUDA / Base on CPU)</option>
                     <option value="turbo">Studio (Large v3 Turbo Q5 · ~547 MB)</option>
+                    <option value="base">Balanced (Whisper Base · ~141 MB)</option>
+                    <option value="tiny">Fast (Whisper Tiny Q5 · ~32 MB)</option>
+                  </select>
+                </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Transcription language</p>
+                    <p class="hint">Leave on Auto, or pick a language if a song gets misdetected.</p>
+                  </div>
+                  <select id="set-whisper-lang" class="select" aria-label="Transcription language">
+                    <option value="auto">Auto-detect</option>
+                    <option value="en">English</option>
+                    <option value="de">German</option>
+                    <option value="es">Spanish</option>
+                    <option value="fr">French</option>
+                    <option value="ja">Japanese</option>
+                    <option value="ko">Korean</option>
+                    <option value="zh">Chinese</option>
+                    <option value="ru">Russian</option>
+                    <option value="it">Italian</option>
+                    <option value="pt">Portuguese</option>
+                    <option value="pl">Polish</option>
+                    <option value="tr">Turkish</option>
+                    <option value="ar">Arabic</option>
+                    <option value="hi">Hindi</option>
                   </select>
                 </div>
                 <div class="opt">
