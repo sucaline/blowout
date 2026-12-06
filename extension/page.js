@@ -585,8 +585,15 @@
   const tapWatched = new WeakSet();
   if (window.__blowoutTest) window.__blowoutProbe = { tapReport, tapState, tapSegs, tapStats };
 
+  const trackWatched = new WeakSet();
   function notice(el) {
     known.add(el);
+    if (!trackWatched.has(el)) {
+      trackWatched.add(el);
+      for (const ev of ['play', 'playing', 'pause', 'seeked', 'loadedmetadata', 'durationchange', 'ratechange', 'ended']) {
+        el.addEventListener(ev, () => reportTrack());
+      }
+    }
     if (tapMode && !tapWatched.has(el)) {
       tapWatched.add(el);
       for (const type of ['pause', 'playing', 'seeking', 'seeked', 'ratechange', 'waiting', 'ended']) el.addEventListener(type, tapSync);
@@ -681,11 +688,26 @@
 
   // ---------- the song, for the app's Now Playing screen ----------
   let clickedAt = 0;
+  let lastMetaKey = '';
+  let metaSwitchedAt = 0;
   window.addEventListener('pointerdown', () => { clickedAt = Date.now(); }, true);
-  setInterval(() => {
+  function reportTrack() {
     const info = navigator.mediaSession && navigator.mediaSession.metadata;
     if (!info || !info.title) return;
+    const key = `${info.title}\n${info.artist || ''}`;
+    if (key !== lastMetaKey) {
+      lastMetaKey = key;
+      metaSwitchedAt = Date.now();
+    }
     const el = playing();
+    const dur = el && Number.isFinite(el.duration) ? el.duration : 0;
+    let curTime = el ? el.currentTime : 0;
+    let paused = !el || el.paused;
+    // Right after metadata changes, players briefly keep the previous song's tail currentTime
+    if (Date.now() - metaSwitchedAt < 1200 && el && (el.readyState < 2 || el.seeking || (dur > 10 && curTime > dur - 2.5))) {
+      curTime = 0;
+      paused = true;
+    }
     const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
     send({
       type: 'track',
@@ -695,14 +717,15 @@
         album: info.album || '',
         art,
         rate: el ? el.playbackRate : 1,
-        time: el ? el.currentTime : 0,
-        duration: el && Number.isFinite(el.duration) ? el.duration : 0,
-        paused: !el || el.paused,
+        time: curTime,
+        duration: dur,
+        paused,
         host: location.host,
         clicked: Date.now() - clickedAt < 5000, // you just picked something, vs. autoplay moving on
       },
     });
-  }, 250);
+  }
+  setInterval(reportTrack, 120);
 
   // ---------- the on-page panel (works without the app) ----------
   const PRESETS = {
@@ -945,10 +968,11 @@
     } else if (message.type === 'control') {
       const el = playing();
       const { action, time } = message;
-      if (action === 'next') act('nexttrack');
-      else if (action === 'prev') act('previoustrack');
+      if (action === 'next') { act('nexttrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
+      else if (action === 'prev') { act('previoustrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
       else if (action === 'seek') {
         if (!act('seekto', time) && el) el.currentTime = time;
+        setTimeout(reportTrack, 40);
       } else if (action === 'resume') {
         // Only ever starts things: the iPhone app asks for this after going to the background.
         const target = el || [...known].find((candidate) => candidate.currentTime > 0);

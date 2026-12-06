@@ -106,6 +106,9 @@
     const wake = () => { if (ctx.state !== 'running') ctx.resume().catch(() => {}); };
     el.addEventListener('play', wake);
     el.addEventListener('playing', wake);
+    for (const ev of ['play', 'playing', 'pause', 'seeked', 'loadedmetadata', 'durationchange', 'ratechange', 'ended']) {
+      el.addEventListener(ev, () => reportTrack());
+    }
     wake();
   }
 
@@ -127,6 +130,50 @@
     if (!handlers[action]) return false;
     try { handlers[action]({ action, seekTime }); return true; } catch { return false; }
   };
+
+  // Trigger instant track push when the site swaps MediaSession metadata on song switch
+  let lastUrl = '';
+  let clickedAt = 0;
+  let lastMetaKey = '';
+  let metaSwitchedAt = 0;
+  function reportTrack() {
+    if (location.href !== lastUrl && location.href !== 'about:blank') {
+      lastUrl = location.href;
+      send({ type: 'nav', url: lastUrl });
+    }
+    const info = navigator.mediaSession && navigator.mediaSession.metadata;
+    if (!info || !info.title) return;
+    const key = `${info.title}\n${info.artist || ''}`;
+    if (key !== lastMetaKey) {
+      lastMetaKey = key;
+      metaSwitchedAt = Date.now();
+    }
+    const el = playing();
+    const dur = el && Number.isFinite(el.duration) ? el.duration : 0;
+    let curTime = el ? el.currentTime : 0;
+    let paused = !el || el.paused;
+    // Right after metadata changes, sites briefly keep the previous song's tail currentTime
+    if (Date.now() - metaSwitchedAt < 1200 && el && (el.readyState < 2 || el.seeking || (dur > 10 && curTime > dur - 2.5))) {
+      curTime = 0;
+      paused = true;
+    }
+    const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
+    send({
+      type: 'track',
+      track: {
+        title: info.title,
+        artist: info.artist || '',
+        album: info.album || '',
+        art,
+        time: curTime,
+        duration: dur,
+        paused,
+        rate: el ? el.playbackRate : 1,
+        host: location.host,
+        clicked: Date.now() - clickedAt < 5000,
+      },
+    });
+  }
 
   const playing = () => {
     let fallback = null;
@@ -220,14 +267,17 @@
         } else if (msg.type === 'control') {
           const el = playing();
           const { action, time } = msg;
-          if (action === 'next') act('nexttrack');
-          else if (action === 'prev') act('previoustrack');
+          if (action === 'next') { act('nexttrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
+          else if (action === 'prev') { act('previoustrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
           else if (action === 'seek') {
             if (!act('seekto', time) && el) el.currentTime = time;
+            setTimeout(reportTrack, 40);
           } else if (action === 'toggle' && el) {
-            if (act(el.paused ? 'play' : 'pause')) return;
-            if (el.paused) el.play().catch(() => {});
-            else el.pause();
+            if (!act(el.paused ? 'play' : 'pause')) {
+              if (el.paused) el.play().catch(() => {});
+              else el.pause();
+            }
+            setTimeout(reportTrack, 40);
           }
         }
       };
@@ -276,8 +326,6 @@
     return { bars, peak, rms: Math.sqrt(sum / outData.length), outPeak };
   }
 
-  let lastUrl = '';
-  let clickedAt = 0;
   window.addEventListener('pointerdown', () => { clickedAt = Date.now(); }, true);
 
   setInterval(() => {
@@ -291,29 +339,5 @@
     wasActive = active;
   }, 40);
 
-  setInterval(() => {
-    if (location.href !== lastUrl && location.href !== 'about:blank') {
-      lastUrl = location.href;
-      send({ type: 'nav', url: lastUrl });
-    }
-    const info = navigator.mediaSession && navigator.mediaSession.metadata;
-    if (!info || !info.title) return;
-    const el = playing();
-    const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
-    send({
-      type: 'track',
-      track: {
-        title: info.title,
-        artist: info.artist || '',
-        album: info.album || '',
-        art,
-        time: el ? el.currentTime : 0,
-        duration: el && Number.isFinite(el.duration) ? el.duration : 0,
-        paused: !el || el.paused,
-        rate: el ? el.playbackRate : 1,
-        host: location.host,
-        clicked: Date.now() - clickedAt < 5000,
-      },
-    });
-  }, 250);
+  setInterval(reportTrack, 120);
 })();

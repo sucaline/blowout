@@ -196,7 +196,7 @@ fn web_open(
     let init_js = GUEST_TEMPLATE.replace("__BLOWOUT_TOKEN__", state.hub.token());
     let mut builder = WebviewBuilder::new("player", WebviewUrl::External(parsed))
         .initialization_script(&init_js)
-        .additional_browser_args("--autoplay-policy=no-user-gesture-required");
+        .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
 
     // Persist cookies/logins in app data dir
     if let Ok(data) = app.path().app_data_dir() {

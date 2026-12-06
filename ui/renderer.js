@@ -157,14 +157,17 @@ function setTrack(info) {
   return true;
 }
 
-// Pages report their position four times a second; fill the gaps so lyrics move smoothly
-// and stay locked in sync even when BLOWOUT changes playback speed.
+// Pages report their position frequently + immediately on play/seek/track switch; fill the gaps
+// smoothly and clamp to [0, duration] so song switches never overshoot or drift.
 function position() {
   if (!track) return 0;
   if (source === 'file') return local.currentTime;
-  if (track.paused) return track.time;
+  const dur = track.duration || 0;
+  if (track.paused) return dur > 0 ? Math.min(dur, Math.max(0, track.time)) : Math.max(0, track.time);
   const effRate = params.speed && params.speed !== 1 ? params.speed : (track.rate || 1);
-  return track.time + Math.min(1, (performance.now() - track.at) / 1000) * effRate;
+  const ageSec = Math.max(0, Math.min(1.5, (performance.now() - track.at) / 1000));
+  const est = Math.max(0, track.time + ageSec * effRate);
+  return dur > 0 ? Math.min(dur, est) : est;
 }
 const duration = () => (source === 'file' ? local.duration || 0 : track ? track.duration : 0);
 const isPaused = () => (source === 'file' ? local.paused : !track || track.paused);
@@ -493,28 +496,48 @@ function renderLyricsList(lines, timed) {
   if (translating) loadTranslation();
 }
 
+const lyricsCache = new Map();
+
 async function loadLyrics() {
   const mine = track.key;
   if (!opt('lyrics')) return lyricsNote('Lyrics are turned off in Settings.', true);
+
+  // Instant hit if we already fetched lyrics for this song
+  if (lyricsCache.has(mine)) {
+    const cached = lyricsCache.get(mine);
+    if (cached.instrumental) return lyricsNote('Instrumental. Just vibes.', true);
+    if (!cached.lines) return lyricsNote('No lyrics found for this one.', true);
+    renderLyricsList(cached.lines, cached.timed);
+    return;
+  }
+
   lyricsNote('Looking for lyrics…');
-  // Wait until the player reports a real duration (up to 2.4s) so sped-up/slowed edits stretch accurately.
-  for (let waited = 0; waited < 2400 && !duration(); waited += 150) {
-    await new Promise((resolve) => setTimeout(resolve, 150));
+  // Wait briefly (up to 350ms) for player metadata duration so song switches stay snappy
+  for (let waited = 0; waited < 350 && !duration(); waited += 50) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
     if (!track || track.key !== mine) return;
   }
   if (!track || track.key !== mine) return;
+  const fetchedDur = duration();
   const hit = await window.boost.lyrics({
     title: track.title,
     artist: track.artist,
-    duration: duration(),
+    duration: fetchedDur,
     strict: source === 'file',
   });
   if (!track || track.key !== mine) return;
-  if (hit && hit.instrumental) return lyricsNote('Instrumental. Just vibes.', true);
-  if (!hit || (!hit.synced && !hit.plain)) return lyricsNote('No lyrics found for this one.', true);
+  if (hit && hit.instrumental) {
+    lyricsCache.set(mine, { instrumental: true });
+    return lyricsNote('Instrumental. Just vibes.', true);
+  }
+  if (!hit || (!hit.synced && !hit.plain)) {
+    lyricsCache.set(mine, { lines: null });
+    return lyricsNote('No lyrics found for this one.', true);
+  }
 
   const timed = Boolean(hit.synced && hit.synced.length);
   const lines = timed ? hit.synced : hit.plain.split('\n').map((text) => ({ t: 0, text }));
+  lyricsCache.set(mine, { lines, timed });
   renderLyricsList(lines, timed);
 }
 
@@ -895,46 +918,71 @@ function drawNowPlaying(clipping) {
 }
 
 let meterIdleFrames = 0;
+let displayBars = [];
 function draw() {
   const nowTs = performance.now();
-  const stale = nowTs - meterAt > 300;
-  if (stale) meter = { bars: [], peak: 0 };
+  // Generous 2.2s stale window so background Chrome tabs (1 Hz timer throttling) never blink the meter blank
+  const stale = nowTs - meterAt > 2200;
+  if (stale) meter = { bars: [], peak: 0, rms: 0 };
   const activeNow = Boolean(track && stage.dataset.view === 'now');
   const clipping = nowTs < clipUntil;
-  const hasBars = meter.bars.length > 0;
+  const targetBars = meter.bars || [];
+  const hasBars = targetBars.length > 0;
 
+  if (hasBars) {
+    if (displayBars.length !== targetBars.length) displayBars = targetBars.slice();
+    else {
+      for (let i = 0; i < targetBars.length; i++) {
+        const tgt = targetBars[i];
+        displayBars[i] += (tgt - displayBars[i]) * (tgt > displayBars[i] ? 0.55 : 0.16);
+      }
+    }
+  } else if (displayBars.length) {
+    let anyLeft = false;
+    for (let i = 0; i < displayBars.length; i++) {
+      displayBars[i] *= 0.82;
+      if (displayBars[i] > 1.5) anyLeft = true;
+      else displayBars[i] = 0;
+    }
+    if (!anyLeft) displayBars = [];
+  }
+
+  const barsVisible = displayBars.length > 0;
   // Performance optimization: skip redundant canvas redraws once idle and cleared
-  if (hasBars || clipping || meterIdleFrames < 2) {
-    meterIdleFrames = hasBars || clipping ? 0 : meterIdleFrames + 1;
+  if (barsVisible || clipping || meterIdleFrames < 2) {
+    meterIdleFrames = barsVisible || clipping ? 0 : meterIdleFrames + 1;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.round(canvas.clientWidth * dpr);
     const h = Math.round(canvas.clientHeight * dpr);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    g.clearRect(0, 0, w, h);
-    const n = meter.bars.length;
-    if (n) {
-      const gap = Math.max(dpr * 1.5, Math.round(dpr * 2));
-      const bw = Math.max(dpr, (w - gap * (n - 1)) / n);
-      const radius = Math.min(bw / 2, 3 * dpr);
-      for (let i = 0; i < n; i++) {
-        const level = meter.bars[i] / 255;
-        const bh = Math.max(2 * dpr, level * h);
-        const x = i * (bw + gap);
-        const y = h - bh;
-        g.fillStyle = level > 0.9 ? barColors.hot : level > 0.72 ? barColors.mid : barColors.low;
-        g.beginPath();
-        g.roundRect(x, y, bw, bh, [radius, radius, radius, radius]);
-        g.fill();
+    if (w > 0 && h > 0) {
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      g.clearRect(0, 0, w, h);
+      const n = displayBars.length;
+      if (n) {
+        const gap = Math.max(dpr * 1.5, Math.round(dpr * 2));
+        const bw = Math.max(dpr, (w - gap * (n - 1)) / n);
+        const radius = Math.min(bw / 2, 3 * dpr);
+        for (let i = 0; i < n; i++) {
+          const level = displayBars[i] / 255;
+          const bh = Math.max(2 * dpr, level * h);
+          const x = i * (bw + gap);
+          const y = h - bh;
+          g.fillStyle = level > 0.9 ? barColors.hot : level > 0.72 ? barColors.mid : barColors.low;
+          g.beginPath();
+          g.roundRect(x, y, bw, bh, [radius, radius, radius, radius]);
+          g.fill();
+        }
       }
     }
     // Output level in dBFS (0 = digital maximum). Smoothed so the number is readable.
-    const target = meter.rms > 0 ? Math.max(-60, 20 * Math.log10(meter.rms)) : -60;
+    const rmsVal = meter.rms > 0 ? meter.rms : 0;
+    const target = rmsVal > 0 ? Math.max(-60, 20 * Math.log10(rmsVal)) : -60;
     shownDb += (target - shownDb) * (target > shownDb ? 0.5 : 0.15);
-    setText($('level'), meter.rms > 0 ? `${shownDb.toFixed(1)} dBFS` : '— dBFS');
-    $('level').classList.toggle('hot', shownDb > -6);
+    setText($('level'), rmsVal > 0 ? `${shownDb.toFixed(1)} dBFS` : '— dBFS');
+    $('level').classList.toggle('hot', rmsVal > 0 && shownDb > -6);
     $('clip-light').classList.toggle('on', clipping);
     if (!clipping && $('over').textContent.trim()) $('over').innerHTML = '&nbsp;';
     updateEngineStatus(clipping);

@@ -1,6 +1,6 @@
 [package]
 name = "blowout"
-version = "2.1.0"
+version = "2.1.1"
 description = "Bass boost and loud the hell out of any song, live."
 authors = ["sucaline"]
 license = "GPL-3.0-or-later"

@@ -314,18 +314,20 @@
       surf.store.hasSnow = true;
     }
 
-    function spawnPowder(x, y, vx, vy) {
-      if (powder.length >= 110) return;
-      const pushX = clamp(vx * 0.24, -3.2, 3.2) + (Math.random() - 0.5) * 1.1;
-      const pushY = clamp(vy * 0.14, -2.2, 1.2) - 0.45 - Math.random() * 0.75;
+    function spawnPowder(x, y, vx, vy, fromSurf = null) {
+      if (powder.length >= 160) return;
+      const pushX = clamp(vx * 0.34, -4.2, 4.2) + (Math.random() - 0.5) * 1.1;
+      const pushY = clamp(vy * 0.22, -3.2, 1.4) - 0.5 - Math.random() * 0.7;
       powder.push({
         x: x + (Math.random() - 0.5) * 4,
         y: y - Math.random() * 2,
         vx: pushX,
         vy: pushY,
-        r: 0.9 + Math.random() * 1.35,
+        r: 0.95 + Math.random() * 1.35,
         life: 1,
-        decay: 0.016 + Math.random() * 0.016,
+        decay: 0.008 + Math.random() * 0.01,
+        canReland: true,
+        fromSurf,
       });
     }
 
@@ -334,6 +336,8 @@
       const dist = Math.hypot(x1 - x0, y1 - y0);
       const steps = clamp(Math.ceil(dist / 10), 1, 8);
       const rSq = BRUSH_R * BRUSH_R;
+      const pushDir = Math.abs(vx) > 0.2 ? (vx > 0 ? 1 : -1) : 0;
+      const flickUp = vy < -2.4;
 
       for (let st = 1; st <= steps; st++) {
         const t = st / steps;
@@ -348,9 +352,12 @@
           if (cx + BRUSH_R < surf.left || cx - BRUSH_R > surf.right) continue;
 
           const bins = surf.bins;
+          const caps = surf.caps;
+          const n = bins.length;
           const bStart = Math.max(0, Math.floor((cx - BRUSH_R - surf.left) / STEP));
-          const bEnd = Math.min(bins.length - 1, Math.ceil((cx + BRUSH_R - surf.left) / STEP));
-          let wiped = 0;
+          const bEnd = Math.min(n - 1, Math.ceil((cx + BRUSH_R - surf.left) / STEP));
+          let moved = 0;
+          let pushedMass = 0;
 
           for (let i = bStart; i <= bEnd; i++) {
             const cur = bins[i];
@@ -363,27 +370,76 @@
             if (d2 >= rSq) continue;
 
             const norm = 1 - Math.sqrt(d2) / BRUSH_R;
-            // Clean carve in center, soft feathered wipe at edge
-            const cut = cur * Math.min(1, norm * 1.75);
-            bins[i] = cur - cut < 0.1 ? 0 : cur - cut;
-            wiped += cut;
-            if (cut > 0.25 && Math.random() < 0.45) {
-              spawnPowder(bx, by, vx, vy);
+            const take = cur * Math.min(1, norm * 1.45);
+            bins[i] = cur - take < 0.08 ? 0 : cur - take;
+            moved += take;
+
+            if (flickUp) {
+              // Flicking upward tosses real snow into the air so it arcs and lands again
+              if (take > 0.18) spawnPowder(bx, by, vx, vy, surf);
+            } else {
+              // Plow snow sideways with the cursor instead of erasing it
+              pushedMass += take;
+              if (take > 0.35 && Math.random() < 0.3) {
+                spawnPowder(bx, by, vx, vy, surf);
+              }
             }
           }
 
-          if (wiped > 0) {
-            // Gently round off the steep snowbanks left along the edges of the wiped track
-            const rLo = Math.max(1, bStart - 2);
-            const rHi = Math.min(bins.length - 2, bEnd + 2);
-            for (let i = rLo; i <= rHi; i++) {
-              const dl = bins[i] - bins[i - 1];
-              if (dl > 1.1) { const m = (dl - 1.1) * 0.35; bins[i] -= m; bins[i - 1] += m; }
-              const dr = bins[i] - bins[i + 1];
-              if (dr > 1.1) { const m = (dr - 1.1) * 0.35; bins[i] -= m; bins[i + 1] += m; }
+          // Deposit plowed snow right ahead of the cursor (or spill it off the card edge!)
+          if (pushedMass > 0.05) {
+            const dir = pushDir !== 0 ? pushDir : (cx < (surf.left + surf.right) * 0.5 ? -1 : 1);
+            const frontIdx = dir > 0 ? bEnd + 1 : bStart - 1;
+            const maxPlowCap = (j) => Math.min(surf.maxDepth * 1.65, caps[j] * 1.35 + 1.2);
+            let rem = pushedMass * 0.92;
+
+            // Spread the bulldozed snow mound across the leading edge ahead of the cursor
+            for (let k = 0; k < 5 && rem > 0.05; k++) {
+              const j = frontIdx + dir * k;
+              if (j < 0 || j >= n) {
+                // Reached the end of the surface: spill the plowed snow right off the side!
+                const spills = clamp(Math.ceil(rem / 1.1), 1, 5);
+                for (let sp = 0; sp < spills; sp++) {
+                  const ex = dir < 0 ? surf.left - 1 : surf.right + 1;
+                  const ey = cornerY(surf, dir < 0 ? surf.left : surf.right);
+                  spawnPowder(ex, ey, vx * 1.1 + dir * 1.2, vy * 0.6 - 0.3, surf);
+                }
+                rem = 0;
+                break;
+              }
+              const capJ = maxPlowCap(j);
+              const room = Math.max(0, capJ - bins[j]);
+              const put = Math.min(rem * (k === 0 ? 0.5 : 0.65), room);
+              bins[j] += put;
+              rem -= put;
             }
+            // Any extra snow that didn't fit tumbles over the pile as real snow crumbs
+            if (rem > 0.25) {
+              const tipIdx = clamp(frontIdx, 0, n - 1);
+              const tx = surf.left + (tipIdx + 0.5) * STEP;
+              const ty = cornerY(surf, tx) - bins[tipIdx];
+              spawnPowder(tx, ty, vx + dir * 1.4, vy - 0.6, surf);
+            }
+          }
+
+          if (moved > 0) {
+            // Smoothly relax the plowed snowbank so it stays organic and never forms vertical spikes
+            const rLo = Math.max(1, bStart - 6);
+            const rHi = Math.min(n - 2, bEnd + 6);
+            for (let pass = 0; pass < 2; pass++) {
+              for (let i = rLo; i <= rHi; i++) {
+                const dl = bins[i] - bins[i - 1];
+                if (dl > 1.05) { const m = (dl - 1.05) * 0.38; bins[i] -= m; bins[i - 1] += m; }
+                const dr = bins[i] - bins[i + 1];
+                if (dr > 1.05) { const m = (dr - 1.05) * 0.38; bins[i] -= m; bins[i + 1] += m; }
+              }
+            }
+            // Keep corners cleanly tapered
+            bins[0] = Math.min(bins[0], caps[0]);
+            bins[n - 1] = Math.min(bins[n - 1], caps[n - 1]);
+
             let any = false;
-            for (let i = 0; i < bins.length; i++) {
+            for (let i = 0; i < n; i++) {
               if (bins[i] > 0.08) { any = true; break; }
             }
             surf.store.hasSnow = any;
