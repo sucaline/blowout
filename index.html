@@ -376,6 +376,18 @@
                     <option value="base">Accurate (whisper-base · ~75 MB)</option>
                   </select>
                 </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Transcription hardware</p>
+                    <p class="hint">Auto tries NVIDIA CUDA, then DirectML GPU, then CPU.</p>
+                  </div>
+                  <select id="set-whisper-device" class="select" aria-label="Transcription hardware">
+                    <option value="auto">Auto (CUDA → GPU → CPU)</option>
+                    <option value="cuda">CUDA (NVIDIA)</option>
+                    <option value="dml">DirectML GPU</option>
+                    <option value="cpu">CPU only</option>
+                  </select>
+                </div>
               </section>
 
               <section class="card">

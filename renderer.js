@@ -527,6 +527,7 @@ let liveQueue = [];
 let liveBusy = false;
 
 const whisperModel = () => localStorage.getItem('whisper-model') || 'tiny';
+const whisperDevice = () => localStorage.getItem('whisper-device') || 'auto';
 
 function updateTranscribeBtn() {
   const btn = $('transcribe');
@@ -575,6 +576,7 @@ async function transcribeLocalFile() {
   if (!currentFile || !track) return;
   const mine = track.key;
   const model = whisperModel();
+  const device = whisperDevice();
   const cacheKey = `${mine}\n${model}`;
   if (transcriptCache.has(cacheKey)) {
     renderLyricsList(transcriptCache.get(cacheKey), true);
@@ -592,6 +594,7 @@ async function transcribeLocalFile() {
     const res = await window.boost.transcribe({
       pcm: new Uint8Array(pcm16.buffer),
       model,
+      device,
       offsetSec: 0,
     });
     if (!track || track.key !== mine) return;
@@ -606,7 +609,8 @@ async function transcribeLocalFile() {
     }
     transcriptCache.set(cacheKey, lines);
     renderLyricsList(lines, true);
-    showStatus(`Transcribed ${lines.length} lines locally.`);
+    const via = res && res.backend ? ` (${res.backend})` : '';
+    showStatus(`Transcribed ${lines.length} lines locally${via}.`);
   } catch (err) {
     lyricsNote(`Couldn't decode audio: ${err.message || err}`, true);
   } finally {
@@ -624,6 +628,7 @@ async function drainLiveQueue() {
     const res = await window.boost.transcribe({
       pcm: chunk.pcm,
       model: whisperModel(),
+      device: whisperDevice(),
       offsetSec: chunk.startTime || 0,
     });
     if (!liveTranscribing || !track || track.key !== mine) return;
@@ -792,6 +797,7 @@ let clipUntil = 0;
 let meterAt = 0;
 let shownDb = -60;
 let bass = 0;
+let clipAmt = 0;
 
 window.boost.onMeter((m) => {
   meter = m;
@@ -832,12 +838,16 @@ function drawNowPlaying(clipping) {
     }
   }
 
-  // Everything on this screen breathes with the low end and glitches when it clips.
+  // Everything on this screen breathes with the low end; clip effects smoothly fade in and dissolve out.
   const low = meter.bars.length ? meter.bars.slice(0, 8).reduce((a, b) => a + b, 0) / (8 * 255) : 0;
   bass += (low - bass) * (low > bass ? 0.5 : 0.12);
   const calm = opt('calm');
+  const clipTarget = clipping && !calm ? 1 : 0;
+  clipAmt += (clipTarget - clipAmt) * (clipTarget > clipAmt ? 0.24 : 0.055);
+  if (clipAmt < 0.005) clipAmt = 0;
   stage.style.setProperty('--bass', calm ? '0' : bass.toFixed(3));
-  stage.classList.toggle('clipping', clipping && !calm);
+  stage.style.setProperty('--clip', calm ? '0' : clipAmt.toFixed(3));
+  stage.classList.toggle('clipping', clipAmt > 0.02 && !calm);
   if (shaderBg) shaderBg.setBass(calm ? 0 : bass);
 }
 
@@ -1084,6 +1094,13 @@ if (whisperSelect) {
   whisperSelect.value = whisperModel();
   whisperSelect.addEventListener('change', () => {
     localStorage.setItem('whisper-model', whisperSelect.value);
+  });
+}
+const whisperDeviceSelect = $('set-whisper-device');
+if (whisperDeviceSelect) {
+  whisperDeviceSelect.value = whisperDevice();
+  whisperDeviceSelect.addEventListener('change', () => {
+    localStorage.setItem('whisper-device', whisperDeviceSelect.value);
   });
 }
 
