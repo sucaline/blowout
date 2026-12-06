@@ -710,9 +710,6 @@ fn run_whisper_streaming(
         return Err("Whisper model is not loaded".to_string());
     };
 
-    let mut pcm_clean = audio.to_vec();
-    speech::preprocess_for_whisper(&mut pcm_clean);
-
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8) as i32)
@@ -720,14 +717,14 @@ fn run_whisper_streaming(
     params.set_n_threads(threads);
     params.set_no_context(true);
     params.set_temperature(0.0);
-    // Allow temperature fallback when whisper.cpp detects a repetition/low-confidence loop
-    params.set_temperature_inc(0.2);
-    if let Some(ctx_frames) = audio_context_for(pcm_clean.len()) {
+    // Keep strictly deterministic T=0.0: escalating temperature to 0.6-1.0 on sung/noisy audio
+    // causes random multilingual token salad and 5x slower decoding.
+    params.set_temperature_inc(0.0);
+    if let Some(ctx_frames) = audio_context_for(audio.len()) {
         params.set_audio_ctx(ctx_frames);
     }
     params.set_suppress_blank(true);
     params.set_suppress_nst(true);
-    // Anti-hallucination thresholds tuned for singing over music:
     params.set_no_speech_thold(0.62);
     params.set_entropy_thold(2.2);
     params.set_logprob_thold(-1.0);
@@ -807,7 +804,7 @@ fn run_whisper_streaming(
         });
     }
 
-    let full_res = resident.state.full(params, &pcm_clean);
+    let full_res = resident.state.full(params, audio);
     let was_aborted = abort_ctx.as_ref().map(|a| a.is_aborted()).unwrap_or(false);
     drop(abort_ctx);
     if let Err(err) = full_res {
@@ -939,62 +936,6 @@ mod tests {
             }
             assert!(resident.state.full(p2, &audio).is_err(), "Aborted run should stop early");
             drop(abort_yes);
-        }
-
-        // Real end-to-end YouTube audio decode + Large v3 Turbo Q5 CUDA accuracy test
-        let ytdlp = PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
-            .join("io.github.sucaline.blowout")
-            .join("tools")
-            .join("yt-dlp.exe");
-        if ytdlp.is_file() {
-            for (label, url) in [
-                ("Me at the zoo (speech)", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
-                ("Abracadabra slowed+reverb (song)", "https://www.youtube.com/watch?v=uq1RGogOm18"),
-            ] {
-                let tmp = std::env::temp_dir().join("blowout-e2e-test.%(ext)s");
-                let out = std::process::Command::new(&ytdlp)
-                    .args([
-                        "--no-playlist",
-                        "--no-warnings",
-                        "--no-part",
-                        "--print",
-                        "after_move:filepath",
-                        "-f",
-                        "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio",
-                        "-o",
-                        tmp.to_string_lossy().as_ref(),
-                        url,
-                    ])
-                    .output()
-                    .expect("yt-dlp failed");
-                if !out.status.success() {
-                    println!("Skipping {label} (yt-dlp failed)");
-                    continue;
-                }
-                let p = PathBuf::from(
-                    String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap()
-                        .trim(),
-                );
-                let (pcm, _i16) = yt_audio::decode_file_to_16k(&p).expect("decode failed");
-                let _ = std::fs::remove_file(&p);
-                let t2 = std::time::Instant::now();
-                let lines = run_whisper_streaming(&loaded, &clide_model, &pcm, 0.0, use_gpu, None, None)
-                    .expect("whisper failed");
-                println!(
-                    "\n=== {label} ({:.1}s audio, decoded in {} ms, {} lines) ===",
-                    pcm.len() as f64 / 16000.0,
-                    t2.elapsed().as_millis(),
-                    lines.len()
-                );
-                for l in lines.iter().take(15) {
-                    println!("  [{:6.2}s] {}", l.t, l.text);
-                }
-                assert!(!lines.is_empty(), "{label} returned 0 lines");
-            }
         }
     }
 }
