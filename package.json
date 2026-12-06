@@ -1,43 +1,18 @@
 {
   "name": "blowout",
   "productName": "BLOWOUT",
-  "version": "1.4.1",
+  "version": "2.0.0",
   "description": "Bass boost and loud the hell out of any song, live.",
   "author": "sucaline",
-  "main": "main.js",
   "license": "GPL-3.0-or-later",
   "private": true,
   "scripts": {
-    "postinstall": "node node_modules/electron/install.js",
-    "start": "electron .",
-    "selftest": "electron . --selftest",
-    "build": "electron-packager . BLOWOUT --platform=win32 --arch=x64 --out=dist --overwrite --icon=icon.ico --extra-resource=extension --download.mirrorOptions.mirror=https://github.com/castlabs/electron-releases/releases/download/ --ignore=\"^/(dist|docs|extension|selftest|\\.claude|\\.github)|^/node_modules/onnxruntime-node/bin/napi-v6/(darwin|linux|win32/arm64)|^/node_modules/onnxruntime-web/dist/.*\\.(wasm|map)$|^/node_modules/onnxruntime-web/dist/ort\\.(webgl|all\\.bundle|training)|^/node_modules/(@img|sharp)(/|$)|\\.(map|d\\.ts|d\\.mts|d\\.cts)$\" && node scripts/prune-dist.js",
-    "installer": "npm run build && electron-builder --win nsis --x64 --prepackaged dist/BLOWOUT-win32-x64"
-  },
-  "build": {
-    "appId": "io.github.sucaline.blowout",
-    "productName": "BLOWOUT",
-    "compression": "maximum",
-    "directories": {
-      "output": "dist/installer"
-    },
-    "win": {
-      "icon": "icon.ico",
-      "signAndEditExecutable": false
-    },
-    "nsis": {
-      "artifactName": "BLOWOUT-Setup-${version}.${ext}",
-      "shortcutName": "BLOWOUT"
-    }
+    "dev": "tauri dev",
+    "start": "tauri dev",
+    "build": "tauri build",
+    "installer": "tauri build"
   },
   "devDependencies": {
-    "@electron/packager": "^20.3.0",
-    "electron": "github:castlabs/electron-releases#v45.2.1+wvcus",
-    "electron-builder": "^26.18.0"
-  },
-  "dependencies": {
-    "@huggingface/transformers": "^4.3.2",
-    "@xhayper/discord-rpc": "^1.5.1",
-    "ws": "^8.22.2"
+    "@tauri-apps/cli": "^2.13.0"
   }
 }

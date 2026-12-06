@@ -31,11 +31,10 @@ npm install
 npm start
 ```
 
-`npm run build` makes a double-click `BLOWOUT.exe` in `dist/BLOWOUT-win32-x64`.
-
-`npm run installer` makes `dist/installer/BLOWOUT-Setup-<version>.exe`, a one-click installer that
-puts BLOWOUT in the Start menu and on the desktop, with an uninstaller. It is not code-signed, so
-Windows SmartScreen will warn the first time it runs (More info, then Run anyway).
+`npm run build` builds the native Tauri v2 + Rust binary (`src-tauri/target/release/blowout.exe`) and
+one-click NSIS installer (`src-tauri/target/release/bundle/nsis/BLOWOUT_<version>_x64-setup.exe`)
+that puts BLOWOUT in the Start menu and on the desktop, with an uninstaller. It is not code-signed,
+so Windows SmartScreen will warn the first time it runs (More info, then Run anyway).
 
 - **Links:** the address bar takes a link, a `spotify:` URI, or plain words (searches YouTube).
 - **Files:** OPEN FILE or drag one in (.mp3, .wav, .flac, .ogg, .m4a).

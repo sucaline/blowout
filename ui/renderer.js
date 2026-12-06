@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 // ---------- settings (kept in this window's storage) ----------
-const OPT_DEFAULTS = { autonow: true, lyrics: true, calm: false, top: false, login: false };
+const OPT_DEFAULTS = { autonow: true, lyrics: true, calm: false, snow: false, top: false, login: false };
 const opt = (name) => {
   const saved = localStorage.getItem('opt-' + name);
   return saved === null ? OPT_DEFAULTS[name] : saved === 'on';
@@ -120,6 +120,7 @@ function setView(name, leaving) {
   stage.dataset.view = name;
   if (appShell) appShell.classList.remove('nav-open');
   updateNav();
+  if (typeof snowOverlay !== 'undefined' && snowOverlay) snowOverlay.rescan();
 }
 
 let statusTimer;
@@ -156,12 +157,14 @@ function setTrack(info) {
   return true;
 }
 
-// Pages report their position four times a second; fill the gaps so lyrics move smoothly.
+// Pages report their position four times a second; fill the gaps so lyrics move smoothly
+// and stay locked in sync even when BLOWOUT changes playback speed.
 function position() {
   if (!track) return 0;
   if (source === 'file') return local.currentTime;
   if (track.paused) return track.time;
-  return track.time + Math.min(1, (performance.now() - track.at) / 1000) * (track.rate || 1);
+  const effRate = params.speed && params.speed !== 1 ? params.speed : (track.rate || 1);
+  return track.time + Math.min(1, (performance.now() - track.at) / 1000) * effRate;
 }
 const duration = () => (source === 'file' ? local.duration || 0 : track ? track.duration : 0);
 const isPaused = () => (source === 'file' ? local.paused : !track || track.paused);
@@ -253,6 +256,9 @@ const toggleRack = () => {
   const hidden = appShell.classList.toggle('rack-hidden');
   $('rack-toggle').classList.toggle('active', !hidden);
   $('rack-toggle').setAttribute('aria-pressed', String(!hidden));
+  if (typeof snowOverlay !== 'undefined' && snowOverlay) {
+    setTimeout(() => snowOverlay.rescan(), 120);
+  }
 };
 $('rack-toggle').addEventListener('click', toggleRack);
 
@@ -462,7 +468,6 @@ function updateActiveWords(el, frac) {
         w.el.classList.remove('w-cur');
         w.el.classList.add('w-done');
         w.state = 2;
-        w.pct = 100;
       }
     } else if (frac >= w.start) {
       if (w.state !== 1) {
@@ -470,16 +475,9 @@ function updateActiveWords(el, frac) {
         w.el.classList.add('w-cur');
         w.state = 1;
       }
-      // Quantize to 2% steps to minimize DOM style writes while staying visually silky
-      const pct = Math.round(((frac - w.start) / Math.max(0.01, w.end - w.start)) * 50) * 2;
-      if (pct !== w.pct) {
-        w.el.style.setProperty('--wp', `${pct}%`);
-        w.pct = pct;
-      }
     } else if (w.state !== 0) {
       w.el.classList.remove('w-cur', 'w-done');
       w.state = 0;
-      w.pct = -1;
     }
   }
 }
@@ -499,8 +497,11 @@ async function loadLyrics() {
   const mine = track.key;
   if (!opt('lyrics')) return lyricsNote('Lyrics are turned off in Settings.', true);
   lyricsNote('Looking for lyrics…');
-  // A page names the song before it knows how long it is; the length helps find the right lyrics.
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  // Wait until the player reports a real duration (up to 2.4s) so sped-up/slowed edits stretch accurately.
+  for (let waited = 0; waited < 2400 && !duration(); waited += 150) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    if (!track || track.key !== mine) return;
+  }
   if (!track || track.key !== mine) return;
   const hit = await window.boost.lyrics({
     title: track.title,
@@ -666,8 +667,20 @@ window.boost.onPcm((chunk) => {
 
 window.boost.onTranscribeProgress((p) => {
   if (!p || (!transcribingFile && !liveTranscribing)) return;
-  if (p.status === 'progress' && typeof p.progress === 'number') {
-    const label = `Downloading local Whisper model… ${p.progress}%`;
+  if (p.status === 'chunk' && Array.isArray(p.lines) && p.lines.length && transcribingFile) {
+    // Stream transcribed lines onto screen as each 30s segment completes!
+    if (!lyrics || !lyrics.timed) {
+      renderLyricsList(p.lines, true);
+    } else {
+      for (const line of p.lines) {
+        const el = makeLyricElement(line, true);
+        lyrics.lines.push(line);
+        lyrics.els.push(el);
+        box.appendChild(el);
+      }
+    }
+  } else if (p.status === 'progress' && typeof p.progress === 'number') {
+    const label = `${p.label || 'Downloading Whisper model'}… ${p.progress}%`;
     if (!lyrics) lyricsNote(label);
     showStatus(label);
   } else if (p.status === 'transcribing' && transcribingFile && !lyrics) {
@@ -1018,8 +1031,18 @@ const flip = (name, after) => [() => opt(name), (on) => { setOpt(name, on); if (
 const calmBody = () => {
   document.body.classList.toggle('calm', opt('calm'));
   syncShaderPause();
+  syncSnow();
 };
 const hostFlags = () => window.boost.appSettings({ alwaysOnTop: opt('top'), openAtLogin: opt('login') });
+
+// ---------- Falling Snow Overlay (surface-accumulating + cursor-wipeable) ----------
+const snowOverlay = window.createSnowOverlay ? window.createSnowOverlay($('snow-canvas')) : null;
+function syncSnow() {
+  if (!snowOverlay) return;
+  const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  snowOverlay.setEnabled(opt('snow'));
+  snowOverlay.setPaused(opt('calm') || reduced);
+}
 
 // ---------- WebGL Background Shaders (Waves / Mesh / Silk + custom color) ----------
 const shaderBg = window.createShaderBg ? window.createShaderBg($('shader-bg')) : null;
@@ -1061,12 +1084,14 @@ if ($('shader-color')) {
   $('shader-color').addEventListener('input', () => applyShader(shaderMode, $('shader-color').value));
 }
 
+bindSwitch('set-snow', ...flip('snow', syncSnow));
 bindSwitch('set-calm', ...flip('calm', calmBody));
 bindSwitch('set-autonow', ...flip('autonow'));
 bindSwitch('set-lyrics', ...flip('lyrics', () => { if (track) loadLyrics(); }));
 bindSwitch('set-top', ...flip('top', hostFlags));
 bindSwitch('set-login', ...flip('login', hostFlags));
 calmBody();
+syncSnow();
 applyShader(shaderMode, shaderColor);
 if (opt('top')) hostFlags();
 

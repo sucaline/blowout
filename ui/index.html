@@ -3,8 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; media-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:">
   <title>BLOWOUT</title>
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="settings.css">
@@ -152,8 +150,8 @@
             </div>
           </div>
 
-          <!-- Embedded Browser View -->
-          <webview id="view" class="pane pane-web" src="about:blank" partition="persist:blowout"></webview>
+          <!-- Embedded Browser Slot (native Tauri child WebView2) -->
+          <div id="view" class="pane pane-web"></div>
 
           <!-- Cinematic Now Playing View -->
           <div id="now" class="pane pane-now">
@@ -319,6 +317,14 @@
 
                 <div class="opt">
                   <div class="opt-text">
+                    <p class="opt-name">Falling snow</p>
+                    <p class="hint">Gentle snow that gathers along surfaces — wipe it away with your cursor.</p>
+                  </div>
+                  <button id="set-snow" class="switch" role="switch" aria-checked="false" aria-label="Falling snow"><span></span></button>
+                </div>
+
+                <div class="opt">
+                  <div class="opt-text">
                     <p class="opt-name">Calm mode</p>
                     <p class="hint" id="set-calm-hint">Disables bass pulsing and clip glitching on Now Playing.</p>
                   </div>
@@ -369,22 +375,22 @@
                 <div class="opt">
                   <div class="opt-text">
                     <p class="opt-name">Local transcription model</p>
-                    <p class="hint">Runs offline via Whisper ONNX. Downloads once on first use.</p>
+                    <p class="hint">GPU-accelerated via Vulkan (AMD / Intel / NVIDIA) or Rust fallback. Downloads once on first use.</p>
                   </div>
                   <select id="set-whisper" class="select" aria-label="Local transcription model">
-                    <option value="tiny">Fast (whisper-tiny · ~40 MB)</option>
-                    <option value="base">Accurate (whisper-base · ~75 MB)</option>
+                    <option value="tiny">Fast (whisper-tiny · ~75 MB)</option>
+                    <option value="base">Accurate (whisper-base · ~142 MB)</option>
                   </select>
                 </div>
                 <div class="opt">
                   <div class="opt-text">
                     <p class="opt-name">Transcription hardware</p>
-                    <p class="hint">Auto tries NVIDIA CUDA, then DirectML GPU, then CPU.</p>
+                    <p class="hint">Uses Vulkan GPU (works on AMD, Intel &amp; NVIDIA), CUDA, or CPU.</p>
                   </div>
                   <select id="set-whisper-device" class="select" aria-label="Transcription hardware">
-                    <option value="auto">Auto (CUDA → GPU → CPU)</option>
+                    <option value="auto">Auto (Vulkan → CUDA → CPU)</option>
+                    <option value="vulkan">Vulkan (AMD / Intel / NVIDIA)</option>
                     <option value="cuda">CUDA (NVIDIA)</option>
-                    <option value="dml">DirectML GPU</option>
                     <option value="cpu">CPU only</option>
                   </select>
                 </div>
@@ -525,8 +531,12 @@
     </div>
   </div>
 
+  <canvas id="snow-canvas" class="snow-canvas" hidden aria-hidden="true"></canvas>
+
+  <script src="tauri-bridge.js"></script>
   <script src="hct.js"></script>
   <script src="shaders.js"></script>
+  <script src="snow.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

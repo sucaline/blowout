@@ -1,0 +1,319 @@
+// Injected into the embedded Tauri WebView2 player (YouTube, YouTube Music, Spotify).
+// Runs the exact BLOWOUT live Web Audio DSP chain and talks to the Rust backend over
+// 127.0.0.1:38765 using the per-session token — keeping third-party sites completely sandboxed.
+(() => {
+  if (window !== window.top || window.__blowoutGuest) return;
+  window.__blowoutGuest = true;
+
+  const TOKEN = '__BLOWOUT_TOKEN__';
+  const NEUTRAL = { on: false, bass: 0, freq: 120, loud: 0, clip: 'hard', out: 1, speed: 1, keepPitch: true };
+  let params = { ...NEUTRAL };
+
+  function makeCurve(fn) {
+    const n = 4097;
+    const curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) curve[i] = fn((i / (n - 1)) * 2 - 1);
+    return curve;
+  }
+  const CURVES = {
+    hard: new Float32Array([-1, 1]),
+    soft: makeCurve((x) => {
+      const a = Math.abs(x);
+      const y = a <= 0.5 ? a : 0.5 + 0.4 * Math.tanh((a - 0.5) / 0.4);
+      return Math.sign(x) * y;
+    }),
+    square: makeCurve((x) => Math.tanh(40 * x)),
+  };
+
+  let ctx = null;
+  let input, shelf, drive, shaper, master, preClip, postClip, outTap, appliedCurve;
+  const hooked = new Set();
+  const retimed = new WeakSet();
+
+  function build() {
+    ctx = new AudioContext();
+    input = ctx.createGain();
+    shelf = ctx.createBiquadFilter();
+    shelf.type = 'lowshelf';
+    drive = ctx.createGain();
+    shaper = ctx.createWaveShaper();
+    master = ctx.createGain();
+    preClip = ctx.createAnalyser();
+    preClip.fftSize = 2048;
+    postClip = ctx.createAnalyser();
+    postClip.fftSize = 4096;
+    postClip.smoothingTimeConstant = 0.6;
+    outTap = ctx.createAnalyser();
+    outTap.fftSize = 2048;
+
+    input.connect(shelf).connect(drive).connect(shaper).connect(master).connect(ctx.destination);
+    drive.connect(preClip);
+    shaper.connect(postClip);
+    master.connect(outTap);
+    apply(true);
+  }
+
+  function apply(instant) {
+    if (!ctx) return;
+    const on = params.on;
+    const set = (p, v) => {
+      if (instant) p.value = v;
+      else p.setTargetAtTime(v, ctx.currentTime, 0.02);
+    };
+    set(shelf.frequency, params.freq);
+    set(shelf.gain, on ? params.bass : 0);
+    set(drive.gain, on ? 10 ** (params.loud / 20) : 1);
+    set(master.gain, on ? params.out : 1);
+    const curve = on ? CURVES[params.clip] || CURVES.hard : null;
+    if (curve !== appliedCurve) {
+      shaper.curve = curve;
+      appliedCurve = curve;
+    }
+  }
+
+  function applyRate(el) {
+    const speed = Math.min(4, Math.max(0.25, Number(params.speed) || 1));
+    const keep = params.keepPitch !== false;
+    if (speed === 1) {
+      if (!retimed.has(el)) return;
+      retimed.delete(el);
+      el.preservesPitch = true;
+      if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = true;
+      el.defaultPlaybackRate = 1;
+      el.playbackRate = 1;
+      return;
+    }
+    retimed.add(el);
+    if (el.preservesPitch !== keep) el.preservesPitch = keep;
+    if ('webkitPreservesPitch' in el && el.webkitPreservesPitch !== keep) el.webkitPreservesPitch = keep;
+    if (Math.abs(el.defaultPlaybackRate - speed) > 0.001) el.defaultPlaybackRate = speed;
+    if (Math.abs(el.playbackRate - speed) > 0.001) el.playbackRate = speed;
+  }
+
+  function applyAllRates() {
+    for (const el of new Set([...document.querySelectorAll('video, audio'), ...hooked])) applyRate(el);
+  }
+
+  function hook(el) {
+    if (hooked.has(el)) return;
+    hooked.add(el);
+    if (!ctx) build();
+    try {
+      ctx.createMediaElementSource(el).connect(input);
+    } catch {
+      return;
+    }
+    const wake = () => { if (ctx.state !== 'running') ctx.resume().catch(() => {}); };
+    el.addEventListener('play', wake);
+    el.addEventListener('playing', wake);
+    wake();
+  }
+
+  // Catch detached <audio> elements (e.g. Spotify) and MediaSession handlers
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () {
+    try { hook(this); } catch {}
+    return origPlay.apply(this, arguments);
+  };
+  const handlers = {};
+  if (window.MediaSession && MediaSession.prototype.setActionHandler) {
+    const origSet = MediaSession.prototype.setActionHandler;
+    MediaSession.prototype.setActionHandler = function (action, handler) {
+      handlers[action] = handler;
+      return origSet.apply(this, arguments);
+    };
+  }
+  const act = (action, seekTime) => {
+    if (!handlers[action]) return false;
+    try { handlers[action]({ action, seekTime }); return true; } catch { return false; }
+  };
+
+  const playing = () => {
+    let fallback = null;
+    for (const el of hooked) {
+      if (!el.paused && !el.ended) return el;
+      if (el.currentTime > 0) fallback = el;
+    }
+    return fallback;
+  };
+
+  // WebSocket bridge back to native Rust LinkHub
+  let ws = null;
+  const send = (obj) => {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  };
+
+  function toBase64(int16) {
+    const bytes = new Uint8Array(int16.buffer);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  let capProc = null, capSink = null, capBuf = [], capStart = 0, capCarry = 0;
+  function stopCapture() {
+    if (capProc) {
+      try { input && input.disconnect(capProc); } catch {}
+      try { capProc.disconnect(); } catch {}
+      capProc.onaudioprocess = null;
+      capProc = null;
+    }
+    if (capSink) { try { capSink.disconnect(); } catch {} capSink = null; }
+    capBuf = [];
+    capCarry = 0;
+  }
+  function startCapture() {
+    stopCapture();
+    if (!ctx) build();
+    const cur = playing();
+    capStart = cur ? cur.currentTime : 0;
+    const ratio = ctx.sampleRate / 16000;
+    capProc = ctx.createScriptProcessor(4096, 1, 1);
+    capSink = ctx.createGain();
+    capSink.gain.value = 0;
+    capProc.onaudioprocess = (ev) => {
+      const el = playing();
+      if (!el || el.paused || el.ended) return;
+      if (capBuf.length === 0) capStart = el.currentTime;
+      const src = ev.inputBuffer.getChannelData(0);
+      let pos = capCarry;
+      while (pos < src.length) {
+        const s = Math.max(-1, Math.min(1, src[Math.floor(pos)]));
+        capBuf.push((s * 32767) | 0);
+        pos += ratio;
+      }
+      capCarry = pos - src.length;
+      if (capBuf.length >= 16000 * 6) {
+        const pcm = Int16Array.from(capBuf);
+        const startTime = capStart;
+        capBuf = [];
+        capStart = el.currentTime;
+        send({ type: 'pcm', pcm: { pcm: toBase64(pcm), startTime } });
+      }
+    };
+    input.connect(capProc);
+    capProc.connect(capSink);
+    capSink.connect(ctx.destination);
+  }
+
+  function connect() {
+    try {
+      const sock = new WebSocket(`ws://127.0.0.1:38765/?t=${encodeURIComponent(TOKEN)}`);
+      ws = sock;
+      sock.onopen = () => {
+        if (location.href && location.href !== 'about:blank') send({ type: 'nav', url: location.href });
+      };
+      sock.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === 'params') {
+          params = msg.params || NEUTRAL;
+          apply(false);
+          applyAllRates();
+        } else if (msg.type === 'pause') {
+          for (const el of hooked) el.pause();
+        } else if (msg.type === 'capture') {
+          if (msg.active) startCapture();
+          else stopCapture();
+        } else if (msg.type === 'control') {
+          const el = playing();
+          const { action, time } = msg;
+          if (action === 'next') act('nexttrack');
+          else if (action === 'prev') act('previoustrack');
+          else if (action === 'seek') {
+            if (!act('seekto', time) && el) el.currentTime = time;
+          } else if (action === 'toggle' && el) {
+            if (act(el.paused ? 'play' : 'pause')) return;
+            if (el.paused) el.play().catch(() => {});
+            else el.pause();
+          }
+        }
+      };
+      sock.onclose = () => { if (ws === sock) ws = null; setTimeout(connect, 1500); };
+      sock.onerror = () => {};
+    } catch {
+      setTimeout(connect, 1500);
+    }
+  }
+  connect();
+
+  // Meter loop (48 log bars)
+  const BARS = 48;
+  let freqData, timeData, outData, edges, wasActive = false;
+  function measure() {
+    if (!freqData) {
+      freqData = new Uint8Array(postClip.frequencyBinCount);
+      timeData = new Float32Array(preClip.fftSize);
+      outData = new Float32Array(outTap.fftSize);
+      const hzPerBin = ctx.sampleRate / postClip.fftSize;
+      edges = [];
+      for (let i = 0; i <= BARS; i++) edges.push((30 * (16000 / 30) ** (i / BARS)) / hzPerBin);
+    }
+    postClip.getByteFrequencyData(freqData);
+    preClip.getFloatTimeDomainData(timeData);
+    const bars = [];
+    for (let i = 0; i < BARS; i++) {
+      const from = Math.floor(edges[i]);
+      const to = Math.max(from + 1, Math.ceil(edges[i + 1]));
+      let top = 0;
+      for (let b = from; b < to && b < freqData.length; b++) if (freqData[b] > top) top = freqData[b];
+      bars.push(top);
+    }
+    let peak = 0;
+    for (let i = 0; i < timeData.length; i++) {
+      const v = Math.abs(timeData[i]);
+      if (v > peak) peak = v;
+    }
+    outTap.getFloatTimeDomainData(outData);
+    let sum = 0, outPeak = 0;
+    for (let i = 0; i < outData.length; i++) {
+      const v = outData[i];
+      sum += v * v;
+      if (Math.abs(v) > outPeak) outPeak = Math.abs(v);
+    }
+    return { bars, peak, rms: Math.sqrt(sum / outData.length), outPeak };
+  }
+
+  let lastUrl = '';
+  let clickedAt = 0;
+  window.addEventListener('pointerdown', () => { clickedAt = Date.now(); }, true);
+
+  setInterval(() => {
+    for (const el of document.querySelectorAll('video, audio')) hook(el);
+    applyAllRates();
+    if (!ctx) return;
+    let active = false;
+    for (const el of hooked) if (!el.paused && !el.ended && el.readyState > 2) active = true;
+    if (active) send({ type: 'meter', meter: measure() });
+    else if (wasActive) send({ type: 'meter', meter: { bars: new Array(BARS).fill(0), peak: 0 } });
+    wasActive = active;
+  }, 40);
+
+  setInterval(() => {
+    if (location.href !== lastUrl && location.href !== 'about:blank') {
+      lastUrl = location.href;
+      send({ type: 'nav', url: lastUrl });
+    }
+    const info = navigator.mediaSession && navigator.mediaSession.metadata;
+    if (!info || !info.title) return;
+    const el = playing();
+    const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
+    send({
+      type: 'track',
+      track: {
+        title: info.title,
+        artist: info.artist || '',
+        album: info.album || '',
+        art,
+        time: el ? el.currentTime : 0,
+        duration: el && Number.isFinite(el.duration) ? el.duration : 0,
+        paused: !el || el.paused,
+        rate: el ? el.playbackRate : 1,
+        host: location.host,
+        clicked: Date.now() - clickedAt < 5000,
+      },
+    });
+  }, 250);
+})();

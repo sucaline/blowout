@@ -1,0 +1,184 @@
+// Local WebSocket hub on 127.0.0.1:38765.
+// Serves BOTH the BLOWOUT Link Chrome extension (Origin: chrome-extension://)
+// and the embedded Tauri child WebView2 player (authenticated by a per-launch random token).
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, RwLock};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::Message;
+
+const PORT: u16 = 38765;
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Client {
+    role: String, // "chrome" | "web"
+    tx: mpsc::UnboundedSender<String>,
+}
+
+pub struct LinkHub {
+    clients: RwLock<HashMap<u64, Client>>,
+    params: RwLock<Option<Value>>,
+    token: String,
+}
+
+impl LinkHub {
+    pub fn new(token: String) -> Arc<Self> {
+        Arc::new(Self {
+            clients: RwLock::new(HashMap::new()),
+            params: RwLock::new(None),
+            token,
+        })
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub async fn chrome_linked(&self) -> bool {
+        self.clients.read().await.values().any(|c| c.role == "chrome")
+    }
+
+    pub async fn set_params(&self, next: Value) {
+        *self.params.write().await = Some(next.clone());
+        let msg = json!({ "type": "params", "params": next }).to_string();
+        let clients = self.clients.read().await;
+        for c in clients.values() {
+            let _ = c.tx.send(msg.clone());
+        }
+    }
+
+    pub async fn send_to(&self, target: &str, payload: Value) {
+        let msg = payload.to_string();
+        let clients = self.clients.read().await;
+        for c in clients.values() {
+            if target == "all" || c.role == target {
+                let _ = c.tx.send(msg.clone());
+            }
+        }
+    }
+
+    pub fn start(self: Arc<Self>, app: AppHandle) {
+        tauri::async_runtime::spawn(async move {
+            let listener = match TcpListener::bind(("127.0.0.1", PORT)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("BLOWOUT link server unavailable on 127.0.0.1:{PORT}: {e}");
+                    return;
+                }
+            };
+
+            while let Ok((stream, _addr)) = listener.accept().await {
+                let hub = self.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let mut role = String::new();
+                    let expected_token = format!("t={}", hub.token);
+
+                    let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                        let origin = req
+                            .headers()
+                            .get("origin")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let query = req.uri().query().unwrap_or("");
+
+                        if origin.starts_with("chrome-extension://") {
+                            role = "chrome".to_string();
+                            Ok(resp)
+                        } else if query.split('&').any(|p| p == expected_token) {
+                            role = "web".to_string();
+                            Ok(resp)
+                        } else {
+                            let mut err = ErrorResponse::new(Some("Forbidden".to_string()));
+                            *err.status_mut() = StatusCode::FORBIDDEN;
+                            Err(err)
+                        }
+                    };
+
+                    let ws = match tokio_tungstenite::accept_hdr_async(stream, callback).await {
+                        Ok(ws) => ws,
+                        Err(_) => return,
+                    };
+
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                    let (mut write, mut read) = ws.split();
+
+                    // Push current params right on connect
+                    if let Some(p) = hub.params.read().await.clone() {
+                        let _ = tx.send(json!({ "type": "params", "params": p }).to_string());
+                    }
+
+                    {
+                        let mut map = hub.clients.write().await;
+                        map.insert(id, Client { role: role.clone(), tx });
+                    }
+                    if role == "chrome" {
+                        let _ = app.emit("boost:link", true);
+                    }
+
+                    let writer = tokio::spawn(async move {
+                        while let Some(text) = rx.recv().await {
+                            if write.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    while let Some(Ok(frame)) = read.next().await {
+                        if let Message::Text(text) = frame {
+                            if let Ok(mut val) = serde_json::from_str::<Value>(&text) {
+                                let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                match kind {
+                                    "track" => {
+                                        if let Some(obj) = val.get_mut("track").and_then(|v| v.as_object_mut()) {
+                                            obj.insert("via".to_string(), json!(role));
+                                            let _ = app.emit("boost:track", Value::Object(obj.clone()));
+                                        }
+                                    }
+                                    "meter" => {
+                                        if let Some(obj) = val.get_mut("meter").and_then(|v| v.as_object_mut()) {
+                                            let r = if role == "chrome" { "chrome" } else { "guest" };
+                                            obj.insert("role".to_string(), json!(r));
+                                            let _ = app.emit("boost:meter", Value::Object(obj.clone()));
+                                        }
+                                    }
+                                    "pcm" => {
+                                        if let Some(obj) = val.get_mut("pcm").and_then(|v| v.as_object_mut()) {
+                                            obj.insert("via".to_string(), json!(role));
+                                            let _ = app.emit("boost:pcm", Value::Object(obj.clone()));
+                                        }
+                                    }
+                                    "nav" => {
+                                        if role == "web" {
+                                            if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
+                                                let _ = app.emit("web:url", url);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+
+                    writer.abort();
+                    {
+                        let mut map = hub.clients.write().await;
+                        map.remove(&id);
+                    }
+                    if role == "chrome" {
+                        let still = hub.chrome_linked().await;
+                        let _ = app.emit("boost:link", still);
+                    }
+                });
+            }
+        });
+    }
+}
