@@ -1,7 +1,7 @@
 // BLOWOUT Link: the background worker. It holds one connection to the BLOWOUT app on this
 // computer and passes messages between the app and the music tabs.
 const APP = 'ws://127.0.0.1:38765';
-const RETRY_MS = 10000;
+const RETRY_MS = 3000;
 
 const ports = new Set(); // one per open music tab
 let active = null; // the tab that is actually playing; the app follows and controls this one
@@ -34,8 +34,9 @@ function connect() {
   ws.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if (message.type === 'params') params = message.params;
-    // Play/pause/seek go to the tab that's playing; everything else goes to every tab.
-    toPages(message, message.type === 'control' && ports.has(active) ? active : null);
+    // Play/pause/seek/capture-on go to the tab that's playing; everything else goes to every tab.
+    const onlyActive = (message.type === 'control' || (message.type === 'capture' && message.active)) && ports.has(active);
+    toPages(message, onlyActive ? active : null);
   };
   ws.onclose = () => {
     if (socket === ws) socket = null;

@@ -28,12 +28,17 @@
   // A WaveShaper clamps anything past the ends of its curve, so a straight line is a hard clip.
   const CURVES = {
     hard: new Float32Array([-1, 1]),
-    soft: makeCurve((x) => Math.tanh(2.5 * x) / Math.tanh(2.5)),
+    // Unity gain up to the knee (so quiet parts match Hard), then a smooth roll-off to the ceiling.
+    soft: makeCurve((x) => {
+      const a = Math.abs(x);
+      const y = a <= 0.5 ? a : 0.5 + 0.4 * Math.tanh((a - 0.5) / 0.4);
+      return Math.sign(x) * y;
+    }),
     square: makeCurve((x) => Math.tanh(40 * x)),
   };
 
   let ctx = null;
-  let input, shelf, drive, shaper, master, preClip, postClip, appliedCurve, tapGain;
+  let input, shelf, drive, shaper, master, preClip, postClip, outTap, appliedCurve, tapGain;
   const known = new Set(); // every media element the page has shown or played
   const hooked = new Set(); // the ones already routed through the chain
   let armed = false; // becomes true the first time the app switches the boost on
@@ -53,9 +58,12 @@
     postClip = ctx.createAnalyser(); // what it sounds like after the clipper
     postClip.fftSize = 4096;
     postClip.smoothingTimeConstant = 0.6;
+    outTap = ctx.createAnalyser(); // the level actually leaving the page, after output volume
+    outTap.fftSize = 2048;
     input.connect(shelf).connect(drive).connect(shaper).connect(master).connect(ctx.destination);
     drive.connect(preClip);
     shaper.connect(postClip);
+    master.connect(outTap);
     apply(true);
   }
 
@@ -89,12 +97,19 @@
       if (!retimed.has(el)) return;
       retimed.delete(el);
       el.preservesPitch = true;
+      if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = true;
+      el.defaultPlaybackRate = 1;
       el.playbackRate = 1;
       return;
     }
     retimed.add(el);
     if (el.preservesPitch !== keep) el.preservesPitch = keep;
+    if ('webkitPreservesPitch' in el && el.webkitPreservesPitch !== keep) el.webkitPreservesPitch = keep;
+    if (Math.abs(el.defaultPlaybackRate - speed) > 0.001) el.defaultPlaybackRate = speed;
     if (Math.abs(el.playbackRate - speed) > 0.001) el.playbackRate = speed;
+  }
+  function applyAllRates() {
+    for (const el of new Set([...document.querySelectorAll('video, audio'), ...known])) applyRate(el);
   }
 
 
@@ -610,13 +625,14 @@
 
   // ---------- meter: 48 log-spaced bars from 30 Hz to 16 kHz, plus the pre-clip peak ----------
   const BARS = 48;
-  let freqData, timeData, edges;
+  let freqData, timeData, outData, edges;
   let wasActive = false;
 
   function measure() {
     if (!freqData) {
       freqData = new Uint8Array(postClip.frequencyBinCount);
       timeData = new Float32Array(preClip.fftSize);
+      outData = new Float32Array(outTap.fftSize);
       const hzPerBin = ctx.sampleRate / postClip.fftSize;
       edges = [];
       for (let i = 0; i <= BARS; i++) edges.push((30 * (16000 / 30) ** (i / BARS)) / hzPerBin);
@@ -636,7 +652,16 @@
       const v = Math.abs(timeData[i]);
       if (v > peak) peak = v;
     }
-    return { bars, peak };
+    // Output level in linear units (the app turns these into dBFS): RMS is the "how loud" number.
+    outTap.getFloatTimeDomainData(outData);
+    let sum = 0;
+    let outPeak = 0;
+    for (let i = 0; i < outData.length; i++) {
+      const v = outData[i];
+      sum += v * v;
+      if (Math.abs(v) > outPeak) outPeak = Math.abs(v);
+    }
+    return { bars, peak, rms: Math.sqrt(sum / outData.length), outPeak };
   }
 
   setInterval(() => {
@@ -825,6 +850,73 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startPanel);
   else startPanel();
 
+  // ---------- live pre-boost 16 kHz capture for local Whisper transcription ----------
+  let capProc = null;
+  let capSink = null;
+  let capBuf = [];
+  let capStart = 0;
+  let capCarry = 0;
+
+  function toBase64(int16) {
+    const bytes = new Uint8Array(int16.buffer);
+    let bin = '';
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(bin);
+  }
+
+  function stopCapture() {
+    if (capProc) {
+      try { input && input.disconnect(capProc); } catch {}
+      try { capProc.disconnect(); } catch {}
+      capProc.onaudioprocess = null;
+      capProc = null;
+    }
+    if (capSink) {
+      try { capSink.disconnect(); } catch {}
+      capSink = null;
+    }
+    capBuf = [];
+    capCarry = 0;
+  }
+
+  function startCapture() {
+    stopCapture();
+    if (!ctx) build();
+    const cur = playing();
+    capStart = cur ? cur.currentTime : 0;
+    const ratio = ctx.sampleRate / 16000;
+    capProc = ctx.createScriptProcessor(4096, 1, 1);
+    capSink = ctx.createGain();
+    capSink.gain.value = 0;
+    capProc.onaudioprocess = (ev) => {
+      const activeEl = playing();
+      if (!activeEl || activeEl.paused || activeEl.ended) return;
+      if (capBuf.length === 0) capStart = activeEl.currentTime;
+      const src = ev.inputBuffer.getChannelData(0);
+      let pos = capCarry;
+      while (pos < src.length) {
+        const i = Math.floor(pos);
+        const s = Math.max(-1, Math.min(1, src[i]));
+        capBuf.push((s * 32767) | 0);
+        pos += ratio;
+      }
+      capCarry = pos - src.length;
+      if (capBuf.length >= 16000 * 6) {
+        const pcm = Int16Array.from(capBuf);
+        const startTime = capStart;
+        capBuf = [];
+        capStart = activeEl.currentTime;
+        send({ type: 'pcm', pcm: { pcm: toBase64(pcm), startTime } });
+      }
+    };
+    input.connect(capProc);
+    capProc.connect(capSink);
+    capSink.connect(ctx.destination);
+  }
+
   // ---------- from the app ----------
   document.addEventListener('blowout:in', (event) => {
     let message;
@@ -841,8 +933,13 @@
         armed = true;
         for (const el of known) hook(el);
       }
+      if (!appLinked) stopCapture();
       apply(false);
+      applyAllRates();
       panelState();
+    } else if (message.type === 'capture') {
+      if (message.active) startCapture();
+      else stopCapture();
     } else if (message.type === 'pause') {
       for (const el of known) el.pause();
     } else if (message.type === 'control') {

@@ -48,10 +48,17 @@ function render() {
     b.classList.toggle('active', Math.abs(Number(b.dataset.speed) - params.speed) < 0.001);
   }
   $('power').setAttribute('aria-pressed', String(params.on));
-  $('power').textContent = params.on ? 'BOOST: ON' : 'BOOST: OFF';
+  $('power').setAttribute('aria-checked', String(params.on));
+  setText($('power-sub'), params.on ? 'Active' : 'Bypassed');
   for (const b of document.querySelectorAll('[data-clip]')) {
     b.classList.toggle('active', b.dataset.clip === params.clip);
   }
+  for (const b of document.querySelectorAll('[data-preset]')) {
+    const p = PRESETS[b.dataset.preset];
+    const match = params.on && p && p.bass === params.bass && p.freq === params.freq && p.loud === params.loud && p.clip === params.clip;
+    b.classList.toggle('active', Boolean(match));
+  }
+  updateEngineStatus(false);
 }
 
 function update(changes) {
@@ -83,6 +90,25 @@ for (const b of document.querySelectorAll('[data-preset]')) {
 // Chrome through the BLOWOUT Link extension ('chrome'), or a local file.
 let source = null; // 'web' | 'chrome' | 'file'
 let track = null; // { key, title, artist, art, time, duration, paused, at }
+let hasWeb = false;
+
+const appShell = $('app-shell');
+
+function updateNav() {
+  const activeView = stage.dataset.view;
+  const isHome = activeView === 'empty' || activeView === 'now';
+  for (const b of document.querySelectorAll('.nav-item[data-nav]')) {
+    b.classList.toggle('active', b.dataset.nav === 'home' ? isHome : b.dataset.nav === activeView);
+  }
+  syncShaderPause();
+}
+
+function updateEngineStatus(clipping) {
+  const pill = $('rack-toggle');
+  if (!pill) return;
+  pill.classList.toggle('boost-on', Boolean(params.on));
+  pill.classList.toggle('clipping', Boolean(clipping));
+}
 
 let viewBefore = 'empty';
 function setView(name, leaving) {
@@ -92,7 +118,8 @@ function setView(name, leaving) {
     return;
   }
   stage.dataset.view = name;
-  $('now-toggle').hidden = !track || name === 'now';
+  if (appShell) appShell.classList.remove('nav-open');
+  updateNav();
 }
 
 let statusTimer;
@@ -120,7 +147,9 @@ function setTrack(info) {
   $('now-page').hidden = source !== 'web';
   $('loop').hidden = source !== 'file';
   $('now-next').disabled = source === 'file';
-  $('now-toggle').hidden = stage.dataset.view === 'now';
+  stopLiveTranscribe();
+  updateNav();
+  updateEngineStatus(false);
   lag = 0;
   renderLag();
   loadLyrics();
@@ -193,8 +222,9 @@ function openLink(text) {
   local.pause();
   window.boost.pause('chrome');
   source = 'web';
+  hasWeb = true;
   track = null;
-  setView('web');
+  setView('web', true);
   view.src = url;
 }
 
@@ -206,12 +236,34 @@ $('go-form').addEventListener('submit', (e) => {
 for (const b of document.querySelectorAll('[data-url]')) {
   b.addEventListener('click', () => openLink(b.dataset.url));
 }
+$('nav-home').addEventListener('click', () => setView(track ? 'now' : 'empty', true));
+$('nav-web').addEventListener('click', () => {
+  if (hasWeb) setView('web', true);
+  else openLink('https://music.youtube.com/');
+});
 $('back').addEventListener('click', () => {
-  if (stage.dataset.view === 'now' && source === 'web') setView('web');
+  if (stage.dataset.view === 'settings') toggleSettings();
+  else if (stage.dataset.view === 'now' && source === 'web') setView('web', true);
   else if (stage.dataset.view === 'web' && view.canGoBack()) view.goBack();
 });
-$('now-toggle').addEventListener('click', () => setView('now'));
-$('now-page').addEventListener('click', () => setView('web'));
+$('now-toggle').addEventListener('click', () => setView('now', true));
+$('now-page').addEventListener('click', () => setView('web', true));
+
+const toggleRack = () => {
+  const hidden = appShell.classList.toggle('rack-hidden');
+  $('rack-toggle').classList.toggle('active', !hidden);
+  $('rack-toggle').setAttribute('aria-pressed', String(!hidden));
+};
+$('rack-toggle').addEventListener('click', toggleRack);
+
+for (const b of document.querySelectorAll('[data-rack-tab]')) {
+  b.addEventListener('click', () => {
+    $('rack').dataset.tab = b.dataset.rackTab;
+    for (const tab of document.querySelectorAll('[data-rack-tab]')) {
+      tab.classList.toggle('active', tab === b);
+    }
+  });
+}
 
 function showCurrentUrl(e) {
   if (e.isMainFrame === false || e.url === 'about:blank') return;
@@ -225,10 +277,12 @@ view.addEventListener('did-fail-load', (e) => {
 
 // ---------- local files ----------
 let objectUrl = null;
+let currentFile = null;
 
 function openFile(file) {
   if (!file) return;
   if (objectUrl) URL.revokeObjectURL(objectUrl);
+  currentFile = file;
   objectUrl = URL.createObjectURL(file);
   window.boost.pause('all');
   source = 'file';
@@ -244,6 +298,7 @@ function openFile(file) {
 }
 
 $('open-file').addEventListener('click', () => $('file-input').click());
+$('empty-open-file').addEventListener('click', () => $('file-input').click());
 $('file-input').addEventListener('change', (e) => {
   openFile(e.target.files[0]);
   e.target.value = '';
@@ -292,10 +347,12 @@ $('loop').addEventListener('click', (e) => {
   e.currentTarget.setAttribute('aria-pressed', String(local.loop));
 });
 window.addEventListener('keydown', (e) => {
-  const typing = /^(INPUT|BUTTON|SELECT)$/.test(document.activeElement.tagName);
+  const typing = /^(INPUT|BUTTON|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
   if (e.code === 'Space' && !typing && stage.dataset.view === 'now') {
     e.preventDefault();
     control('toggle');
+  } else if (e.key === 'e' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    toggleRack();
   }
 });
 
@@ -306,20 +363,141 @@ let active = -1;
 let lag = 0; // seconds to delay the lyrics by, for videos with intros
 let scrolledAt = 0;
 
-function lyricsNote(text) {
+function lyricsNote(text, showTranscribeCta = false) {
   lyrics = null;
   active = -1;
   const note = document.createElement('p');
   note.className = 'lyrics-note';
   note.textContent = text;
-  box.replaceChildren(note);
+  if (showTranscribeCta && track) {
+    const btn = document.createElement('button');
+    btn.className = 'ghost-pill lyrics-cta';
+    btn.textContent = 'Transcribe locally';
+    btn.addEventListener('click', () => startTranscribe());
+    box.replaceChildren(note, btn);
+  } else {
+    box.replaceChildren(note);
+  }
   box.classList.remove('untimed');
   $('sync-row').hidden = true;
 }
 
+function estimateWordTimings(raw) {
+  const parts = raw.split(/(\s+)/);
+  const tokens = [];
+  let total = 0;
+  for (const part of parts) {
+    if (!part) continue;
+    if (/^\s+$/.test(part)) {
+      tokens.push({ space: true, text: part });
+      continue;
+    }
+    // Weight by syllables/characters (supports Latin + CJK) plus natural punctuation pauses
+    const core = part.replace(/[^\p{L}\p{N}]/gu, '');
+    const cjk = (core.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g) || []).length;
+    const vowels = (core.match(/[aeiouyáéíóúàèìòùâêîôûäëïöü]+/gi) || []).length;
+    const w = Math.max(1.1, core.length * 0.55 + Math.max(vowels, cjk) * 1.15);
+    const pause = /[.!?…—]$/.test(part) ? 2.2 : /[,;:]$/.test(part) ? 1.4 : 0;
+    tokens.push({ space: false, text: part, startW: total, endW: total + w });
+    total += w + pause;
+  }
+  const norm = Math.max(total, 1) * 1.06; // leave ~6% gentle breathing room at line end
+  return { tokens, norm };
+}
+
+function makeLyricElement(line, timed) {
+  const p = document.createElement('p');
+  p.className = 'line';
+  const text = document.createElement('span');
+  const raw = (line.text || '').trim();
+  if (!raw || raw === '♪') {
+    p.classList.add('vocal-dots');
+    text.innerHTML = '<i class="vocal-dot"></i><i class="vocal-dot"></i><i class="vocal-dot"></i>';
+  } else if (timed) {
+    const { tokens, norm } = estimateWordTimings(raw);
+    const words = [];
+    for (const tok of tokens) {
+      if (tok.space) {
+        text.appendChild(document.createTextNode(tok.text));
+      } else {
+        const el = document.createElement('i');
+        el.className = 'w';
+        el.textContent = tok.text;
+        text.appendChild(el);
+        words.push({ el, start: tok.startW / norm, end: Math.min(1, tok.endW / norm), state: 0, pct: -1 });
+      }
+    }
+    p._words = words;
+  } else {
+    text.textContent = raw;
+  }
+  const translated = document.createElement('span');
+  translated.className = 'line-tr';
+  p.append(text, translated);
+  if (timed) p.addEventListener('click', () => control('seek', Math.max(0, line.t + lag)));
+  return p;
+}
+
+function resetLineWords(el, allDone) {
+  const words = el && el._words;
+  if (!words) return;
+  const target = allDone ? 2 : 0;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w.state === target) continue;
+    w.el.classList.toggle('w-done', allDone);
+    w.el.classList.remove('w-cur');
+    w.state = target;
+    w.pct = -1;
+  }
+}
+
+function updateActiveWords(el, frac) {
+  const words = el && el._words;
+  if (!words || !words.length) return;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (frac >= w.end) {
+      if (w.state !== 2) {
+        w.el.classList.remove('w-cur');
+        w.el.classList.add('w-done');
+        w.state = 2;
+        w.pct = 100;
+      }
+    } else if (frac >= w.start) {
+      if (w.state !== 1) {
+        w.el.classList.remove('w-done');
+        w.el.classList.add('w-cur');
+        w.state = 1;
+      }
+      // Quantize to 2% steps to minimize DOM style writes while staying visually silky
+      const pct = Math.round(((frac - w.start) / Math.max(0.01, w.end - w.start)) * 50) * 2;
+      if (pct !== w.pct) {
+        w.el.style.setProperty('--wp', `${pct}%`);
+        w.pct = pct;
+      }
+    } else if (w.state !== 0) {
+      w.el.classList.remove('w-cur', 'w-done');
+      w.state = 0;
+      w.pct = -1;
+    }
+  }
+}
+
+function renderLyricsList(lines, timed) {
+  const els = lines.map((line) => makeLyricElement(line, timed));
+  lyrics = { timed, lines, els };
+  active = -1;
+  box.replaceChildren(...els);
+  box.classList.toggle('untimed', !timed);
+  box.scrollTop = 0;
+  $('sync-row').hidden = !timed;
+  if (translating) loadTranslation();
+}
+
 async function loadLyrics() {
   const mine = track.key;
-  if (!opt('lyrics')) return lyricsNote('Lyrics are turned off in Settings.');
+  if (!opt('lyrics')) return lyricsNote('Lyrics are turned off in Settings.', true);
   lyricsNote('Looking for lyrics…');
   // A page names the song before it knows how long it is; the length helps find the right lyrics.
   await new Promise((resolve) => setTimeout(resolve, 900));
@@ -331,36 +509,202 @@ async function loadLyrics() {
     strict: source === 'file',
   });
   if (!track || track.key !== mine) return;
-  if (hit && hit.instrumental) return lyricsNote('Instrumental. Just vibes.');
-  if (!hit || (!hit.synced && !hit.plain)) return lyricsNote('No lyrics found for this one.');
+  if (hit && hit.instrumental) return lyricsNote('Instrumental. Just vibes.', true);
+  if (!hit || (!hit.synced && !hit.plain)) return lyricsNote('No lyrics found for this one.', true);
 
   const timed = Boolean(hit.synced && hit.synced.length);
   const lines = timed ? hit.synced : hit.plain.split('\n').map((text) => ({ t: 0, text }));
-  const els = lines.map((line) => {
-    const p = document.createElement('p');
-    p.className = 'line';
-    const text = document.createElement('span');
-    text.textContent = line.text || '♪';
-    const translated = document.createElement('span');
-    translated.className = 'line-tr';
-    p.append(text, translated);
-    if (timed) p.addEventListener('click', () => control('seek', Math.max(0, line.t + lag)));
-    return p;
-  });
-  lyrics = { timed, lines, els };
-  active = -1;
-  box.replaceChildren(...els);
-  box.classList.toggle('untimed', !timed);
-  box.scrollTop = 0;
-  $('sync-row').hidden = !timed;
-  if (translating) loadTranslation();
+  renderLyricsList(lines, timed);
 }
 
+// ---------- Local Whisper Transcription ----------
+const transcriptCache = new Map();
+let transcribingFile = false;
+let liveTranscribing = false;
+let liveTarget = null;
+let liveTrackKey = null;
+let liveQueue = [];
+let liveBusy = false;
+
+const whisperModel = () => localStorage.getItem('whisper-model') || 'tiny';
+
+function updateTranscribeBtn() {
+  const btn = $('transcribe');
+  if (!btn) return;
+  const activeState = transcribingFile || liveTranscribing;
+  btn.setAttribute('aria-pressed', String(activeState));
+  btn.textContent = transcribingFile ? 'Transcribing…' : liveTranscribing ? 'Stop live' : 'Transcribe';
+}
+
+function stopLiveTranscribe() {
+  if (liveTranscribing && liveTarget) {
+    window.boost.setCapture(false, liveTarget);
+  }
+  liveTranscribing = false;
+  liveTarget = null;
+  liveTrackKey = null;
+  liveQueue = [];
+  updateTranscribeBtn();
+}
+
+async function decodeFileTo16kInt16(file) {
+  const buf = await file.arrayBuffer();
+  const tempCtx = new AudioContext();
+  try {
+    const decoded = await tempCtx.decodeAudioData(buf);
+    const targetLen = Math.max(1, Math.ceil(decoded.duration * 16000));
+    const offline = new OfflineAudioContext(1, targetLen, 16000);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    const f32 = rendered.getChannelData(0);
+    const out = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      const s = Math.max(-1, Math.min(1, f32[i]));
+      out[i] = (s * 32767) | 0;
+    }
+    return out;
+  } finally {
+    tempCtx.close().catch(() => {});
+  }
+}
+
+async function transcribeLocalFile() {
+  if (!currentFile || !track) return;
+  const mine = track.key;
+  const model = whisperModel();
+  const cacheKey = `${mine}\n${model}`;
+  if (transcriptCache.has(cacheKey)) {
+    renderLyricsList(transcriptCache.get(cacheKey), true);
+    showStatus('Loaded cached local transcript.');
+    return;
+  }
+
+  transcribingFile = true;
+  updateTranscribeBtn();
+  lyricsNote('Decoding audio locally…');
+  try {
+    const pcm16 = await decodeFileTo16kInt16(currentFile);
+    if (!track || track.key !== mine) return;
+    lyricsNote('Transcribing locally with Whisper…');
+    const res = await window.boost.transcribe({
+      pcm: new Uint8Array(pcm16.buffer),
+      model,
+      offsetSec: 0,
+    });
+    if (!track || track.key !== mine) return;
+    if (res && res.error) {
+      lyricsNote(`Local transcription failed: ${res.error}`, true);
+      return;
+    }
+    const lines = (res && res.lines) || [];
+    if (!lines.length) {
+      lyricsNote('No vocals detected in this track.', true);
+      return;
+    }
+    transcriptCache.set(cacheKey, lines);
+    renderLyricsList(lines, true);
+    showStatus(`Transcribed ${lines.length} lines locally.`);
+  } catch (err) {
+    lyricsNote(`Couldn't decode audio: ${err.message || err}`, true);
+  } finally {
+    transcribingFile = false;
+    updateTranscribeBtn();
+  }
+}
+
+async function drainLiveQueue() {
+  if (liveBusy || !liveQueue.length || !liveTranscribing) return;
+  liveBusy = true;
+  const chunk = liveQueue.shift();
+  const mine = liveTrackKey;
+  try {
+    const res = await window.boost.transcribe({
+      pcm: chunk.pcm,
+      model: whisperModel(),
+      offsetSec: chunk.startTime || 0,
+    });
+    if (!liveTranscribing || !track || track.key !== mine) return;
+    if (res && res.error) {
+      showStatus(`Transcribe error: ${res.error}`);
+      stopLiveTranscribe();
+      return;
+    }
+    const incoming = (res && res.lines) || [];
+    if (incoming.length) {
+      if (!lyrics || !lyrics.timed) {
+        renderLyricsList(incoming, true);
+      } else {
+        for (const line of incoming) {
+          const el = makeLyricElement(line, true);
+          lyrics.lines.push(line);
+          lyrics.els.push(el);
+          box.appendChild(el);
+        }
+      }
+    }
+  } finally {
+    liveBusy = false;
+    if (liveQueue.length && liveTranscribing) drainLiveQueue();
+  }
+}
+
+window.boost.onPcm((chunk) => {
+  if (!liveTranscribing || chunk.via !== liveTarget) return;
+  // Keep queue bounded if CPU is slower than real-time
+  if (liveQueue.length > 4) liveQueue.shift();
+  liveQueue.push(chunk);
+  drainLiveQueue();
+});
+
+window.boost.onTranscribeProgress((p) => {
+  if (!p || (!transcribingFile && !liveTranscribing)) return;
+  if (p.status === 'progress' && typeof p.progress === 'number') {
+    const label = `Downloading local Whisper model… ${p.progress}%`;
+    if (!lyrics) lyricsNote(label);
+    showStatus(label);
+  } else if (p.status === 'transcribing' && transcribingFile && !lyrics) {
+    lyricsNote('Transcribing vocals locally…');
+  }
+});
+
+function startTranscribe() {
+  if (!track) return;
+  if (transcribingFile) return;
+  if (liveTranscribing) {
+    stopLiveTranscribe();
+    return;
+  }
+  if (source === 'file') {
+    transcribeLocalFile();
+  } else if (source === 'web' || source === 'chrome') {
+    liveTranscribing = true;
+    liveTarget = source;
+    liveTrackKey = track.key;
+    liveQueue = [];
+    updateTranscribeBtn();
+    lyricsNote('Listening to clean audio and transcribing locally…');
+    window.boost.setCapture(true, source);
+  }
+}
+
+$('transcribe').addEventListener('click', startTranscribe);
+
 function showActiveLine(index) {
+  const prev = active;
   active = index;
+  if (prev >= 0 && lyrics.els[prev] && prev !== index) {
+    resetLineWords(lyrics.els[prev], prev < index);
+  }
   lyrics.els.forEach((el, i) => {
+    const dist = Math.abs(i - index);
     el.classList.toggle('active', i === index);
+    el.classList.toggle('near', dist === 1);
+    el.classList.toggle('mid', dist === 2);
     el.classList.toggle('past', i < index);
+    if (i !== index && el._words) resetLineWords(el, i < index);
   });
   // Follow along, unless you scrolled away yourself a moment ago.
   if (index >= 0 && performance.now() - scrolledAt > 3000) {
@@ -446,6 +790,7 @@ const g = canvas.getContext('2d');
 let meter = { bars: [], peak: 0 };
 let clipUntil = 0;
 let meterAt = 0;
+let shownDb = -60;
 let bass = 0;
 
 window.boost.onMeter((m) => {
@@ -474,6 +819,17 @@ function drawNowPlaying(clipping) {
     let index = -1;
     while (index + 1 < lyrics.lines.length && lyrics.lines[index + 1].t <= t) index++;
     if (index !== active) showActiveLine(index);
+    // Lightweight word-by-word highlight on ONLY the active line (skipped in calm mode)
+    if (index >= 0 && lyrics.els[index] && !opt('calm')) {
+      const start = lyrics.lines[index].t;
+      const nextT = index + 1 < lyrics.lines.length ? lyrics.lines[index + 1].t : (dur || start + 5);
+      // Cap estimated vocal duration so long instrumental pauses don't stretch a short line
+      const wordCount = lyrics.els[index]._words ? lyrics.els[index]._words.length : 4;
+      const maxVocal = Math.max(2.2, wordCount * 0.72);
+      const span = Math.max(0.7, Math.min(nextT - start, maxVocal));
+      const frac = Math.max(0, Math.min(1, (t - start) / span));
+      updateActiveWords(lyrics.els[index], frac);
+    }
   }
 
   // Everything on this screen breathes with the low end and glitches when it clips.
@@ -482,34 +838,57 @@ function drawNowPlaying(clipping) {
   const calm = opt('calm');
   stage.style.setProperty('--bass', calm ? '0' : bass.toFixed(3));
   stage.classList.toggle('clipping', clipping && !calm);
+  if (shaderBg) shaderBg.setBass(calm ? 0 : bass);
 }
 
+let meterIdleFrames = 0;
 function draw() {
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.round(canvas.clientWidth * dpr);
-  const h = Math.round(canvas.clientHeight * dpr);
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
-  }
-  g.clearRect(0, 0, w, h);
-  // A page that navigates away never sends a final "silent" frame, so stale bars time out.
-  if (performance.now() - meterAt > 300) meter = { bars: [], peak: 0 };
-  const n = meter.bars.length;
-  if (n) {
-    const gap = dpr;
-    const bw = (w - gap * (n - 1)) / n;
-    for (let i = 0; i < n; i++) {
-      const level = meter.bars[i] / 255;
-      const bh = Math.max(dpr, level * h);
-      g.fillStyle = level > 0.9 ? barColors.hot : level > 0.7 ? barColors.mid : barColors.low;
-      g.fillRect(i * (bw + gap), h - bh, bw, bh);
+  const nowTs = performance.now();
+  const stale = nowTs - meterAt > 300;
+  if (stale) meter = { bars: [], peak: 0 };
+  const activeNow = Boolean(track && stage.dataset.view === 'now');
+  const clipping = nowTs < clipUntil;
+  const hasBars = meter.bars.length > 0;
+
+  // Performance optimization: skip redundant canvas redraws once idle and cleared
+  if (hasBars || clipping || meterIdleFrames < 2) {
+    meterIdleFrames = hasBars || clipping ? 0 : meterIdleFrames + 1;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.round(canvas.clientWidth * dpr);
+    const h = Math.round(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
     }
+    g.clearRect(0, 0, w, h);
+    const n = meter.bars.length;
+    if (n) {
+      const gap = Math.max(dpr * 1.5, Math.round(dpr * 2));
+      const bw = Math.max(dpr, (w - gap * (n - 1)) / n);
+      const radius = Math.min(bw / 2, 3 * dpr);
+      for (let i = 0; i < n; i++) {
+        const level = meter.bars[i] / 255;
+        const bh = Math.max(2 * dpr, level * h);
+        const x = i * (bw + gap);
+        const y = h - bh;
+        g.fillStyle = level > 0.9 ? barColors.hot : level > 0.72 ? barColors.mid : barColors.low;
+        g.beginPath();
+        g.roundRect(x, y, bw, bh, [radius, radius, radius, radius]);
+        g.fill();
+      }
+    }
+    // Output level in dBFS (0 = digital maximum). Smoothed so the number is readable.
+    const target = meter.rms > 0 ? Math.max(-60, 20 * Math.log10(meter.rms)) : -60;
+    shownDb += (target - shownDb) * (target > shownDb ? 0.5 : 0.15);
+    setText($('level'), meter.rms > 0 ? `${shownDb.toFixed(1)} dBFS` : '— dBFS');
+    $('level').classList.toggle('hot', shownDb > -6);
+    $('clip-light').classList.toggle('on', clipping);
+    if (!clipping && $('over').textContent.trim()) $('over').innerHTML = '&nbsp;';
+    updateEngineStatus(clipping);
   }
-  const clipping = performance.now() < clipUntil;
-  $('clip-light').classList.toggle('on', clipping);
-  if (!clipping && $('over').textContent.trim()) $('over').innerHTML = '&nbsp;';
-  drawNowPlaying(clipping);
+
+  if (activeNow) drawNowPlaying(clipping);
+  else if (shaderBg) shaderBg.setBass(0);
   requestAnimationFrame(draw);
 }
 
@@ -573,28 +952,48 @@ setInterval(() => {
   });
 }, 1000);
 
-// ---------- Settings page ----------
-function applyAccent(hex) {
-  // Material 3 colors, worked out from one hue (a simple stand-in for Google's tonal palettes).
-  const n = parseInt(hex.slice(1), 16);
-  const [R, G, B] = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => v / 255);
-  const max = Math.max(R, G, B);
-  const d = max - Math.min(R, G, B);
-  let h = 0;
-  if (d) h = max === R ? ((G - B) / d) % 6 : max === G ? (B - R) / d + 2 : (R - G) / d + 4;
-  h = Math.round((h * 60 + 360) % 360);
-  const hsl = (hue, s, l) => `hsl(${(hue + 360) % 360} ${s}% ${l}%)`;
+// ---------- Settings page (Material 3 HCT palette + swatches + brightness) ----------
+let m3Mode = localStorage.getItem('m3-mode') === 'light' ? 'light' : 'dark';
+let currentAccent = localStorage.getItem('accent') || '#6496f0';
+
+function applyAccent(hex, mode = m3Mode) {
+  currentAccent = hex.toLowerCase();
+  m3Mode = mode === 'light' ? 'light' : 'dark';
+  document.body.dataset.m3Mode = m3Mode;
+
+  const scheme = window.MaterialHCT.materialScheme(currentAccent, m3Mode === 'dark');
   const vars = {
-    '--m-primary': hsl(h, 85, 82), '--m-on-primary': hsl(h, 60, 20), '--m-primary-container': hsl(h, 45, 32),
-    '--m-on-primary-container': hsl(h, 90, 90), '--m-secondary-container': hsl(h, 18, 28),
-    '--m-on-secondary-container': hsl(h, 30, 90), '--m-tertiary': hsl(h + 55, 60, 80),
-    '--m-surface': hsl(h, 12, 8), '--m-surface-1': hsl(h, 10, 12), '--m-surface-2': hsl(h, 9, 16),
-    '--m-surface-3': hsl(h, 8, 20), '--m-on-surface': hsl(h, 15, 90), '--m-on-surface-variant': hsl(h, 10, 75),
-    '--m-outline': hsl(h, 6, 58), '--m-outline-variant': hsl(h, 8, 28),
+    '--m-primary': scheme.primary,
+    '--m-on-primary': scheme.onPrimary,
+    '--m-primary-container': scheme.primaryContainer,
+    '--m-on-primary-container': scheme.onPrimaryContainer,
+    '--m-secondary': scheme.secondary,
+    '--m-secondary-container': scheme.secondaryContainer,
+    '--m-on-secondary-container': scheme.onSecondaryContainer,
+    '--m-tertiary': scheme.tertiary,
+    '--m-error': scheme.error,
+    '--m-on-error': scheme.onError,
+    '--m-surface': scheme.surface,
+    '--m-surface-lowest': scheme.surfaceContainerLowest,
+    '--m-surface-1': scheme.surfaceContainerLow,
+    '--m-surface-2': scheme.surfaceContainer,
+    '--m-surface-3': scheme.surfaceContainerHigh,
+    '--m-surface-highest': scheme.surfaceContainerHighest,
+    '--m-on-surface': scheme.onSurface,
+    '--m-on-surface-variant': scheme.onSurfaceVariant,
+    '--m-outline': scheme.outline,
+    '--m-outline-variant': scheme.outlineVariant,
   };
   for (const [k, v] of Object.entries(vars)) document.body.style.setProperty(k, v);
-  localStorage.setItem('accent', hex);
-  $('accent').value = hex;
+  localStorage.setItem('accent', currentAccent);
+  localStorage.setItem('m3-mode', m3Mode);
+  $('accent').value = currentAccent;
+  for (const s of document.querySelectorAll('[data-swatch]')) {
+    s.classList.toggle('active', s.dataset.swatch.toLowerCase() === currentAccent);
+  }
+  for (const b of document.querySelectorAll('#m3-brightness button')) {
+    b.classList.toggle('active', b.dataset.bright === m3Mode);
+  }
   applyLook(document.body.dataset.theme); // the meter reads its colors from the theme
 }
 
@@ -606,8 +1005,51 @@ function bindSwitch(id, get, set) {
   show();
 }
 const flip = (name, after) => [() => opt(name), (on) => { setOpt(name, on); if (after) after(on); }];
-const calmBody = () => document.body.classList.toggle('calm', opt('calm'));
+const calmBody = () => {
+  document.body.classList.toggle('calm', opt('calm'));
+  syncShaderPause();
+};
 const hostFlags = () => window.boost.appSettings({ alwaysOnTop: opt('top'), openAtLogin: opt('login') });
+
+// ---------- WebGL Background Shaders (Waves / Mesh / Silk + custom color) ----------
+const shaderBg = window.createShaderBg ? window.createShaderBg($('shader-bg')) : null;
+let shaderMode = localStorage.getItem('shader-mode') || 'waves';
+let shaderColor = localStorage.getItem('shader-color') || '#689794';
+
+function syncShaderPause() {
+  if (!shaderBg) return;
+  const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const hideForWeb = stage.dataset.view === 'web';
+  shaderBg.setPaused(opt('calm') || reduced || hideForWeb);
+}
+
+function applyShader(mode = shaderMode, hex = shaderColor) {
+  shaderMode = ['off', 'waves', 'mesh', 'silk'].includes(mode) ? mode : 'off';
+  shaderColor = String(hex || '#689794').toLowerCase();
+  localStorage.setItem('shader-mode', shaderMode);
+  localStorage.setItem('shader-color', shaderColor);
+  document.body.classList.toggle('shader-on', shaderMode !== 'off');
+  stage.style.setProperty('--shader-glow', `${shaderColor}88`);
+  if ($('shader-color')) $('shader-color').value = shaderColor;
+  for (const b of document.querySelectorAll('#shader-mode button')) {
+    b.classList.toggle('active', b.dataset.shader === shaderMode);
+  }
+  for (const s of document.querySelectorAll('.shader-swatch')) {
+    s.classList.toggle('active', s.dataset.shaderColor.toLowerCase() === shaderColor);
+  }
+  if (shaderBg) shaderBg.set(shaderMode, shaderColor);
+  syncShaderPause();
+}
+
+for (const b of document.querySelectorAll('#shader-mode button')) {
+  b.addEventListener('click', () => applyShader(b.dataset.shader, shaderColor));
+}
+for (const s of document.querySelectorAll('.shader-swatch')) {
+  s.addEventListener('click', () => applyShader(shaderMode, s.dataset.shaderColor));
+}
+if ($('shader-color')) {
+  $('shader-color').addEventListener('input', () => applyShader(shaderMode, $('shader-color').value));
+}
 
 bindSwitch('set-calm', ...flip('calm', calmBody));
 bindSwitch('set-autonow', ...flip('autonow'));
@@ -615,10 +1057,18 @@ bindSwitch('set-lyrics', ...flip('lyrics', () => { if (track) loadLyrics(); }));
 bindSwitch('set-top', ...flip('top', hostFlags));
 bindSwitch('set-login', ...flip('login', hostFlags));
 calmBody();
+applyShader(shaderMode, shaderColor);
 if (opt('top')) hostFlags();
 
 $('accent').addEventListener('input', () => applyAccent($('accent').value));
-applyAccent(localStorage.getItem('accent') || '#6750a4');
+for (const s of document.querySelectorAll('[data-swatch]')) {
+  s.addEventListener('click', () => applyAccent(s.dataset.swatch));
+}
+for (const b of document.querySelectorAll('#m3-brightness button')) {
+  b.addEventListener('click', () => applyAccent(currentAccent, b.dataset.bright));
+}
+applyAccent(currentAccent, m3Mode);
+updateNav();
 
 // the language list is the one on Now Playing; this is a second handle on it
 for (const o of langSelect.options) $('set-lang').add(new Option(o.textContent, o.value));
@@ -628,6 +1078,14 @@ $('set-lang').addEventListener('change', () => {
   langSelect.dispatchEvent(new Event('change'));
 });
 langSelect.addEventListener('change', () => { $('set-lang').value = langSelect.value; });
+
+const whisperSelect = $('set-whisper');
+if (whisperSelect) {
+  whisperSelect.value = whisperModel();
+  whisperSelect.addEventListener('change', () => {
+    localStorage.setItem('whisper-model', whisperSelect.value);
+  });
+}
 
 function toggleSettings() {
   if (stage.dataset.view === 'settings') return setView(viewBefore, true);

@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; media-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:">
   <title>BLOWOUT</title>
@@ -11,257 +12,509 @@
   <link rel="stylesheet" href="material.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="logo">BLOW<span>OUT</span></div>
-    <button id="back" class="icon-btn" title="Back" aria-label="Back">&#8592;</button>
-    <form id="go-form" class="address">
-      <input id="address" type="text" spellcheck="false" autocomplete="off"
-             placeholder="Paste a YouTube, YouTube Music or Spotify link, or type a song to search">
-      <button type="submit" class="btn btn-hot">PLAY</button>
-    </form>
-    <span id="chrome-link" class="chip" title="The BLOWOUT Link extension in your browser is connected" hidden>CHROME LINKED</span>
-    <button id="now-toggle" class="btn btn-volt" hidden>NOW PLAYING</button>
-    <button id="open-file" class="btn">OPEN FILE</button>
-    <button id="settings-btn" class="icon-btn" title="Settings" aria-label="Settings">&#9881;&#xFE0E;</button>
-    <input id="file-input" type="file" hidden
-           accept="audio/*,video/mp4,video/webm,.mp3,.wav,.flac,.ogg,.m4a,.opus,.aac">
-  </header>
-
-  <main class="layout">
-    <section id="stage" class="stage" data-view="empty">
-      <div class="pane pane-empty">
-        <p class="big">PASTE A LINK<br>OR DROP A FILE</p>
-        <p class="sub">It plays right here, and everything on the right happens to it live.</p>
-        <div class="quick">
-          <button class="btn" data-url="https://www.youtube.com/">YouTube</button>
-          <button class="btn" data-url="https://music.youtube.com/">YouTube Music</button>
-          <button class="btn" data-url="https://open.spotify.com/">Spotify</button>
-        </div>
-        <button id="link-help" class="btn btn-small">USE MY SIGNED-IN CHROME INSTEAD</button>
-        <ol id="link-steps" class="steps" hidden>
-          <li>In Chrome, open <b>chrome://extensions</b> and switch on <b>Developer mode</b> (top right).</li>
-          <li>Click <b>Load unpacked</b> and pick the BLOWOUT Link folder.
-              <button id="link-folder" class="btn btn-small">SHOW THE FOLDER</button></li>
-          <li>Open YouTube Music in Chrome and play something. This app links by itself and takes over
-              the boost, the controls and the lyrics.</li>
-        </ol>
+  <div class="app-shell" id="app-shell">
+    <!-- Minimal 58px Icon Rail -->
+    <aside class="sidebar" id="sidebar" aria-label="Navigation">
+      <div class="brand-mark" title="BLOWOUT" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <path d="M5 13.5h2.5l2-6.5 2.5 10 2.3-6.8 1.7 3.3H19" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
       </div>
 
-      <webview id="view" class="pane pane-web" src="about:blank" partition="persist:blowout"></webview>
+      <nav class="nav">
+        <button id="nav-home" class="nav-item active" data-nav="home" title="Home &amp; Now Playing" aria-label="Home">
+          <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 9.2 10 3.8l6.5 5.4"/>
+            <path d="M5.5 8.4v6.8a1.2 1.2 0 0 0 1.2 1.2h6.6a1.2 1.2 0 0 0 1.2-1.2V8.4"/>
+          </svg>
+        </button>
 
-      <!-- Now Playing: artwork, transport and timed lyrics for whatever is playing -->
-      <div id="now" class="pane pane-now">
-        <div id="now-bg" class="now-bg"></div>
-        <div class="now-shade"></div>
+        <button id="nav-web" class="nav-item" data-nav="web" title="Web Player (YouTube Music)" aria-label="Web Player">
+          <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10" cy="10" r="6.8"/>
+            <path d="M3.5 10h13"/>
+            <path d="M10 3.2c1.8 1.9 2.7 4.2 2.7 6.8S11.8 14.9 10 16.8C8.2 14.9 7.3 12.6 7.3 10S8.2 5.1 10 3.2Z"/>
+          </svg>
+        </button>
 
-        <div class="now-main">
-          <div class="now-side">
-            <div class="art">
-              <img id="now-art" alt="" hidden>
-              <div class="art-blank">&#9835;</div>
-            </div>
-            <p id="now-title" class="now-title"></p>
-            <p id="now-artist" class="now-artist"></p>
+        <button id="open-file" class="nav-item" title="Open audio file" aria-label="Open audio file">
+          <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 6.8A1.8 1.8 0 0 1 5.3 5h2.9l1.6 1.8h4.9a1.8 1.8 0 0 1 1.8 1.8v5.6a1.8 1.8 0 0 1-1.8 1.8H5.3a1.8 1.8 0 0 1-1.8-1.8V6.8Z"/>
+          </svg>
+        </button>
+      </nav>
+      <button id="now-toggle" hidden aria-hidden="true"></button>
 
-            <div class="now-seek">
-              <span id="now-time" class="time">0:00</span>
-              <input id="now-seek" type="range" min="0" max="1000" value="0" aria-label="Seek">
-              <span id="now-total" class="time">0:00</span>
-            </div>
-            <div class="now-buttons">
-              <button id="now-prev" class="round" aria-label="Previous">&#9198;&#xFE0E;</button>
-              <button id="now-play" class="round round-big" aria-label="Play or pause">&#9654;</button>
-              <button id="now-next" class="round" aria-label="Next">&#9197;&#xFE0E;</button>
-            </div>
+      <input id="file-input" type="file" hidden
+             accept="audio/*,video/mp4,video/webm,.mp3,.wav,.flac,.ogg,.m4a,.opus,.aac">
 
-            <div class="now-tools">
-              <button id="now-page" class="btn btn-small">OPEN PAGE</button>
-              <button id="loop" class="btn btn-small" aria-pressed="false">LOOP</button>
-              <button id="translate" class="btn btn-small" aria-pressed="false">TRANSLATE</button>
-              <select id="lang" class="select" aria-label="Translate to">
-                <option value="en">English</option>
-                <option value="es">Spanish</option>
-                <option value="fr">French</option>
-                <option value="de">German</option>
-                <option value="pt">Portuguese</option>
-                <option value="it">Italian</option>
-                <option value="ja">Japanese</option>
-                <option value="ko">Korean</option>
-                <option value="zh-CN">Chinese</option>
-                <option value="ru">Russian</option>
-                <option value="ar">Arabic</option>
-                <option value="hi">Hindi</option>
-                <option value="tr">Turkish</option>
-                <option value="pl">Polish</option>
-              </select>
-            </div>
-            <div class="now-sync" id="sync-row">
-              <span class="label">LYRICS TIMING</span>
-              <button id="sync-earlier" class="btn btn-small" title="Show lyrics earlier">&#8722;</button>
-              <output id="sync-out">0.0s</output>
-              <button id="sync-later" class="btn btn-small" title="Show lyrics later">+</button>
+      <div class="sidebar-foot">
+        <button id="settings-btn" class="nav-item" data-nav="settings" title="Settings" aria-label="Settings">
+          <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10" cy="10" r="2.7"/>
+            <path d="M10 3.2v1.6M10 15.2v1.6M3.2 10h1.6M15.2 10h1.6M5.2 5.2l1.1 1.1M13.7 13.7l1.1 1.1M14.8 5.2l-1.1 1.1M6.3 13.7l-1.1 1.1"/>
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Ultra-Clean Floating Top Bar -->
+      <header class="topbar">
+        <button id="back" class="circle-btn" title="Back" aria-label="Back">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12.2 5.2 7.4 10l4.8 4.8"/>
+          </svg>
+        </button>
+
+        <form id="go-form" class="address">
+          <div class="address-field">
+            <svg class="address-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="9.2" cy="9.2" r="5"/>
+              <path d="m13.1 13.1 3.2 3.2"/>
+            </svg>
+            <input id="address" type="text" spellcheck="false" autocomplete="off"
+                   placeholder="Paste a link or search a song…">
+            <button type="submit" class="go-btn" title="Play" aria-label="Play">
+              <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 9h10M9.8 4.8 14 9l-4.2 4.2"/>
+              </svg>
+            </button>
+          </div>
+        </form>
+
+        <div class="topbar-right">
+          <span id="chrome-link" class="link-badge" title="Chrome extension connected" hidden>
+            <span class="dot dot-live" aria-hidden="true"></span>
+            <span>Chrome</span>
+          </span>
+
+          <button id="rack-toggle" class="rack-pill active" aria-pressed="true" title="Toggle DSP panel (E)">
+            <span class="dot" id="rack-dot" aria-hidden="true"></span>
+            <span id="rack-pill-label">DSP</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <!-- Quiet Rounded Stage -->
+        <section id="stage" class="stage" data-view="empty">
+          <!-- WebGL Background Shader (21st.dev Waves / Mesh Drift / Silk) -->
+          <canvas id="shader-bg" class="shader-bg" hidden aria-hidden="true"></canvas>
+
+          <!-- Radically Clean Empty / Home View -->
+          <div class="pane pane-empty">
+            <div class="empty-center">
+              <h1 class="big">Play anything, louder.</h1>
+              <p class="sub">Paste a link above, drop an audio file anywhere, or open a player below.</p>
+
+              <div class="quick">
+                <button class="source-pill" data-url="https://www.youtube.com/">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.8" y="4.8" width="14.4" height="10.4" rx="3"/>
+                    <polygon points="8.6,7.8 13,10 8.6,12.2" fill="currentColor" stroke="none"/>
+                  </svg>
+                  <span>YouTube</span>
+                </button>
+
+                <button class="source-pill" data-url="https://music.youtube.com/">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true">
+                    <circle cx="10" cy="10" r="6.8"/>
+                    <polygon points="8.7,7.4 13,10 8.7,12.6" fill="currentColor" stroke="none"/>
+                  </svg>
+                  <span>YouTube Music</span>
+                </button>
+
+                <button class="source-pill" data-url="https://open.spotify.com/">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+                    <circle cx="10" cy="10" r="6.8"/>
+                    <path d="M6.8 8.3c2.1-.6 4.6-.4 6.5.6"/>
+                    <path d="M7.3 10.7c1.8-.4 3.8-.2 5.4.6"/>
+                    <path d="M8 13c1.3-.3 2.8-.2 4 .4"/>
+                  </svg>
+                  <span>Spotify</span>
+                </button>
+              </div>
+
+              <div class="empty-links">
+                <button id="empty-open-file" class="text-link">Open local file</button>
+                <span class="sep-dot" aria-hidden="true">·</span>
+                <button id="link-help" class="text-link">Use signed-in Chrome</button>
+              </div>
+
+              <ol id="link-steps" class="steps" hidden>
+                <li>In Chrome, open <b>chrome://extensions</b> and enable <b>Developer mode</b>.</li>
+                <li>Click <b>Load unpacked</b> and pick the extension folder.
+                    <button id="link-folder" class="btn btn-small">Open folder</button></li>
+                <li>Play a song in Chrome — BLOWOUT links automatically.</li>
+              </ol>
             </div>
           </div>
 
-          <div id="lyrics" class="lyrics"></div>
-        </div>
-      </div>
+          <!-- Embedded Browser View -->
+          <webview id="view" class="pane pane-web" src="about:blank" partition="persist:blowout"></webview>
 
-      <div id="settings" class="pane pane-settings">
-        <div class="settings-page">
-          <header class="settings-head">
-            <h1>Settings</h1>
-            <button id="settings-done" class="btn btn-volt">DONE</button>
-          </header>
+          <!-- Cinematic Now Playing View -->
+          <div id="now" class="pane pane-now">
+            <div id="now-bg" class="now-bg"></div>
+            <div class="now-shade"></div>
 
-          <section class="card">
-            <h2>Appearance</h2>
-            <div class="opt">
-              <div class="opt-text"><p class="opt-name">Look</p><p class="hint">Same app, different skin.</p></div>
+            <div class="now-main">
+              <div class="now-side">
+                <div class="art">
+                  <img id="now-art" alt="" hidden>
+                  <div class="art-blank" aria-hidden="true">
+                    <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M18 35V15l18-3v20"/>
+                      <circle cx="14.5" cy="35" r="3.5"/>
+                      <circle cx="32.5" cy="32" r="3.5"/>
+                    </svg>
+                  </div>
+                </div>
+
+                <div class="now-meta">
+                  <p id="now-title" class="now-title"></p>
+                  <p id="now-artist" class="now-artist"></p>
+                </div>
+
+                <div class="now-seek">
+                  <input id="now-seek" type="range" min="0" max="1000" value="0" aria-label="Seek">
+                  <div class="seek-times">
+                    <span id="now-time" class="time">0:00</span>
+                    <span id="now-total" class="time">0:00</span>
+                  </div>
+                </div>
+
+                <div class="now-buttons">
+                  <button id="now-prev" class="round" aria-label="Previous" title="Previous">
+                    <svg viewBox="0 0 20 20" fill="currentColor"><path d="M5 5h1.8v10H5V5Zm3.5 5 7.5 5V5l-7.5 5Z"/></svg>
+                  </button>
+                  <button id="now-play" class="round round-big" aria-label="Play or pause" title="Play or pause (Space)">▶</button>
+                  <button id="now-next" class="round" aria-label="Next" title="Next">
+                    <svg viewBox="0 0 20 20" fill="currentColor"><path d="M13.2 5H15v10h-1.8V5ZM4 5l7.5 5L4 15V5Z"/></svg>
+                  </button>
+                </div>
+
+                <div class="now-tools">
+                  <button id="now-page" class="ghost-pill">Source</button>
+                  <button id="loop" class="ghost-pill" aria-pressed="false">Loop</button>
+                  <button id="transcribe" class="ghost-pill" aria-pressed="false" title="Transcribe vocals locally with Whisper">Transcribe</button>
+                  <button id="translate" class="ghost-pill" aria-pressed="false">Translate</button>
+                  <select id="lang" class="select" aria-label="Translate to">
+                    <option value="en">English</option>
+                    <option value="es">Spanish</option>
+                    <option value="fr">French</option>
+                    <option value="de">German</option>
+                    <option value="pt">Portuguese</option>
+                    <option value="it">Italian</option>
+                    <option value="ja">Japanese</option>
+                    <option value="ko">Korean</option>
+                    <option value="zh-CN">Chinese</option>
+                    <option value="ru">Russian</option>
+                    <option value="ar">Arabic</option>
+                    <option value="hi">Hindi</option>
+                    <option value="tr">Turkish</option>
+                    <option value="pl">Polish</option>
+                  </select>
+                </div>
+
+                <div class="now-sync" id="sync-row">
+                  <span class="label">Lyrics offset</span>
+                  <div class="sync-controls">
+                    <button id="sync-earlier" class="ghost-pill" title="Show lyrics earlier">−</button>
+                    <output id="sync-out">0.0s</output>
+                    <button id="sync-later" class="ghost-pill" title="Show lyrics later">+</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="lyrics" class="lyrics"></div>
             </div>
-            <div class="segmented three" id="look">
-              <button data-theme="blowout">BLOWOUT</button>
-              <button data-theme="starrail">STAR RAIL</button>
-              <button data-theme="material">MATERIAL 3</button>
+          </div>
+
+          <!-- Clean Settings View -->
+          <div id="settings" class="pane pane-settings">
+            <div class="settings-page">
+              <header class="settings-head">
+                <div>
+                  <h1>Settings</h1>
+                  <p class="settings-sub">Look, playback, lyrics, and Discord status.</p>
+                </div>
+                <button id="settings-done" class="btn btn-volt">Done</button>
+              </header>
+
+              <section class="card">
+                <h2>Appearance</h2>
+                <div class="opt opt-stack">
+                  <div class="opt-text">
+                    <p class="opt-name">Theme</p>
+                  </div>
+                  <div class="segmented three" id="look">
+                    <button data-theme="blowout">Minimal</button>
+                    <button data-theme="material">Material 3</button>
+                    <button data-theme="starrail">Star Rail</button>
+                  </div>
+                </div>
+
+                <div class="opt opt-stack" id="accent-row">
+                  <div class="opt-text">
+                    <p class="opt-name">Material 3 seed color</p>
+                    <p class="hint">Generates the full HCT tonal palette from one seed.</p>
+                  </div>
+                  <div class="swatch-row" id="swatch-row">
+                    <button type="button" class="swatch" data-swatch="#6496f0" style="--sw:#6496f0" aria-label="Blue" title="Blue"></button>
+                    <button type="button" class="swatch" data-swatch="#689794" style="--sw:#689794" aria-label="Teal" title="Teal"></button>
+                    <button type="button" class="swatch" data-swatch="#8b7cf6" style="--sw:#8b7cf6" aria-label="Violet" title="Violet"></button>
+                    <button type="button" class="swatch" data-swatch="#e86ca8" style="--sw:#e86ca8" aria-label="Rose" title="Rose"></button>
+                    <button type="button" class="swatch" data-swatch="#3ac98a" style="--sw:#3ac98a" aria-label="Mint" title="Mint"></button>
+                    <button type="button" class="swatch" data-swatch="#f2a32e" style="--sw:#f2a32e" aria-label="Amber" title="Amber"></button>
+                    <label class="swatch-custom" title="Custom color">
+                      <input id="accent" type="color" value="#6496f0" aria-label="Custom color">
+                    </label>
+                  </div>
+                </div>
+
+                <div class="opt" id="m3-mode-row">
+                  <div class="opt-text">
+                    <p class="opt-name">Brightness</p>
+                  </div>
+                  <div class="segmented two compact-seg" id="m3-brightness">
+                    <button type="button" data-bright="dark">Dark</button>
+                    <button type="button" data-bright="light">Light</button>
+                  </div>
+                </div>
+
+                <div class="opt opt-stack">
+                  <div class="opt-text">
+                    <p class="opt-name">Background shader</p>
+                    <p class="hint">Live GPU-accelerated OKLab ambient backdrop behind Home and Now Playing.</p>
+                  </div>
+                  <div class="segmented four" id="shader-mode">
+                    <button type="button" data-shader="off">Off</button>
+                    <button type="button" data-shader="waves">Waves</button>
+                    <button type="button" data-shader="mesh">Mesh</button>
+                    <button type="button" data-shader="silk">Silk</button>
+                  </div>
+                </div>
+
+                <div class="opt opt-stack" id="shader-color-row">
+                  <div class="opt-text">
+                    <p class="opt-name">Shader color</p>
+                    <p class="hint">Derives a smooth 4-tone dark shader palette from any color.</p>
+                  </div>
+                  <div class="swatch-row" id="shader-swatches">
+                    <button type="button" class="swatch shader-swatch" data-shader-color="#689794" style="--sw:#689794" aria-label="Slate Teal" title="Slate Teal"></button>
+                    <button type="button" class="swatch shader-swatch" data-shader-color="#7c6bf0" style="--sw:#7c6bf0" aria-label="Violet" title="Violet"></button>
+                    <button type="button" class="swatch shader-swatch" data-shader-color="#d95b8a" style="--sw:#d95b8a" aria-label="Rose" title="Rose"></button>
+                    <button type="button" class="swatch shader-swatch" data-shader-color="#2e8bc0" style="--sw:#2e8bc0" aria-label="Ocean" title="Ocean"></button>
+                    <button type="button" class="swatch shader-swatch" data-shader-color="#2fb87a" style="--sw:#2fb87a" aria-label="Emerald" title="Emerald"></button>
+                    <button type="button" class="swatch shader-swatch" data-shader-color="#d98c36" style="--sw:#d98c36" aria-label="Amber" title="Amber"></button>
+                    <button type="button" class="swatch shader-swatch" data-shader-color="#c94a5a" style="--sw:#c94a5a" aria-label="Crimson" title="Crimson"></button>
+                    <label class="swatch-custom" title="Custom shader color">
+                      <input id="shader-color" type="color" value="#689794" aria-label="Custom shader color">
+                    </label>
+                  </div>
+                </div>
+
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Calm mode</p>
+                    <p class="hint" id="set-calm-hint">Disables bass pulsing and clip glitching on Now Playing.</p>
+                  </div>
+                  <button id="set-calm" class="switch" role="switch" aria-checked="false" aria-label="Calm mode"><span></span></button>
+                </div>
+              </section>
+
+              <section class="card">
+                <h2>Playback</h2>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Open Now Playing automatically</p>
+                    <p class="hint" id="set-autonow-hint">Jump to lyrics when you pick a song.</p>
+                  </div>
+                  <button id="set-autonow" class="switch" role="switch" aria-checked="false" aria-label="Open Now Playing automatically"><span></span></button>
+                </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Keep window on top</p>
+                    <p class="hint" id="set-top-hint">Stay above other windows.</p>
+                  </div>
+                  <button id="set-top" class="switch" role="switch" aria-checked="false" aria-label="Keep BLOWOUT on top"><span></span></button>
+                </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Start with Windows</p>
+                    <p class="hint" id="set-login-hint">Only applies to the installed app.</p>
+                  </div>
+                  <button id="set-login" class="switch" role="switch" aria-checked="false" aria-label="Start with Windows"><span></span></button>
+                </div>
+              </section>
+
+              <section class="card">
+                <h2>Lyrics</h2>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Look up lyrics</p>
+                    <p class="hint" id="set-lyrics-hint">Sends song title and artist to LRCLIB, NetEase, and lyrics.ovh. Off sends nothing.</p>
+                  </div>
+                  <button id="set-lyrics" class="switch" role="switch" aria-checked="false" aria-label="Look up lyrics"><span></span></button>
+                </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Translate into</p>
+                  </div>
+                  <select id="set-lang" class="select"></select>
+                </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Local transcription model</p>
+                    <p class="hint">Runs offline via Whisper ONNX. Downloads once on first use.</p>
+                  </div>
+                  <select id="set-whisper" class="select" aria-label="Local transcription model">
+                    <option value="tiny">Fast (whisper-tiny · ~40 MB)</option>
+                    <option value="base">Accurate (whisper-base · ~75 MB)</option>
+                  </select>
+                </div>
+              </section>
+
+              <section class="card">
+                <h2>Discord</h2>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Show what I am playing</p>
+                    <p class="hint" id="discord-note">Display your active track on your Discord profile.</p>
+                  </div>
+                  <button id="discord-toggle" class="switch" role="switch" aria-checked="false" aria-label="Show what I am playing"><span></span></button>
+                </div>
+                <details id="discord-setup">
+                  <summary class="hint">Application ID setup</summary>
+                  <input id="discord-id" class="text-input" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Paste your Discord application ID">
+                  <p class="hint">Create an app at discord.com/developers/applications named BLOWOUT, then paste its Application ID here.</p>
+                </details>
+              </section>
+
+              <section class="card">
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">Reset all settings</p>
+                    <p class="hint">Restore defaults and boost levels.</p>
+                  </div>
+                  <button id="set-reset" class="btn btn-danger">Reset</button>
+                </div>
+              </section>
             </div>
-            <div class="opt" id="accent-row">
-              <div class="opt-text"><p class="opt-name">Accent color</p><p class="hint">Material 3 builds its whole palette from this.</p></div>
-              <input id="accent" type="color" value="#6750a4" aria-label="Accent color">
+          </div>
+
+          <audio id="local"></audio>
+          <div id="drop-hint" class="drop-hint">
+            <div class="drop-card">
+              <span class="drop-title">Drop audio file</span>
+              <span class="drop-sub">Plays immediately</span>
             </div>
-        <div class="opt">
-          <div class="opt-text"><p class="opt-name">Calm mode</p><p class="hint" id="set-calm-hint">No bass pulsing, spinning backdrop or clip glitching on Now Playing.</p></div>
-          <button id="set-calm" class="switch" role="switch" aria-checked="false" aria-label="Calm mode"><span></span></button>
-        </div>
-          </section>
+          </div>
+          <div id="status" class="status" hidden></div>
+        </section>
 
-          <section class="card">
-            <h2>Playing</h2>
-        <div class="opt">
-          <div class="opt-text"><p class="opt-name">Open Now Playing automatically</p><p class="hint" id="set-autonow-hint">Jump to the lyrics screen when you pick a song.</p></div>
-          <button id="set-autonow" class="switch" role="switch" aria-checked="false" aria-label="Open Now Playing automatically"><span></span></button>
-        </div>
-        <div class="opt">
-          <div class="opt-text"><p class="opt-name">Keep BLOWOUT on top</p><p class="hint" id="set-top-hint">Stay above other windows.</p></div>
-          <button id="set-top" class="switch" role="switch" aria-checked="false" aria-label="Keep BLOWOUT on top"><span></span></button>
-        </div>
-        <div class="opt">
-          <div class="opt-text"><p class="opt-name">Start with Windows</p><p class="hint" id="set-login-hint">Only works in the installed app.</p></div>
-          <button id="set-login" class="switch" role="switch" aria-checked="false" aria-label="Start with Windows"><span></span></button>
-        </div>
-          </section>
-
-          <section class="card">
-            <h2>Lyrics</h2>
-        <div class="opt">
-          <div class="opt-text"><p class="opt-name">Look up lyrics</p><p class="hint" id="set-lyrics-hint">Sends the song title and artist to LRCLIB, NetEase and lyrics.ovh (the fallbacks). Off means nothing is sent.</p></div>
-          <button id="set-lyrics" class="switch" role="switch" aria-checked="false" aria-label="Look up lyrics"><span></span></button>
-        </div>
-            <div class="opt">
-              <div class="opt-text"><p class="opt-name">Translate into</p><p class="hint">Used by the TRANSLATE button on Now Playing.</p></div>
-              <select id="set-lang" class="select"></select>
+        <!-- Airy, Progressive-Disclosure DSP Panel (2 clean tabs: Boost | Tune) -->
+        <aside class="panel" id="rack" aria-label="Audio controls" data-tab="boost">
+          <div class="rack-top">
+            <div class="segmented two rack-tabs" id="rack-tabs">
+              <button type="button" class="active" data-rack-tab="boost">Boost</button>
+              <button type="button" data-rack-tab="tune">Tune</button>
             </div>
-          </section>
+          </div>
 
-          <section class="card">
-            <h2>Discord</h2>
-        <div class="opt">
-          <div class="opt-text"><p class="opt-name">Show what I am playing</p><p class="hint" id="discord-note">Show what you are playing on your Discord profile.</p></div>
-          <button id="discord-toggle" class="switch" role="switch" aria-checked="false" aria-label="Show what I am playing"><span></span></button>
-        </div>
-            <details id="discord-setup">
-              <summary class="hint">Application ID</summary>
-              <input id="discord-id" class="text-input" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="paste your Discord application ID">
-              <p class="hint">Make one at discord.com/developers/applications (name it BLOWOUT, that is what shows up as "Listening to"), then copy its Application ID here.</p>
-            </details>
-          </section>
-
-          <section class="card">
-            <h2>Reset</h2>
-            <div class="opt">
-              <div class="opt-text"><p class="opt-name">Reset all settings</p><p class="hint">Back to the defaults, including your boost levels.</p></div>
-              <button id="set-reset" class="btn btn-hot">RESET</button>
+          <!-- Quiet spectrum well -->
+          <div class="meter">
+            <canvas id="bars"></canvas>
+            <div class="meter-foot">
+              <span id="level" class="level" title="Output level in dBFS">&nbsp;</span>
+              <span class="meter-right">
+                <span id="over" class="over">&nbsp;</span>
+                <span id="clip-light" class="clip-light">CLIP</span>
+              </span>
             </div>
-          </section>
-        </div>
-      </div>
+          </div>
 
-      <audio id="local"></audio>
-      <div id="drop-hint" class="drop-hint">DROP IT</div>
-      <div id="status" class="status" hidden></div>
-    </section>
+          <!-- TAB 1: Boost (only essentials, generous breathing room) -->
+          <div class="rack-view rack-boost">
+            <div class="power-row">
+              <div class="power-meta">
+                <span class="power-title">Audio boost</span>
+                <span class="power-sub" id="power-sub">Active</span>
+              </div>
+              <button id="power" class="switch" role="switch" aria-pressed="true" aria-checked="true" aria-label="Toggle audio boost"><span></span></button>
+            </div>
 
-    <aside class="panel">
-      <div class="meter">
-        <canvas id="bars"></canvas>
-        <div class="meter-foot">
-          <span id="clip-light" class="clip-light">CLIP</span>
-          <span id="over" class="over">&nbsp;</span>
-        </div>
-      </div>
+            <div class="presets">
+              <button class="pill-btn" data-preset="warm">Warm</button>
+              <button class="pill-btn" data-preset="boosted">Boosted</button>
+              <button class="pill-btn" data-preset="fried">Fried</button>
+              <button class="pill-btn" data-preset="earrape">Earrape</button>
+            </div>
 
-      <button id="power" class="power" aria-pressed="true">BOOST: ON</button>
+            <div class="slider-stack">
+              <label class="slider">
+                <span class="label">Bass <output id="bass-out"></output></span>
+                <input id="bass" type="range" min="0" max="40" step="1">
+              </label>
 
-      <div class="group">
-        <p class="label">PRESETS</p>
-        <div class="presets">
-          <button class="btn" data-preset="warm">WARM</button>
-          <button class="btn" data-preset="boosted">BOOSTED</button>
-          <button class="btn" data-preset="fried">FRIED</button>
-          <button class="btn btn-hot" data-preset="earrape">EARRAPE</button>
-        </div>
-      </div>
+              <label class="slider">
+                <span class="label">Loudness <output id="loud-out"></output></span>
+                <input id="loud" type="range" min="0" max="40" step="1">
+              </label>
 
-      <div class="group">
-        <label class="slider">
-          <span class="label">BASS <output id="bass-out"></output></span>
-          <input id="bass" type="range" min="0" max="40" step="1">
-        </label>
-        <label class="slider">
-          <span class="label">BASS REACH <output id="freq-out"></output></span>
-          <input id="freq" type="range" min="40" max="300" step="5">
-        </label>
-        <label class="slider">
-          <span class="label">LOUD <output id="loud-out"></output></span>
-          <input id="loud" type="range" min="0" max="40" step="1">
-        </label>
-      </div>
+              <label class="slider">
+                <span class="label">Output <output id="out-out"></output></span>
+                <input id="out" type="range" min="0" max="100" step="1">
+              </label>
+            </div>
+          </div>
 
-      <div class="group">
-        <p class="label">CLIP STYLE</p>
-        <div class="segmented" id="clip">
-          <button data-clip="soft">SOFT</button>
-          <button data-clip="hard">HARD</button>
-          <button data-clip="square">SQUARE</button>
-        </div>
-      </div>
+          <!-- TAB 2: Tune (advanced shaping, hidden until needed) -->
+          <div class="rack-view rack-tune">
+            <div class="slider-stack">
+              <label class="slider">
+                <span class="label">Bass reach <output id="freq-out"></output></span>
+                <input id="freq" type="range" min="40" max="300" step="5">
+              </label>
+            </div>
 
-      <div class="group">
-        <label class="slider">
-          <span class="label">SPEED <output id="speed-out"></output></span>
-          <input id="speed" type="range" min="50" max="200" step="5">
-        </label>
-        <div class="presets four">
-          <button class="btn btn-small" data-speed="0.75">0.75x</button>
-          <button class="btn btn-small" data-speed="1">1x</button>
-          <button class="btn btn-small" data-speed="1.25">1.25x</button>
-          <button class="btn btn-small" data-speed="1.5">1.5x</button>
-        </div>
-        <div class="opt">
-          <p class="hint">Keep pitch (no chipmunk or slurred sound)</p>
-          <button id="keep-pitch" class="switch" role="switch" aria-checked="true" aria-label="Keep pitch"><span></span></button>
-        </div>
-      </div>
+            <div class="tune-group">
+              <span class="label">Clip style</span>
+              <div class="segmented" id="clip">
+                <button data-clip="soft">Soft</button>
+                <button data-clip="hard">Hard</button>
+                <button data-clip="square">Square</button>
+              </div>
+            </div>
 
-      <div class="group">
-        <label class="slider">
-          <span class="label">OUTPUT VOLUME <output id="out-out"></output></span>
-          <input id="out" type="range" min="0" max="100" step="1">
-        </label>
-        <p class="hint">Comes after the clipper, so turning this down keeps all the crunch and just saves your ears.</p>
-      </div>
-    </aside>
-  </main>
+            <div class="tune-group">
+              <label class="slider">
+                <span class="label">Speed <output id="speed-out"></output></span>
+                <input id="speed" type="range" min="50" max="200" step="5">
+              </label>
+              <div class="presets four">
+                <button class="pill-btn pill-sm" data-speed="0.75">0.75x</button>
+                <button class="pill-btn pill-sm" data-speed="1">1x</button>
+                <button class="pill-btn pill-sm" data-speed="1.25">1.25x</button>
+                <button class="pill-btn pill-sm" data-speed="1.5">1.5x</button>
+              </div>
+            </div>
 
+            <div class="opt opt-tight">
+              <span class="opt-name-sm">Keep pitch</span>
+              <button id="keep-pitch" class="switch" role="switch" aria-checked="true" aria-label="Keep pitch"><span></span></button>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+  </div>
+
+  <script src="hct.js"></script>
+  <script src="shaders.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

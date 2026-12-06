@@ -101,6 +101,14 @@ module.exports = async function selftest(win) {
   console.log('RESULT youtube    ', JSON.stringify(seen.guest));
   console.log('RESULT view       ', await run(`JSON.stringify({ view: stage.dataset.view, url: view.getURL() })`));
 
+  // 2a) Speed on a web page: the video's own rate follows the slider.
+  const pageRate = () => guest(`JSON.stringify({ rate: document.querySelector('video').playbackRate, keepPitch: document.querySelector('video').preservesPitch })`);
+  await run(`update({ speed: 1.5 })`); await sleep(1500);
+  console.log('RESULT web speed 1.5', await pageRate());
+  await run(`update({ speed: 1 })`); await sleep(1500);
+  console.log('RESULT web speed 1  ', await pageRate());
+  if (process.env.SELFTEST_WEBSPEED) return app.exit(0);
+
   // 2b) Now Playing: the page's song info reaches us, lyrics load, translate, and follow along.
   await open(process.env.SELFTEST_SONG || 'https://music.youtube.com/watch?v=dQw4w9WgXcQ', 14000);
   await run(`setView('now'); langSelect.value = 'es'; if (!translating) $('translate').click(); langSelect.dispatchEvent(new Event('change'));`);

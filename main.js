@@ -9,6 +9,10 @@ const isWeb = (url) => /^https?:\/\//i.test(url);
 const SELFTEST = process.argv.includes('--selftest');
 // Test runs get a throwaway profile so they never touch your real settings or sign-ins.
 if (SELFTEST) app.setPath('userData', path.join(app.getPath('temp'), 'blowout-selftest'));
+else if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  process.exit(0);
+}
 
 // Let pages (and our audio graph) start sound without waiting for a click.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -27,13 +31,18 @@ function createWindow() {
   win = new BrowserWindow({
     width: 1320,
     height: 820,
-    minWidth: 940,
-    minHeight: 600,
-    backgroundColor: '#0a0a0b',
+    minWidth: 760,
+    minHeight: 560,
+    show: false,
+    backgroundColor: '#0B0C0E',
     title: 'BLOWOUT',
     icon: path.join(__dirname, 'icon.ico'),
     autoHideMenuBar: true,
     webPreferences: { preload: PRELOAD, webviewTag: true },
+  });
+  win.once('ready-to-show', () => {
+    win.show();
+    win.focus();
   });
 
   // The embedded browser always gets our preload, sandboxed, with no Node access.
@@ -94,6 +103,7 @@ const link = require('./link')({
     if (!win) return;
     if (message.type === 'track') win.webContents.send('boost:track', { ...message.track, via: 'chrome' });
     else if (message.type === 'meter') win.webContents.send('boost:meter', { ...message.meter, role: 'chrome' });
+    else if (message.type === 'pcm') win.webContents.send('boost:pcm', { ...message.pcm, via: 'chrome' });
   },
   onChange(linked) {
     if (linked) link.send({ type: 'params', params });
@@ -144,11 +154,29 @@ ipcMain.on('boost:control', (event, { action, time, target }) => {
   else toWebviews('boost:control', { action, time });
 });
 
+ipcMain.on('boost:capture', (event, { active, target }) => {
+  if (!isHost(event)) return;
+  if (target === 'chrome') link.send({ type: 'capture', active: Boolean(active) });
+  else toWebviews('boost:capture', Boolean(active));
+});
+
+ipcMain.on('boost:pcm', (event, chunk) => {
+  if (win && !isHost(event)) win.webContents.send('boost:pcm', { ...chunk, via: 'web' });
+});
+
 require('./lyrics')(isHost);
+require('./transcribe')(isHost, () => win);
 
 ipcMain.on('boost:meter', (event, meter) => {
   if (!win) return;
   win.webContents.send('boost:meter', { ...meter, role: isHost(event) ? 'host' : 'guest' });
+});
+
+app.on('second-instance', () => {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
 });
 
 app.whenReady().then(async () => {

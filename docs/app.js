@@ -28,7 +28,12 @@ function makeCurve(fn) {
 // A WaveShaper clamps anything past the ends of its curve, so a straight line is a hard clip.
 const CURVES = {
   hard: new Float32Array([-1, 1]),
-  soft: makeCurve((x) => Math.tanh(2.5 * x) / Math.tanh(2.5)),
+  // Unity gain up to the knee (so quiet parts match Hard), then a smooth roll-off to the ceiling.
+  soft: makeCurve((x) => {
+    const a = Math.abs(x);
+    const y = a <= 0.5 ? a : 0.5 + 0.4 * Math.tanh((a - 0.5) / 0.4);
+    return Math.sign(x) * y;
+  }),
   square: makeCurve((x) => Math.tanh(40 * x)),
 };
 
