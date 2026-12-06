@@ -114,6 +114,7 @@ pub async fn fetch_youtube_pcm16k(
     http: &reqwest::Client,
     app: &AppHandle,
     target: &str,
+    cookies_pref: &str,
 ) -> Result<(Vec<f32>, Vec<i16>), String> {
     let ytdlp = ensure_ytdlp(tools_dir, http, app).await?;
 
@@ -131,9 +132,20 @@ pub async fn fetch_youtube_pcm16k(
     let template = tmp_dir.join(format!("track-{stamp}.%(ext)s"));
     let template_str = template.to_string_lossy().to_string();
     let target_owned = target.to_string();
+    let cookies_browser = match cookies_pref.trim().to_lowercase().as_str() {
+        "firefox" | "edge" | "brave" | "opera" | "chrome" | "vivaldi" => {
+            Some(cookies_pref.trim().to_lowercase())
+        }
+        _ => None,
+    };
+    let cookies_txt = tools_dir
+        .parent()
+        .map(|p| p.join("cookies.txt"))
+        .filter(|p| p.is_file());
 
     let downloaded_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
         let mut cmd = std::process::Command::new(&ytdlp);
+        cmd.env("PYTHONUTF8", "1");
         cmd.args([
             "--no-playlist",
             "--no-warnings",
@@ -142,10 +154,13 @@ pub async fn fetch_youtube_pcm16k(
             "after_move:filepath",
             "-f",
             "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio",
-            "-o",
-            &template_str,
-            &target_owned,
         ]);
+        if let Some(ref browser) = cookies_browser {
+            cmd.args(["--cookies-from-browser", browser.as_str()]);
+        } else if let Some(ref path) = cookies_txt {
+            cmd.args(["--cookies", path.to_string_lossy().as_ref()]);
+        }
+        cmd.args(["-o", &template_str, &target_owned]);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -158,6 +173,22 @@ pub async fn fetch_youtube_pcm16k(
             .map_err(|e| format!("Failed running yt-dlp: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = stderr.to_lowercase();
+            if lower.contains("sign in to confirm") || lower.contains("not a bot") {
+                return Err(
+                    "YouTube asked to sign in for full-song fetch (add cookies in Settings -> Lyrics)"
+                        .to_string(),
+                );
+            }
+            if lower.contains("could not copy") && lower.contains("cookie")
+                || lower.contains("dpapi")
+                || lower.contains("app-bound")
+            {
+                return Err(
+                    "Browser locked its cookies while open — export cookies.txt into BLOWOUT's cookies folder in Settings -> Lyrics"
+                        .to_string(),
+                );
+            }
             let msg = stderr
                 .lines()
                 .rev()

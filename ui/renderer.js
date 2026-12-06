@@ -599,6 +599,7 @@ let liveAnnounced = false;
 const whisperModel = () => localStorage.getItem('whisper-model') || 'auto';
 const whisperDevice = () => localStorage.getItem('whisper-device') || 'auto';
 const whisperLang = () => localStorage.getItem('whisper-lang') || 'auto';
+const ytCookies = () => localStorage.getItem('yt-cookies') || 'auto';
 
 function updateTranscribeBtn() {
   const btn = $('transcribe');
@@ -859,6 +860,7 @@ async function transcribeYouTubeTrack(forceFresh = false) {
       model,
       device,
       language,
+      cookies: ytCookies(),
     });
     if (myGen !== transcribeGen || !track || track.key !== mine) return;
     if (res && res.error) {
@@ -1413,6 +1415,18 @@ if (whisperLangSelect) {
   whisperLangSelect.value = whisperLang();
   whisperLangSelect.addEventListener('change', () => {
     localStorage.setItem('whisper-lang', whisperLangSelect.value);
+  });
+}
+const ytCookiesSelect = $('set-yt-cookies');
+if (ytCookiesSelect) {
+  ytCookiesSelect.value = ytCookies();
+  ytCookiesSelect.addEventListener('change', () => {
+    localStorage.setItem('yt-cookies', ytCookiesSelect.value);
+  });
+}
+if ($('open-cookies-folder')) {
+  $('open-cookies-folder').addEventListener('click', () => {
+    if (window.boost.showCookiesFolder) window.boost.showCookiesFolder();
   });
 }
 

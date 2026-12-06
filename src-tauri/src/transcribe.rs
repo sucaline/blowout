@@ -48,6 +48,8 @@ pub struct TranscribeUrlRequest {
     pub device: String,
     #[serde(default)]
     pub language: String,
+    #[serde(default)]
+    pub cookies: String,
 }
 
 fn default_model() -> String {
@@ -424,8 +426,14 @@ impl Transcriber {
         let has_cuda = cuda_runtime_available();
         let spec = model_spec(&req.model, &self.cache_dir, has_cuda);
         let weights = self.resolve_model(&spec, app).await?;
-        let (pcm, samples_i16) =
-            yt_audio::fetch_youtube_pcm16k(&self.tools_dir, &self.http, app, &target).await?;
+        let (pcm, samples_i16) = yt_audio::fetch_youtube_pcm16k(
+            &self.tools_dir,
+            &self.http,
+            app,
+            &target,
+            &req.cookies,
+        )
+        .await?;
 
         if self.job_seq.load(Ordering::SeqCst) != job_id {
             return Err("Cancelled".to_string());

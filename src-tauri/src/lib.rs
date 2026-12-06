@@ -95,6 +95,20 @@ fn boost_show_extension(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn boost_show_cookies_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    }
+    Ok(())
+}
+
 fn resolve_extension_dir(app: &tauri::AppHandle) -> PathBuf {
     if let Ok(res) = app.path().resource_dir() {
         let bundled = res.join("extension");
@@ -316,6 +330,7 @@ pub fn run() {
             boost_capture,
             boost_linked,
             boost_show_extension,
+            boost_show_cookies_folder,
             app_settings,
             discord_config,
             discord_presence,

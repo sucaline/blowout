@@ -426,6 +426,23 @@
                     <option value="cpu">CPU only</option>
                   </select>
                 </div>
+                <div class="opt">
+                  <div class="opt-text">
+                    <p class="opt-name">YouTube sign-in cookies</p>
+                    <p class="hint">If YouTube asks to sign in during full-song fetch, pick a signed-in browser or drop a <code>cookies.txt</code> into BLOWOUT's folder.</p>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <select id="set-yt-cookies" class="select" aria-label="YouTube sign-in cookies">
+                      <option value="auto">Auto (cookies.txt if present)</option>
+                      <option value="firefox">Firefox</option>
+                      <option value="edge">Edge</option>
+                      <option value="brave">Brave</option>
+                      <option value="opera">Opera</option>
+                      <option value="chrome">Chrome</option>
+                    </select>
+                    <button id="open-cookies-folder" type="button" class="ghost-pill">Folder</button>
+                  </div>
+                </div>
               </section>
 
               <section class="card">
