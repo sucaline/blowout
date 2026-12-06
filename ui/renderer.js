@@ -549,6 +549,7 @@ let liveTarget = null;
 let liveTrackKey = null;
 let liveQueue = [];
 let liveBusy = false;
+let liveAnnounced = false;
 
 const whisperModel = () => localStorage.getItem('whisper-model') || 'base';
 const whisperDevice = () => localStorage.getItem('whisper-device') || 'auto';
@@ -615,17 +616,21 @@ async function transcribeLocalFile() {
     const pcm16 = await decodeFileTo16kInt16(currentFile);
     if (!track || track.key !== mine) return;
 
-    // Stream in 20-second slices so IPC stays light, UI never freezes, and lyrics appear within ~1s
-    const CHUNK_SAMPLES = 16000 * 20;
+    // Decode opening 8s first so lyrics pop in immediately, then stream in full 30s Whisper windows
+    const FIRST_CHUNK = 16000 * 8;
+    const CHUNK_SAMPLES = 16000 * 30;
     const totalSec = pcm16.length / 16000;
     const allLines = [];
     let backend = '';
 
     lyricsNote('Transcribing locally with Whisper…');
-    for (let pos = 0; pos < pcm16.length; pos += CHUNK_SAMPLES) {
+    for (let pos = 0; pos < pcm16.length;) {
       if (!track || track.key !== mine) return;
-      const slice = pcm16.subarray(pos, Math.min(pcm16.length, pos + CHUNK_SAMPLES));
+      const step = pos === 0 ? FIRST_CHUNK : CHUNK_SAMPLES;
+      const end = Math.min(pcm16.length, pos + step);
+      const slice = pcm16.subarray(pos, end);
       const offsetSec = pos / 16000;
+      pos = end;
       const res = await window.boost.transcribe({
         pcm: new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength),
         model,
@@ -653,7 +658,7 @@ async function transcribeLocalFile() {
           }
         }
       }
-      const doneSec = Math.min(totalSec, (pos + CHUNK_SAMPLES) / 16000);
+      const doneSec = Math.min(totalSec, pos / 16000);
       const via = backend ? ` (${backend})` : '';
       showStatus(`Transcribing ${fmt(doneSec)} / ${fmt(totalSec)}${via}…`);
     }
@@ -690,6 +695,10 @@ async function drainLiveQueue() {
       showStatus(`Transcribe error: ${res.error}`);
       stopLiveTranscribe();
       return;
+    }
+    if (res && res.backend && !liveAnnounced) {
+      liveAnnounced = true;
+      showStatus(`Live transcription active (${res.backend}).`);
     }
     const incoming = (res && res.lines) || [];
     if (incoming.length) {
@@ -755,6 +764,7 @@ function startTranscribe() {
     liveTarget = source;
     liveTrackKey = track.key;
     liveQueue = [];
+    liveAnnounced = false;
     updateTranscribeBtn();
     lyricsNote('Listening to clean audio and transcribing locally…');
     window.boost.setCapture(true, source);

@@ -232,7 +232,7 @@
         pos += ratio;
       }
       capCarry = pos - src.length;
-      if (capBuf.length >= 16000 * 6) {
+      if (capBuf.length >= 16000 * 3) {
         const pcm = Int16Array.from(capBuf);
         const startTime = capStart;
         capBuf = [];

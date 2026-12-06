@@ -87,92 +87,79 @@ pub fn audio_context_for(samples: usize) -> Option<i32> {
     (context < FULL_WINDOW_FRAMES).then_some(context)
 }
 
-/// Register CUDA 13 DLL search directories (CUDA_PATH + Clide install dir) once and verify
-/// whether delay-loaded CUDA 13 runtime DLLs are actually available on this machine.
+/// Preload and pin CUDA 13 runtime DLLs in dependency order so MSVC `/DELAYLOAD:cublas64_13.dll`
+/// always resolves instantly (whether launched from Explorer, Start Menu, or terminal) without
+/// calling SetDefaultDllDirectories (which strips %PATH%).
 fn cuda_runtime_available() -> bool {
-    static READY: OnceLock<bool> = OnceLock::new();
-    *READY.get_or_init(|| {
-        if !cfg!(feature = "cuda") {
-            return false;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::ffi::OsStr;
-            use std::os::windows::ffi::OsStrExt;
-
-            let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-            if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
-                candidate_dirs.push(PathBuf::from(&cuda_path).join("bin").join("x64"));
-                candidate_dirs.push(PathBuf::from(&cuda_path).join("bin"));
+    static LOADED_LIBS: OnceLock<Option<Vec<libloading::Library>>> = OnceLock::new();
+    LOADED_LIBS
+        .get_or_init(|| {
+            if !cfg!(feature = "cuda") {
+                return None;
             }
-            if let Ok(entries) =
-                std::fs::read_dir(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+            #[cfg(target_os = "windows")]
             {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("v13."))
-                        .unwrap_or(false)
-                    {
-                        candidate_dirs.push(p.join("bin").join("x64"));
-                        candidate_dirs.push(p.join("bin"));
-                    }
+                let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+                if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+                    candidate_dirs.push(PathBuf::from(&cuda_path).join("bin").join("x64"));
+                    candidate_dirs.push(PathBuf::from(&cuda_path).join("bin"));
                 }
-            }
-            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-                candidate_dirs.push(PathBuf::from(&local_app).join("clide"));
-            }
-
-            // Use Win32 SetDefaultDllDirectories + AddDllDirectory via kernel32
-            if let Ok(k32) = unsafe { libloading::Library::new("kernel32.dll") } {
-                type FnSetDefaultDllDirs = unsafe extern "system" fn(u32) -> i32;
-                type FnAddDllDir = unsafe extern "system" fn(*const u16) -> *mut std::ffi::c_void;
-                unsafe {
-                    if let Ok(set_def) =
-                        k32.get::<FnSetDefaultDllDirs>(b"SetDefaultDllDirectories\0")
-                    {
-                        // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)
-                        let _ = set_def(0x0000_1000);
-                    }
-                    if let Ok(add_dir) = k32.get::<FnAddDllDir>(b"AddDllDirectory\0") {
-                        for dir in &candidate_dirs {
-                            if dir.is_dir() {
-                                let wide: Vec<u16> = OsStr::new(dir)
-                                    .encode_wide()
-                                    .chain(std::iter::once(0))
-                                    .collect();
-                                let _ = add_dir(wide.as_ptr());
-                            }
+                if let Ok(entries) =
+                    std::fs::read_dir(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+                {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with("v13."))
+                            .unwrap_or(false)
+                        {
+                            candidate_dirs.push(p.join("bin").join("x64"));
+                            candidate_dirs.push(p.join("bin"));
                         }
                     }
                 }
-            }
-
-            // Confirm all required CUDA 13 DLLs + NVIDIA driver can load before touching ggml-cuda
-            let needed = [
-                "nvcuda.dll",
-                "cudart64_13.dll",
-                "cublas64_13.dll",
-                "cublasLt64_13.dll",
-            ];
-            for name in needed {
-                let loaded = unsafe { libloading::Library::new(name) }.is_ok()
-                    || candidate_dirs.iter().any(|d| {
-                        let p = d.join(name);
-                        p.exists() && unsafe { libloading::Library::new(&p) }.is_ok()
-                    });
-                if !loaded {
-                    return false;
+                if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                    candidate_dirs.push(PathBuf::from(&local_app).join("clide"));
                 }
+
+                // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x100) | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)
+                const FLAGS: u32 = 0x0000_0100 | 0x0000_1000;
+                let load_one = |name: &str| -> Option<libloading::Library> {
+                    if let Ok(lib) = unsafe { libloading::Library::new(name) } {
+                        return Some(lib);
+                    }
+                    for dir in &candidate_dirs {
+                        let p = dir.join(name);
+                        if p.exists() {
+                            if let Ok(lib) = unsafe {
+                                libloading::os::windows::Library::load_with_flags(&p, FLAGS)
+                                    .map(libloading::Library::from)
+                            } {
+                                return Some(lib);
+                            }
+                        }
+                    }
+                    None
+                };
+
+                // Load in strict dependency order and KEEP handles alive for the process lifetime:
+                // cudart is linked statically; cublas64_13 depends on cublasLt64_13.
+                let mut pinned = Vec::new();
+                for name in ["nvcuda.dll", "cublasLt64_13.dll", "cublas64_13.dll"] {
+                    match load_one(name) {
+                        Some(lib) => pinned.push(lib),
+                        None => return None,
+                    }
+                }
+                Some(pinned)
             }
-            true
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            true
-        }
-    })
+            #[cfg(not(target_os = "windows"))]
+            {
+                Some(Vec::new())
+            }
+        })
+        .is_some()
 }
 
 /// Resident model state cached across calls (same design as clide_stt's LocalWhisperProvider).
