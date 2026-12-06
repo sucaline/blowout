@@ -615,7 +615,7 @@
     if (!trackWatched.has(el)) {
       trackWatched.add(el);
       for (const ev of ['play', 'playing', 'pause', 'seeked', 'loadedmetadata', 'durationchange', 'ratechange', 'ended']) {
-        el.addEventListener(ev, () => reportTrack());
+        el.addEventListener(ev, () => reportTrack(true));
       }
     }
     if (tapMode && !tapWatched.has(el)) {
@@ -698,7 +698,11 @@
     return { bars, peak, rms: Math.sqrt(sum / outData.length), outPeak };
   }
 
+  let lastMeterSentAt = 0;
   function tickMeter() {
+    const now = performance.now();
+    if (now - lastMeterSentAt < 36) return;
+    lastMeterSentAt = now;
     for (const el of document.querySelectorAll('video, audio')) notice(el);
     for (const el of new Set([...document.querySelectorAll('video, audio'), ...known])) applyRate(el);
     if (!ctx) return;
@@ -719,8 +723,12 @@
   let clickedAt = 0;
   let lastMetaKey = '';
   let metaSwitchedAt = 0;
+  let lastTrackSentAt = 0;
   window.addEventListener('pointerdown', () => { clickedAt = Date.now(); }, true);
-  function reportTrack() {
+  function reportTrack(force = false) {
+    const now = performance.now();
+    if (!force && now - lastTrackSentAt < 110) return;
+    lastTrackSentAt = now;
     const info = navigator.mediaSession && navigator.mediaSession.metadata;
     if (!info || !info.title) return;
     const key = `${info.title}\n${info.artist || ''}`;
@@ -1017,8 +1025,8 @@
     } else if (message.type === 'control') {
       const el = playing();
       const { action, time } = message;
-      if (action === 'next') { act('nexttrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
-      else if (action === 'prev') { act('previoustrack'); setTimeout(reportTrack, 60); setTimeout(reportTrack, 220); }
+      if (action === 'next') { act('nexttrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
+      else if (action === 'prev') { act('previoustrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
       else if (action === 'seek') {
         const mp = document.querySelector('#movie_player');
         if (mp && typeof mp.seekTo === 'function') {
@@ -1028,8 +1036,8 @@
         } else {
           act('seekto', time);
         }
-        setTimeout(reportTrack, 40);
-        setTimeout(reportTrack, 180);
+        setTimeout(() => reportTrack(true), 40);
+        setTimeout(() => reportTrack(true), 180);
       } else if (action === 'resume') {
         // Only ever starts things: the iPhone app asks for this after going to the background.
         const target = el || [...known].find((candidate) => candidate.currentTime > 0);

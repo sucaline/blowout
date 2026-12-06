@@ -32,6 +32,44 @@
   const hooked = new Set();
   const retimed = new WeakSet();
   const meterListeners = new Set();
+  const trackListeners = new Set();
+  const pcmListeners = new Set();
+
+  // Pull high-frequency meter/track/pcm updates via IPC invoke instead of WebView2 ExecuteScript
+  // (avoids compiling 50+ anonymous V8 scripts/sec that caused multi-GB WebView2 memory growth).
+  let pollBusy = false;
+  let pollTimer = 0;
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    const delay = document.hidden ? 500 : 40;
+    pollTimer = setTimeout(runPoll, delay);
+  }
+  async function runPoll() {
+    if (pollBusy) return schedulePoll();
+    pollBusy = true;
+    try {
+      const data = await invoke('boost_poll', { includeMeter: !document.hidden });
+      if (data) {
+        if (data.meter) {
+          for (const cb of meterListeners) cb(data.meter);
+        }
+        if (data.track) {
+          for (const cb of trackListeners) cb(data.track);
+        }
+        if (Array.isArray(data.pcm) && data.pcm.length) {
+          for (const chunk of data.pcm) {
+            for (const cb of pcmListeners) cb(chunk);
+          }
+        }
+      }
+    } catch { /* ignore transient poll errors */ }
+    finally {
+      pollBusy = false;
+      schedulePoll();
+    }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedulePoll(); });
+  schedulePoll();
 
   function build() {
     ctx = new AudioContext();
@@ -256,11 +294,8 @@
     discordState: () => invoke('discord_state').catch(() => 'off'),
     onDiscordState: (cb) => { listen('discord:state', (e) => cb(e.payload)); },
     onLink: (cb) => { listen('boost:link', (e) => cb(Boolean(e.payload))); },
-    onMeter: (cb) => {
-      meterListeners.add(cb);
-      listen('boost:meter', (e) => cb(e.payload));
-    },
-    onTrack: (cb) => { listen('boost:track', (e) => cb(e.payload)); },
+    onMeter: (cb) => { meterListeners.add(cb); },
+    onTrack: (cb) => { trackListeners.add(cb); },
     lyrics: (track) => invoke('lyrics_get', { track }).catch(() => null),
     translate: (lines, lang) => invoke('lyrics_translate', { lines, lang }).catch(() => null),
     transcribe: (payload) => invoke('transcribe_audio', {
@@ -288,6 +323,6 @@
     }).catch((err) => ({ error: String(err) })),
     onTranscribeProgress: (cb) => { listen('transcribe:progress', (e) => cb(e.payload)); },
     setCapture: (active, target) => { invoke('boost_capture', { active: Boolean(active), target }).catch(() => {}); },
-    onPcm: (cb) => { listen('boost:pcm', (e) => cb(e.payload)); },
+    onPcm: (cb) => { pcmListeners.add(cb); },
   };
 })();

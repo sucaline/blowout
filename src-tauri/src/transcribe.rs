@@ -777,6 +777,98 @@ unsafe extern "C" fn whisper_abort_cb(user_data: *mut std::ffi::c_void) -> bool 
     ctx.is_aborted()
 }
 
+struct SegmentCtx {
+    app: AppHandle,
+    offset_sec: f64,
+    speed_scale: f64,
+    total_sec: f64,
+    backend: String,
+    speech_dur: std::time::Duration,
+    last_norm: String,
+    repeat_count: usize,
+}
+
+extern "C" {
+    fn whisper_full_n_segments_from_state(state: *mut whisper_rs::WhisperSysState) -> std::ffi::c_int;
+    fn whisper_full_get_segment_text_from_state(
+        state: *mut whisper_rs::WhisperSysState,
+        i_segment: std::ffi::c_int,
+    ) -> *const std::ffi::c_char;
+    fn whisper_full_get_segment_t0_from_state(
+        state: *mut whisper_rs::WhisperSysState,
+        i_segment: std::ffi::c_int,
+    ) -> i64;
+    fn whisper_full_get_segment_t1_from_state(
+        state: *mut whisper_rs::WhisperSysState,
+        i_segment: std::ffi::c_int,
+    ) -> i64;
+}
+
+unsafe extern "C" fn whisper_segment_cb(
+    _ctx: *mut whisper_rs::WhisperSysContext,
+    state: *mut whisper_rs::WhisperSysState,
+    n_new: std::ffi::c_int,
+    user_data: *mut std::ffi::c_void,
+) {
+    if state.is_null() || user_data.is_null() || n_new <= 0 {
+        return;
+    }
+    let ctx = &mut *(user_data as *mut SegmentCtx);
+    let n_segments = whisper_full_n_segments_from_state(state);
+    let s0 = (n_segments - n_new).max(0);
+    for i in s0..n_segments {
+        let ptr = whisper_full_get_segment_text_from_state(state, i);
+        if ptr.is_null() {
+            continue;
+        }
+        let raw = std::ffi::CStr::from_ptr(ptr).to_string_lossy();
+        let t0 = whisper_full_get_segment_t0_from_state(state, i);
+        let t1 = whisper_full_get_segment_t1_from_state(state, i);
+        let text = clean_lyric_line(&raw);
+        let done_sec = ((ctx.offset_sec + (t1 as f64 / 100.0) * ctx.speed_scale)
+            .min(ctx.total_sec)
+            * 10.0)
+            .round()
+            / 10.0;
+        if text.is_empty() || speech::is_phantom_transcript(&text, ctx.speech_dur) {
+            let _ = ctx.app.emit_to(
+                "ui",
+                "transcribe:progress",
+                json!({
+                    "status": "chunk",
+                    "lines": [],
+                    "doneSec": done_sec,
+                    "totalSec": ctx.total_sec,
+                    "backend": ctx.backend
+                }),
+            );
+            continue;
+        }
+        let norm = text.to_lowercase();
+        if norm == ctx.last_norm {
+            ctx.repeat_count += 1;
+            if ctx.repeat_count >= 2 {
+                continue;
+            }
+        } else {
+            ctx.last_norm = norm;
+            ctx.repeat_count = 0;
+        }
+        let t = ((ctx.offset_sec + (t0 as f64 / 100.0) * ctx.speed_scale) * 100.0).round() / 100.0;
+        let _ = ctx.app.emit_to(
+            "ui",
+            "transcribe:progress",
+            json!({
+                "status": "chunk",
+                "lines": [TranscribeLine { t, text }],
+                "doneSec": done_sec,
+                "totalSec": ctx.total_sec,
+                "backend": ctx.backend
+            }),
+        );
+    }
+}
+
 /// Core inference adapted from sucaline/clide_stt with anti-hallucination thresholds & live streaming.
 fn run_whisper_streaming(
     loaded: &Mutex<Option<ResidentWhisper>>,
@@ -832,76 +924,43 @@ fn run_whisper_streaming(
         .map(|h| h.speech_dur)
         .unwrap_or(std::time::Duration::from_secs(10));
 
-    // Pin AbortCtx on the heap for the exact duration of state.full(); avoids whisper-rs 0.16's
-    // broken set_abort_callback_safe trampoline (which double-boxes the closure then casts to *mut F).
+    // Pin AbortCtx & SegmentCtx on the heap for the exact duration of state.full(); avoids
+    // whisper-rs 0.16's broken abort trampoline and leaking set_segment_callback_safe_lossy.
     let mut abort_ctx: Option<Box<AbortCtx>> = None;
+    let mut seg_ctx: Option<Box<SegmentCtx>> = None;
 
     if let Some(h) = hooks {
         let mut boxed_abort = Box::new(AbortCtx {
             job_seq: Arc::clone(&h.job_seq),
             job_id: h.job_id,
         });
+        let mut boxed_seg = Box::new(SegmentCtx {
+            app: h.app,
+            offset_sec,
+            speed_scale,
+            total_sec: h.total_sec,
+            backend: h.backend,
+            speech_dur,
+            last_norm: String::new(),
+            repeat_count: 0,
+        });
         unsafe {
             params.set_abort_callback(Some(whisper_abort_cb));
             params.set_abort_callback_user_data(
                 (&mut *boxed_abort as *mut AbortCtx).cast::<std::ffi::c_void>(),
             );
+            params.set_new_segment_callback(Some(whisper_segment_cb));
+            params.set_new_segment_callback_user_data(
+                (&mut *boxed_seg as *mut SegmentCtx).cast::<std::ffi::c_void>(),
+            );
         }
         abort_ctx = Some(boxed_abort);
-
-        let emit_app = h.app;
-        let total_sec = h.total_sec;
-        let backend = h.backend;
-        let mut last_norm = String::new();
-        let mut repeat_count = 0usize;
-        params.set_segment_callback_safe_lossy(move |seg: whisper_rs::SegmentCallbackData| {
-            let text = clean_lyric_line(&seg.text);
-            let done_sec = ((offset_sec + (seg.end_timestamp as f64 / 100.0) * speed_scale)
-                .min(total_sec)
-                * 10.0)
-                .round()
-                / 10.0;
-            if text.is_empty() || speech::is_phantom_transcript(&text, speech_dur) {
-                let _ = emit_app.emit(
-                    "transcribe:progress",
-                    json!({
-                        "status": "chunk",
-                        "lines": [],
-                        "doneSec": done_sec,
-                        "totalSec": total_sec,
-                        "backend": backend
-                    }),
-                );
-                return;
-            }
-            let norm = text.to_lowercase();
-            if norm == last_norm {
-                repeat_count += 1;
-                if repeat_count >= 2 {
-                    return;
-                }
-            } else {
-                last_norm = norm;
-                repeat_count = 0;
-            }
-            let t = ((offset_sec + (seg.start_timestamp as f64 / 100.0) * speed_scale) * 100.0)
-                .round()
-                / 100.0;
-            let _ = emit_app.emit(
-                "transcribe:progress",
-                json!({
-                    "status": "chunk",
-                    "lines": [TranscribeLine { t, text }],
-                    "doneSec": done_sec,
-                    "totalSec": total_sec,
-                    "backend": backend
-                }),
-            );
-        });
+        seg_ctx = Some(boxed_seg);
     }
 
     let full_res = resident.state.full(params, decode_audio);
     let was_aborted = abort_ctx.as_ref().map(|a| a.is_aborted()).unwrap_or(false);
+    drop(seg_ctx);
     drop(abort_ctx);
     if let Err(err) = full_res {
         if was_aborted {

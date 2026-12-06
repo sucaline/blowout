@@ -3,9 +3,9 @@
 // and the embedded Tauri child WebView2 player (authenticated by a per-launch random token).
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
@@ -21,9 +21,17 @@ struct Client {
     tx: mpsc::UnboundedSender<String>,
 }
 
+#[derive(Default)]
+struct PollBuffer {
+    meter: Option<Value>,
+    track: Option<Value>,
+    pcm: VecDeque<Value>,
+}
+
 pub struct LinkHub {
     clients: RwLock<HashMap<u64, Client>>,
     params: RwLock<Option<Value>>,
+    poll: Mutex<PollBuffer>,
     token: String,
 }
 
@@ -32,8 +40,23 @@ impl LinkHub {
         Arc::new(Self {
             clients: RwLock::new(HashMap::new()),
             params: RwLock::new(None),
+            poll: Mutex::new(PollBuffer::default()),
             token,
         })
+    }
+
+    /// Drain latest high-frequency meter/track/pcm updates without calling WebView2 ExecuteScript.
+    pub fn take_poll(&self, include_meter: bool) -> Value {
+        let mut buf = self.poll.lock().unwrap_or_else(|e| e.into_inner());
+        let meter = if include_meter {
+            buf.meter.take()
+        } else {
+            buf.meter = None;
+            None
+        };
+        let track = buf.track.take();
+        let pcm: Vec<Value> = buf.pcm.drain(..).collect();
+        json!({ "meter": meter, "track": track, "pcm": pcm })
     }
 
     pub fn token(&self) -> &str {
@@ -120,7 +143,7 @@ impl LinkHub {
                         map.insert(id, Client { role: role.clone(), tx });
                     }
                     if role == "chrome" {
-                        let _ = app.emit("boost:link", true);
+                        let _ = app.emit_to("ui", "boost:link", true);
                     }
 
                     let writer = tokio::spawn(async move {
@@ -139,26 +162,32 @@ impl LinkHub {
                                     "track" => {
                                         if let Some(obj) = val.get_mut("track").and_then(|v| v.as_object_mut()) {
                                             obj.insert("via".to_string(), json!(role));
-                                            let _ = app.emit("boost:track", Value::Object(obj.clone()));
+                                            let mut buf = hub.poll.lock().unwrap_or_else(|e| e.into_inner());
+                                            buf.track = Some(Value::Object(std::mem::take(obj)));
                                         }
                                     }
                                     "meter" => {
                                         if let Some(obj) = val.get_mut("meter").and_then(|v| v.as_object_mut()) {
                                             let r = if role == "chrome" { "chrome" } else { "guest" };
                                             obj.insert("role".to_string(), json!(r));
-                                            let _ = app.emit("boost:meter", Value::Object(obj.clone()));
+                                            let mut buf = hub.poll.lock().unwrap_or_else(|e| e.into_inner());
+                                            buf.meter = Some(Value::Object(std::mem::take(obj)));
                                         }
                                     }
                                     "pcm" => {
                                         if let Some(obj) = val.get_mut("pcm").and_then(|v| v.as_object_mut()) {
                                             obj.insert("via".to_string(), json!(role));
-                                            let _ = app.emit("boost:pcm", Value::Object(obj.clone()));
+                                            let mut buf = hub.poll.lock().unwrap_or_else(|e| e.into_inner());
+                                            while buf.pcm.len() >= 4 {
+                                                buf.pcm.pop_front();
+                                            }
+                                            buf.pcm.push_back(Value::Object(std::mem::take(obj)));
                                         }
                                     }
                                     "nav" => {
                                         if role == "web" {
                                             if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
-                                                let _ = app.emit("web:url", url);
+                                                let _ = app.emit_to("ui", "web:url", url);
                                             }
                                         }
                                     }
@@ -175,7 +204,7 @@ impl LinkHub {
                     }
                     if role == "chrome" {
                         let still = hub.chrome_linked().await;
-                        let _ = app.emit("boost:link", still);
+                        let _ = app.emit_to("ui", "boost:link", still);
                     }
                 });
             }

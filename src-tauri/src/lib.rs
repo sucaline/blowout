@@ -86,6 +86,11 @@ async fn boost_linked(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn boost_poll(state: State<'_, AppState>, include_meter: bool) -> Value {
+    state.hub.take_poll(include_meter)
+}
+
+#[tauri::command]
 fn boost_show_extension(app: tauri::AppHandle) -> Result<(), String> {
     let dir = resolve_extension_dir(&app);
     #[cfg(target_os = "windows")]
@@ -329,6 +334,7 @@ pub fn run() {
             boost_control,
             boost_capture,
             boost_linked,
+            boost_poll,
             boost_show_extension,
             boost_show_cookies_folder,
             app_settings,
