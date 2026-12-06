@@ -674,6 +674,25 @@ fn ensure_loaded(
     Ok(())
 }
 
+struct AbortCtx {
+    job_seq: Arc<AtomicU64>,
+    job_id: u64,
+}
+
+impl AbortCtx {
+    fn is_aborted(&self) -> bool {
+        self.job_seq.load(Ordering::SeqCst) != self.job_id
+    }
+}
+
+unsafe extern "C" fn whisper_abort_cb(user_data: *mut std::ffi::c_void) -> bool {
+    if user_data.is_null() {
+        return false;
+    }
+    let ctx = &*(user_data as *const AbortCtx);
+    ctx.is_aborted()
+}
+
 /// Core inference adapted from sucaline/clide_stt with anti-hallucination thresholds & live streaming.
 fn run_whisper_streaming(
     loaded: &Mutex<Option<ResidentWhisper>>,
@@ -723,10 +742,22 @@ fn run_whisper_streaming(
         .map(|h| h.speech_dur)
         .unwrap_or(std::time::Duration::from_secs(10));
 
+    // Pin AbortCtx on the heap for the exact duration of state.full(); avoids whisper-rs 0.16's
+    // broken set_abort_callback_safe trampoline (which double-boxes the closure then casts to *mut F).
+    let mut abort_ctx: Option<Box<AbortCtx>> = None;
+
     if let Some(h) = hooks {
-        let abort_seq = Arc::clone(&h.job_seq);
-        let abort_id = h.job_id;
-        params.set_abort_callback_safe(move || abort_seq.load(Ordering::SeqCst) != abort_id);
+        let mut boxed_abort = Box::new(AbortCtx {
+            job_seq: Arc::clone(&h.job_seq),
+            job_id: h.job_id,
+        });
+        unsafe {
+            params.set_abort_callback(Some(whisper_abort_cb));
+            params.set_abort_callback_user_data(
+                (&mut *boxed_abort as *mut AbortCtx).cast::<std::ffi::c_void>(),
+            );
+        }
+        abort_ctx = Some(boxed_abort);
 
         let emit_app = h.app;
         let total_sec = h.total_sec;
@@ -776,7 +807,13 @@ fn run_whisper_streaming(
         });
     }
 
-    if let Err(err) = resident.state.full(params, &pcm_clean) {
+    let full_res = resident.state.full(params, &pcm_clean);
+    let was_aborted = abort_ctx.as_ref().map(|a| a.is_aborted()).unwrap_or(false);
+    drop(abort_ctx);
+    if let Err(err) = full_res {
+        if was_aborted {
+            return Err("Cancelled".to_string());
+        }
         *guard = None;
         return Err(format!("Transcription failed: {err}"));
     }
@@ -871,6 +908,38 @@ mod tests {
         let res2 = run_whisper_streaming(&loaded, &clide_model, &audio, 3.0, use_gpu, Some("de"), None);
         println!("Turbo warm decode (de): {} ms -> {:?}", t1.elapsed().as_millis(), res2);
         assert!(res2.is_ok(), "Run 2 failed: {res2:?}");
+
+        // Exercise BOTH our custom C abort callback (non-aborted + aborted) and segment callback directly
+        {
+            let mut guard = loaded.lock().unwrap();
+            let resident = guard.as_mut().unwrap();
+            let seq = Arc::new(AtomicU64::new(42));
+            let mut abort_ok = Box::new(AbortCtx { job_seq: Arc::clone(&seq), job_id: 42 });
+            let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            p.set_no_context(true);
+            p.set_print_progress(false);
+            unsafe {
+                p.set_abort_callback(Some(whisper_abort_cb));
+                p.set_abort_callback_user_data((&mut *abort_ok as *mut AbortCtx).cast::<std::ffi::c_void>());
+            }
+            let seg_hits = Arc::new(AtomicU64::new(0));
+            let seg_hits_cb = Arc::clone(&seg_hits);
+            p.set_segment_callback_safe_lossy(move |_seg: whisper_rs::SegmentCallbackData| {
+                seg_hits_cb.fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(resident.state.full(p, &audio).is_ok(), "Non-aborted callback run must succeed");
+            drop(abort_ok);
+
+            // Now verify aborting actually stops cleanly
+            let mut abort_yes = Box::new(AbortCtx { job_seq: Arc::clone(&seq), job_id: 99 });
+            let mut p2 = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            unsafe {
+                p2.set_abort_callback(Some(whisper_abort_cb));
+                p2.set_abort_callback_user_data((&mut *abort_yes as *mut AbortCtx).cast::<std::ffi::c_void>());
+            }
+            assert!(resident.state.full(p2, &audio).is_err(), "Aborted run should stop early");
+            drop(abort_yes);
+        }
 
         // Real end-to-end YouTube audio decode + Large v3 Turbo Q5 CUDA accuracy test
         let ytdlp = PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
