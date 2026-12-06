@@ -610,7 +610,8 @@ fn run_whisper_clide(
         params.set_audio_ctx(ctx_frames);
     }
     params.set_suppress_blank(true);
-    params.set_no_speech_thold(0.6);
+    // Higher no_speech_thold (0.85) so heavily slowed/reverb music vocals aren't dropped
+    params.set_no_speech_thold(0.85);
     params.set_print_progress(false);
     params.set_print_special(false);
     params.set_print_realtime(false);

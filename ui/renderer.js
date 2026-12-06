@@ -150,6 +150,8 @@ function setTrack(info) {
   $('now-next').disabled = source === 'file';
   transcribeGen++;
   transcribingFile = false;
+  showingTranscript = false;
+  onlineLyrics = null;
   stopLiveTranscribe();
   updateNav();
   updateEngineStatus(false);
@@ -516,9 +518,13 @@ async function loadLyrics() {
     const cached = lyricsCache.get(mine);
     if (cached.instrumental) return lyricsNote('Instrumental. Just vibes.', true);
     if (!cached.lines) {
+      onlineLyrics = null;
       startTranscribe();
       return;
     }
+    onlineLyrics = { lines: cached.lines, timed: cached.timed };
+    showingTranscript = false;
+    updateTranscribeBtn();
     renderLyricsList(cached.lines, cached.timed);
     return;
   }
@@ -544,6 +550,7 @@ async function loadLyrics() {
   }
   if (!hit || (!hit.synced && !hit.plain)) {
     lyricsCache.set(mine, { lines: null });
+    onlineLyrics = null;
     startTranscribe();
     return;
   }
@@ -551,6 +558,9 @@ async function loadLyrics() {
   const timed = Boolean(hit.synced && hit.synced.length);
   const lines = timed ? hit.synced : hit.plain.split('\n').map((text) => ({ t: 0, text }));
   lyricsCache.set(mine, { lines, timed });
+  onlineLyrics = { lines, timed };
+  showingTranscript = false;
+  updateTranscribeBtn();
   renderLyricsList(lines, timed);
 }
 
@@ -558,6 +568,8 @@ async function loadLyrics() {
 const transcriptCache = new Map();
 let transcribeGen = 0;
 let transcribingFile = false;
+let showingTranscript = false;
+let onlineLyrics = null;
 let liveTranscribing = false;
 let liveTarget = null;
 let liveTrackKey = null;
@@ -571,9 +583,21 @@ const whisperDevice = () => localStorage.getItem('whisper-device') || 'auto';
 function updateTranscribeBtn() {
   const btn = $('transcribe');
   if (!btn) return;
-  const activeState = transcribingFile || liveTranscribing;
+  const activeState = transcribingFile || liveTranscribing || showingTranscript;
   btn.setAttribute('aria-pressed', String(activeState));
-  btn.textContent = transcribingFile ? 'Transcribing…' : liveTranscribing ? 'Stop live' : 'Transcribe';
+  if (transcribingFile) {
+    btn.textContent = 'Transcribing…';
+    btn.title = 'Transcribing full song locally…';
+  } else if (liveTranscribing) {
+    btn.textContent = 'Stop live';
+    btn.title = 'Stop live transcription';
+  } else if (showingTranscript && onlineLyrics) {
+    btn.textContent = 'Original lyrics';
+    btn.title = 'Switch back to online lyrics';
+  } else {
+    btn.textContent = 'Transcribe';
+    btn.title = 'Transcribe full song locally with Whisper';
+  }
 }
 
 function stopLiveTranscribe() {
@@ -611,13 +635,15 @@ async function decodeFileTo16kInt16(file) {
   }
 }
 
-async function transcribeLocalFile() {
+async function transcribeLocalFile(forceFresh = false) {
   if (!currentFile || !track) return;
   const mine = track.key;
   const model = whisperModel();
   const device = whisperDevice();
   const cacheKey = `${mine}\n${model}`;
-  if (transcriptCache.has(cacheKey)) {
+  if (!forceFresh && transcriptCache.has(cacheKey)) {
+    showingTranscript = true;
+    updateTranscribeBtn();
     renderLyricsList(transcriptCache.get(cacheKey), true);
     showStatus('Loaded cached local transcript.');
     return;
@@ -683,6 +709,7 @@ async function transcribeLocalFile() {
       return;
     }
     transcriptCache.set(cacheKey, allLines);
+    showingTranscript = true;
     const via = backend ? ` (${backend})` : '';
     showStatus(`Transcribed ${allLines.length} lines locally${via}.`);
   } catch (err) {
@@ -775,13 +802,15 @@ window.boost.onTranscribeProgress((p) => {
   }
 });
 
-async function transcribeYouTubeTrack() {
+async function transcribeYouTubeTrack(forceFresh = false) {
   if (!track) return;
   const mine = track.key;
   const model = whisperModel();
   const device = whisperDevice();
   const cacheKey = `${mine}\n${model}`;
-  if (transcriptCache.has(cacheKey)) {
+  if (!forceFresh && transcriptCache.has(cacheKey)) {
+    showingTranscript = true;
+    updateTranscribeBtn();
     renderLyricsList(transcriptCache.get(cacheKey), true);
     showStatus('Loaded cached local transcript.');
     return;
@@ -815,6 +844,7 @@ async function transcribeYouTubeTrack() {
       return;
     }
     transcriptCache.set(cacheKey, lines);
+    showingTranscript = true;
     renderLyricsList(lines, true);
     const via = res && res.backend ? ` (${res.backend})` : '';
     showStatus(`Transcribed full song (${lines.length} lines${via}).`);
@@ -838,26 +868,44 @@ function startLiveCapture() {
   window.boost.setCapture(true, source);
 }
 
-function startTranscribe() {
+function startTranscribe(fromUserClick = false) {
   if (!track) return;
   if (transcribingFile) return;
   if (liveTranscribing) {
     stopLiveTranscribe();
+    if (onlineLyrics) {
+      showingTranscript = false;
+      updateTranscribeBtn();
+      renderLyricsList(onlineLyrics.lines, onlineLyrics.timed);
+      showStatus('Restored online lyrics.');
+    }
     return;
   }
+  if (fromUserClick && showingTranscript) {
+    if (onlineLyrics) {
+      showingTranscript = false;
+      updateTranscribeBtn();
+      renderLyricsList(onlineLyrics.lines, onlineLyrics.timed);
+      showStatus('Restored online lyrics.');
+      return;
+    }
+    // No online lyrics exist: force a fresh re-transcribe instead of staying stuck on cache
+    transcriptCache.delete(`${track.key}\n${whisperModel()}`);
+  }
+  const forceFresh = Boolean(fromUserClick && showingTranscript);
   if (source === 'file') {
-    transcribeLocalFile();
+    transcribeLocalFile(forceFresh);
   } else if (source === 'web' || source === 'chrome') {
     const isYouTube = /(youtube\.com|youtu\.be)/i.test(`${track.host || ''} ${track.url || ''}`);
     if (isYouTube && window.boost.transcribeUrl) {
-      transcribeYouTubeTrack();
+      transcribeYouTubeTrack(forceFresh);
     } else {
       startLiveCapture();
     }
   }
 }
 
-$('transcribe').addEventListener('click', startTranscribe);
+$('transcribe').addEventListener('click', () => startTranscribe(true));
 
 function showActiveLine(index) {
   const prev = active;
@@ -1015,17 +1063,18 @@ function drawNowPlaying(clipping) {
 
 let meterIdleFrames = 0;
 let displayBars = [];
+let lastRms = 0;
 function draw() {
   const nowTs = performance.now();
-  // Generous 2.2s stale window so background Chrome tabs (1 Hz timer throttling) never blink the meter blank
-  const stale = nowTs - meterAt > 2200;
+  const age = nowTs - meterAt;
+  const stale = age > 2200;
   if (stale) meter = { bars: [], peak: 0, rms: 0 };
   const activeNow = Boolean(track && stage.dataset.view === 'now');
   const clipping = nowTs < clipUntil;
   const targetBars = meter.bars || [];
   const hasBars = targetBars.length > 0;
 
-  if (hasBars) {
+  if (hasBars && age <= 450) {
     if (displayBars.length !== targetBars.length) displayBars = targetBars.slice();
     else {
       for (let i = 0; i < targetBars.length; i++) {
@@ -1033,14 +1082,22 @@ function draw() {
         displayBars[i] += (tgt - displayBars[i]) * (tgt > displayBars[i] ? 0.55 : 0.16);
       }
     }
+    if (meter.rms > 0) lastRms = meter.rms;
   } else if (displayBars.length) {
+    // Smooth natural decay instead of freezing rigidly then snapping blank
     let anyLeft = false;
+    const decay = stale ? 0.84 : 0.96;
     for (let i = 0; i < displayBars.length; i++) {
-      displayBars[i] *= 0.82;
+      displayBars[i] *= decay;
       if (displayBars[i] > 1.5) anyLeft = true;
       else displayBars[i] = 0;
     }
-    if (!anyLeft) displayBars = [];
+    if (!anyLeft) {
+      displayBars = [];
+      lastRms = 0;
+    }
+  } else {
+    lastRms = 0;
   }
 
   const barsVisible = displayBars.length > 0;
@@ -1073,8 +1130,8 @@ function draw() {
         }
       }
     }
-    // Output level in dBFS (0 = digital maximum). Smoothed so the number is readable.
-    const rmsVal = meter.rms > 0 ? meter.rms : 0;
+    // Output level in dBFS (0 = digital maximum). Stays live while bars are active.
+    const rmsVal = meter.rms > 0 ? meter.rms : (barsVisible ? lastRms : 0);
     const target = rmsVal > 0 ? Math.max(-60, 20 * Math.log10(rmsVal)) : -60;
     shownDb += (target - shownDb) * (target > shownDb ? 0.5 : 0.15);
     setText($('level'), rmsVal > 0 ? `${shownDb.toFixed(1)} dBFS` : '— dBFS');

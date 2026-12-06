@@ -1,12 +1,12 @@
-// Speech activity & phantom transcript filtering ported from sucaline/clide_stt.
-// Prevents Whisper from hallucinating "Thank you." / "Thanks for watching." on silent/instrumental spans.
+// Audio activity & phantom transcript filtering adapted from sucaline/clide_stt for music.
+// Unlike quiet-room mic dictation, music has continuous loud beats — so we only gate out true
+// silence/near-silence rather than comparing against the 20th-percentile floor.
 use std::time::Duration;
 
 const SAMPLE_RATE: usize = 16_000;
 const FRAME_SAMPLES: usize = SAMPLE_RATE / 50; // 20 ms
-const FLOOR_MULTIPLE: f32 = 3.0;
-const ABSOLUTE_MINIMUM: f32 = 0.0015;
-pub const MIN_SPEECH: Duration = Duration::from_millis(250);
+const SILENCE_THRESHOLD: f32 = 0.002; // ~ -54 dBFS
+pub const MIN_SPEECH: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpeechStats {
@@ -20,21 +20,17 @@ impl SpeechStats {
 }
 
 pub fn analyze(samples: &[i16]) -> SpeechStats {
-    let levels: Vec<f32> = samples.chunks(FRAME_SAMPLES).map(frame_level).collect();
-    if levels.is_empty() {
+    if samples.is_empty() {
         return SpeechStats {
             speech: Duration::ZERO,
         };
     }
-
-    let mut sorted = levels.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let floor = sorted[sorted.len() / 5];
-    let threshold = (floor * FLOOR_MULTIPLE).max(ABSOLUTE_MINIMUM);
-
-    let voiced = levels.iter().filter(|level| **level > threshold).count();
+    let active_frames = samples
+        .chunks(FRAME_SAMPLES)
+        .filter(|frame| frame_level(frame) > SILENCE_THRESHOLD)
+        .count();
     SpeechStats {
-        speech: Duration::from_millis(voiced as u64 * 20),
+        speech: Duration::from_millis(active_frames as u64 * 20),
     }
 }
 
@@ -59,22 +55,12 @@ const PHANTOM_TRANSCRIPTS: &[&str] = &[
     "thank you for watching and i ll see you in the next video",
     "please subscribe",
     "like and subscribe",
-    "bye",
-    "bye bye",
-    "goodbye",
-    "you",
-    "so",
-    "okay",
-    "oh",
-    "uh",
-    "um",
-    "hmm",
     "subtitles by the amara org community",
     "transcribed by",
 ];
 
 pub fn is_phantom_transcript(text: &str, speech: Duration) -> bool {
-    if speech > Duration::from_millis(1500) {
+    if speech > Duration::from_millis(2500) {
         return false;
     }
     let normalised: String = text

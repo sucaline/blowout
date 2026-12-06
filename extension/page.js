@@ -65,6 +65,30 @@
     shaper.connect(postClip);
     master.connect(outTap);
     apply(true);
+
+    // Audio-clock heartbeat: Chrome NEVER throttles Web Audio nodes in background tabs
+    // (unlike setInterval, which Chrome stalls for 1-5s when the tab is behind BLOWOUT).
+    try {
+      const hb = ctx.createScriptProcessor(2048, 1, 1);
+      const hbSink = ctx.createGain();
+      hbSink.gain.value = 0;
+      let lastMeterMs = 0;
+      let lastTrackMs = 0;
+      hb.onaudioprocess = () => {
+        const now = performance.now();
+        if (now - lastMeterMs >= 40) {
+          lastMeterMs = now;
+          tickMeter();
+        }
+        if (now - lastTrackMs >= 160) {
+          lastTrackMs = now;
+          reportTrack();
+        }
+      };
+      input.connect(hb);
+      hb.connect(hbSink);
+      hbSink.connect(ctx.destination);
+    } catch {}
   }
 
   function apply(instant) {
@@ -671,7 +695,7 @@
     return { bars, peak, rms: Math.sqrt(sum / outData.length), outPeak };
   }
 
-  setInterval(() => {
+  function tickMeter() {
     for (const el of document.querySelectorAll('video, audio')) notice(el);
     for (const el of new Set([...document.querySelectorAll('video, audio'), ...known])) applyRate(el);
     if (!ctx) return;
@@ -682,9 +706,11 @@
     if (active) {
       const meter = measure();
       send({ type: 'meter', meter });
-    } else if (wasActive) send({ type: 'meter', meter: { bars: new Array(BARS).fill(0), peak: 0 } });
+    } else if (wasActive) send({ type: 'meter', meter: { bars: new Array(BARS).fill(0), peak: 0, rms: 0 } });
     wasActive = active;
-  }, 40);
+  }
+
+  setInterval(tickMeter, 80);
 
   // ---------- the song, for the app's Now Playing screen ----------
   let clickedAt = 0;
