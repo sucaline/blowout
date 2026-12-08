@@ -106,6 +106,11 @@ function updateNav() {
   if (webBtn) {
     webBtn.title = opt('ytmInApp') ? 'In-App YouTube Music' : 'Web Player (YouTube Music)';
   }
+  if (address) {
+    address.placeholder = (opt('ytmInApp') && opt('ytmAck'))
+      ? 'Search YouTube Music or paste a link…'
+      : 'Paste a link or search a song…';
+  }
   syncShaderPause();
 }
 
@@ -1855,7 +1860,9 @@ async function renderYtmTab(forceFresh = false) {
     b.classList.toggle('active', on);
     b.setAttribute('aria-selected', String(on));
   }
-  if ($('ytm-search-form')) $('ytm-search-form').hidden = ytmTab !== 'search';
+  if ($('ytm-search-clear') && $('ytm-search-input')) {
+    $('ytm-search-clear').hidden = !$('ytm-search-input').value.trim();
+  }
 
   if (ytmPlaylistStack && (ytmTab === 'home' || ytmTab === 'library')) {
     renderYtmPlaylistView(ytmPlaylistStack);
@@ -2066,12 +2073,51 @@ if ($('ytm-refresh')) {
     renderYtmTab(true);
   });
 }
+let ytmSearchDebounce = 0;
+let ytmLastNonSearchTab = 'home';
+function runInlineYtmSearch(q, immediate = false) {
+  clearTimeout(ytmSearchDebounce);
+  const clean = String(q || '').trim();
+  if ($('ytm-search-clear')) $('ytm-search-clear').hidden = !clean;
+  if (!clean) {
+    ytmSearchQuery = '';
+    ytmSearchCache = null;
+    if (ytmTab === 'search') {
+      ytmTab = ytmLastNonSearchTab || 'home';
+      renderYtmTab();
+    }
+    return;
+  }
+  const exec = () => {
+    if (ytmTab !== 'search') ytmLastNonSearchTab = ytmTab;
+    ytmTab = 'search';
+    ytmPlaylistStack = null;
+    ytmSearchQuery = clean;
+    ytmSearchCache = null;
+    renderYtmTab(true);
+  };
+  if (immediate) exec();
+  else ytmSearchDebounce = setTimeout(exec, 360);
+}
+
 if ($('ytm-search-form')) {
   $('ytm-search-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    ytmSearchQuery = ($('ytm-search-input').value || '').trim();
-    ytmSearchCache = null;
-    renderYtmTab(true);
+    runInlineYtmSearch($('ytm-search-input').value, true);
+  });
+}
+if ($('ytm-search-input')) {
+  $('ytm-search-input').addEventListener('input', () => {
+    runInlineYtmSearch($('ytm-search-input').value, false);
+  });
+}
+if ($('ytm-search-clear')) {
+  $('ytm-search-clear').addEventListener('click', () => {
+    if ($('ytm-search-input')) {
+      $('ytm-search-input').value = '';
+      $('ytm-search-input').focus();
+    }
+    runInlineYtmSearch('', true);
   });
 }
 if (ytmBody) {

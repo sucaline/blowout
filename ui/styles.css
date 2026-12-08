@@ -1186,8 +1186,59 @@ details summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 20px 26px 12px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 18px 26px 12px;
+}
+.ytm-head-search {
+  flex: 1 1 220px;
+  max-width: 380px;
+  min-width: 170px;
+}
+.ytm-search-box {
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(16px);
+  transition: border-color 160ms var(--ease), background 160ms var(--ease);
+}
+.ytm-search-box:focus-within {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.09);
+}
+.ytm-search-box input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  outline: none;
+  font-size: 13px;
+  user-select: text;
+}
+.ytm-search-box input::placeholder { color: var(--subtle); }
+.ytm-search-clear {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  line-height: 1;
+  flex: none;
+}
+.ytm-search-clear:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--text);
 }
 .ytm-tabs {
   display: flex;
@@ -1245,32 +1296,6 @@ details summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-.ytm-search-row {
-  flex: none;
-  padding: 2px 26px 12px;
-}
-.ytm-search-box {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 8px 6px 14px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  backdrop-filter: blur(16px);
-}
-.ytm-search-box input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  outline: none;
-  font-size: 13.5px;
-  user-select: text;
-}
-.ytm-search-box input::placeholder { color: var(--subtle); }
 
 .ytm-body {
   flex: 1;
