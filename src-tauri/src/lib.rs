@@ -27,6 +27,7 @@ struct AppState {
     lyrics: Arc<LyricsService>,
     discord: Arc<DiscordRpc>,
     transcriber: Arc<Transcriber>,
+    player_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Deserialize)]
@@ -204,20 +205,20 @@ async fn transcribe_url(
     Ok(state.transcriber.transcribe_url(app, payload).await)
 }
 
-#[tauri::command]
-fn web_open(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
+async fn open_or_navigate_player(
+    app: &tauri::AppHandle,
+    state: &AppState,
     url: String,
     bounds: Bounds,
 ) -> Result<(), String> {
+    let _guard = state.player_lock.lock().await;
     let parsed: tauri::Url = url.parse().map_err(|e| format!("Invalid URL: {e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http/https URLs allowed".to_string());
     }
 
     if let Some(wv) = app.get_webview("player") {
-        let _ = wv.navigate(parsed);
+        wv.navigate(parsed).map_err(|e| format!("Failed navigating embedded browser: {e}"))?;
         apply_player_bounds(&wv, &bounds);
         return Ok(());
     }
@@ -241,10 +242,18 @@ fn web_open(
         )
         .map_err(|e| format!("Failed creating embedded browser: {e}"))?;
 
-    if !bounds.visible {
-        let _ = wv.hide();
-    }
+    apply_player_bounds(&wv, &bounds);
     Ok(())
+}
+
+#[tauri::command]
+async fn web_open(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    bounds: Bounds,
+) -> Result<(), String> {
+    open_or_navigate_player(&app, &state, url, bounds).await
 }
 
 #[tauri::command]
@@ -264,7 +273,13 @@ fn web_back(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn ytm_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn ytm_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(wv) = app.get_webview("player") {
+        let _guard = state.player_lock.lock().await;
+        let _ = wv.hide();
+        let _ = wv.eval("if (location.host !== 'music.youtube.com') location.href = 'https://music.youtube.com/';");
+        return Ok(());
+    }
     let bounds = Bounds {
         x: 0.0,
         y: 0.0,
@@ -272,19 +287,17 @@ fn ytm_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), Str
         height: 680.0,
         visible: false,
     };
-    if let Some(wv) = app.get_webview("player") {
-        let _ = wv.hide();
-        // Only navigate to music.youtube.com if not already on it
-        let _ = wv.eval("if (location.host !== 'music.youtube.com') location.href = 'https://music.youtube.com/';");
-        return Ok(());
-    }
-    web_open(app, state, "https://music.youtube.com/".to_string(), bounds)
+    open_or_navigate_player(&app, &state, "https://music.youtube.com/".to_string(), bounds).await
 }
 
 #[tauri::command]
-fn ytm_signin(app: tauri::AppHandle, state: State<'_, AppState>, bounds: Bounds) -> Result<(), String> {
+async fn ytm_signin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    bounds: Bounds,
+) -> Result<(), String> {
     let url = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F".to_string();
-    web_open(app, state, url, bounds)
+    open_or_navigate_player(&app, &state, url, bounds).await
 }
 
 #[tauri::command]
@@ -322,6 +335,7 @@ fn apply_player_bounds(wv: &tauri::Webview, bounds: &Bounds) {
         let _ = wv.set_position(LogicalPosition::new(bounds.x, bounds.y));
         let _ = wv.set_size(LogicalSize::new(bounds.width, bounds.height));
         let _ = wv.show();
+        let _ = wv.set_focus();
     } else {
         let _ = wv.hide();
     }
@@ -359,6 +373,7 @@ pub fn run() {
                 lyrics,
                 discord,
                 transcriber,
+                player_lock: tokio::sync::Mutex::new(()),
             });
 
             // Build main window with the primary UI webview (multi-webview enables native child browser)

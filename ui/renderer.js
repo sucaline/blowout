@@ -1609,8 +1609,10 @@ function startYtmSignin(returnTo = 'ytm') {
   ytmEngineBooted = true;
   setView('ytm-signin', true);
   // Wait one frame for layout bounds to settle before positioning the native WebView2
-  requestAnimationFrame(() => {
-    if (window.boost.ytmSignin) window.boost.ytmSignin();
+  requestAnimationFrame(async () => {
+    if (!window.boost.ytmSignin) return;
+    const res = await window.boost.ytmSignin();
+    if (res && res.error) showStatus(`Sign-in error: ${res.error}`);
   });
 }
 
