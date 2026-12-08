@@ -205,6 +205,32 @@ async fn transcribe_url(
     Ok(state.transcriber.transcribe_url(app, payload).await)
 }
 
+fn persistent_player_profile_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    // Store browser login profile outside Tauri's uninstall-managed app_data_dir so Google/YTM
+    // logins survive app updates and full reinstalls.
+    let target = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|base| PathBuf::from(base).join("BLOWOUT-Profile").join("player"))
+        .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("player-profile")))?;
+
+    if !target.exists() {
+        // One-time seamless migration from older app_data/player-profile if present
+        if let Ok(old_root) = app.path().app_data_dir() {
+            let legacy = old_root.join("player-profile");
+            if legacy.exists() {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(&legacy, &target).is_ok() {
+                    return Some(target);
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(&target);
+    }
+    Some(target)
+}
+
 async fn open_or_navigate_player(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -229,16 +255,21 @@ async fn open_or_navigate_player(
         .initialization_script(&init_js)
         .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
 
-    // Persist cookies/logins in app data dir
-    if let Ok(data) = app.path().app_data_dir() {
-        builder = builder.data_directory(data.join("player-profile"));
+    if let Some(profile_dir) = persistent_player_profile_dir(app) {
+        builder = builder.data_directory(profile_dir);
     }
+
+    let (init_x, init_y, init_w, init_h) = if bounds.visible && bounds.width > 10.0 && bounds.height > 10.0 {
+        (bounds.x, bounds.y, bounds.width, bounds.height)
+    } else {
+        (-4000.0, -4000.0, 480.0, 320.0)
+    };
 
     let wv = win
         .add_child(
             builder,
-            LogicalPosition::new(bounds.x, bounds.y),
-            LogicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)),
+            LogicalPosition::new(init_x, init_y),
+            LogicalSize::new(init_w.max(1.0), init_h.max(1.0)),
         )
         .map_err(|e| format!("Failed creating embedded browser: {e}"))?;
 
@@ -274,20 +305,20 @@ fn web_back(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn ytm_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let hidden_bounds = Bounds {
+        x: 0.0,
+        y: 0.0,
+        width: 480.0,
+        height: 320.0,
+        visible: false,
+    };
     if let Some(wv) = app.get_webview("player") {
         let _guard = state.player_lock.lock().await;
-        let _ = wv.hide();
+        apply_player_bounds(&wv, &hidden_bounds);
         let _ = wv.eval("if (location.host !== 'music.youtube.com') location.href = 'https://music.youtube.com/';");
         return Ok(());
     }
-    let bounds = Bounds {
-        x: 0.0,
-        y: 0.0,
-        width: 1024.0,
-        height: 680.0,
-        visible: false,
-    };
-    open_or_navigate_player(&app, &state, "https://music.youtube.com/".to_string(), bounds).await
+    open_or_navigate_player(&app, &state, "https://music.youtube.com/".to_string(), hidden_bounds).await
 }
 
 #[tauri::command]
@@ -337,7 +368,11 @@ fn apply_player_bounds(wv: &tauri::Webview, bounds: &Bounds) {
         let _ = wv.show();
         let _ = wv.set_focus();
     } else {
-        let _ = wv.hide();
+        // Keep the child WebView2 parked off-screen instead of SetIsVisible(false) so YouTube
+        // Music and Web Audio never suspend playback when running as a background audio engine.
+        let _ = wv.set_position(LogicalPosition::new(-4000.0, -4000.0));
+        let _ = wv.set_size(LogicalSize::new(480.0, 320.0));
+        let _ = wv.show();
     }
 }
 

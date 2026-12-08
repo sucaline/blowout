@@ -158,11 +158,11 @@
         const cs = getComputedStyle(el);
         if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.15) continue;
 
-        // Skip elements clipped outside a scrolled container (like scrolled-off Settings cards)
-        const scrollParent = el.closest('.pane-settings, .lyrics');
+        // Skip elements clipped outside a scrolled container (Settings cards, Lyrics, YTM scroll area)
+        const scrollParent = el.closest('.pane-settings, .lyrics, .ytm-body');
         if (scrollParent) {
           const sr = scrollParent.getBoundingClientRect();
-          if (r.top < sr.top + 2 || r.top > sr.bottom - 4) continue;
+          if (r.top < sr.top + 8 || r.top > sr.bottom - 4) continue;
         }
 
         // Deduplicate nearly identical top rims (e.g., nested wrapper at exact same top/left)

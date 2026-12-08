@@ -5,6 +5,14 @@
   if (window !== window.top || window.__blowoutGuest) return;
   window.__blowoutGuest = true;
 
+  // Keep YouTube Music thinking the tab is always visible so background playback never stalls.
+  try {
+    if (location.host === 'music.youtube.com') {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    }
+  } catch {}
+
   const TOKEN = '__BLOWOUT_TOKEN__';
   const NEUTRAL = { on: false, bass: 0, freq: 120, loud: 0, clip: 'hard', out: 1, speed: 1, keepPitch: true };
   let params = { ...NEUTRAL };
@@ -321,12 +329,33 @@
             }
             setTimeout(reportTrack, 40);
             setTimeout(reportTrack, 180);
-          } else if (action === 'toggle' && el) {
-            if (!act(el.paused ? 'play' : 'pause')) {
-              if (el.paused) el.play().catch(() => {});
-              else el.pause();
+          } else if (action === 'toggle') {
+            const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
+            const wantPlay = mpState === 1 ? false : (mpState === 2 || mpState === 5 || mpState === 0 ? true : (!el || el.paused));
+            if (wantPlay) {
+              if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
+              if (mp && typeof mp.playVideo === 'function') {
+                try { mp.playVideo(); } catch {}
+              }
+              if (el) {
+                try { el.muted = false; } catch {}
+                el.play().catch(() => {});
+              }
+              const btn = document.querySelector('ytmusic-player-bar #play-pause-button, .ytp-play-button');
+              if (btn && (!mp || mpState !== 1) && (!el || el.paused)) {
+                setTimeout(() => {
+                  const stillPaused = (mp && typeof mp.getPlayerState === 'function' && Number(mp.getPlayerState()) !== 1) || (el && el.paused);
+                  if (stillPaused) btn.click();
+                }, 120);
+              }
+            } else {
+              if (mp && typeof mp.pauseVideo === 'function') {
+                try { mp.pauseVideo(); } catch {}
+              }
+              if (el && !el.paused) el.pause();
             }
-            setTimeout(reportTrack, 40);
+            setTimeout(reportTrack, 60);
+            setTimeout(reportTrack, 220);
           }
         }
       };
@@ -810,6 +839,24 @@
       ? `https://music.youtube.com/watch?v=${encodeURIComponent(videoId)}${playlistId ? `&list=${encodeURIComponent(playlistId)}` : ''}`
       : `https://music.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
 
+    const kickPlay = () => {
+      try {
+        if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
+        const mp = document.querySelector('#movie_player');
+        const el = playing() || document.querySelector('#movie_player video, video');
+        if (el) hook(el);
+        const st = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
+        if (st !== 1) {
+          if (mp && typeof mp.playVideo === 'function') mp.playVideo();
+          if (el) {
+            el.muted = false;
+            el.play().catch(() => {});
+          }
+        }
+        reportTrack();
+      } catch {}
+    };
+
     if (!navigated) {
       location.href = targetUrl;
     } else if (videoId) {
@@ -818,20 +865,22 @@
         try {
           const mp = document.querySelector('#movie_player');
           const curVid = mp && typeof mp.getVideoData === 'function' ? mp.getVideoData().video_id : '';
-          if (curVid !== videoId) location.href = targetUrl;
-          else {
-            const el = playing();
-            if (el && el.paused) el.play().catch(() => {});
+          if (curVid !== videoId) {
+            if (mp && typeof mp.loadVideoById === 'function') {
+              mp.loadVideoById(videoId);
+              kickPlay();
+            } else {
+              location.href = targetUrl;
+            }
+          } else {
+            kickPlay();
           }
         } catch {}
-      }, 1100);
+      }, 900);
     }
-    setTimeout(() => {
-      const el = playing();
-      if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-      if (el && el.paused) el.play().catch(() => {});
-      reportTrack();
-    }, 350);
+    setTimeout(kickPlay, 280);
+    setTimeout(kickPlay, 750);
+    setTimeout(kickPlay, 1500);
     return { ok: true };
   }
 
