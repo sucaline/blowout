@@ -144,6 +144,8 @@
   let clickedAt = 0;
   let lastMetaKey = '';
   let metaSwitchedAt = 0;
+  let prevSongDur = 0;
+  let lastReportedDur = 0;
   function reportTrack() {
     if (location.href !== lastUrl && location.href !== 'about:blank') {
       lastUrl = location.href;
@@ -153,6 +155,7 @@
     if (!info || !info.title) return;
     const key = `${info.title}\n${info.artist || ''}`;
     if (key !== lastMetaKey) {
+      prevSongDur = lastReportedDur;
       lastMetaKey = key;
       metaSwitchedAt = Date.now();
     }
@@ -161,17 +164,21 @@
     const mpDur = mp && typeof mp.getDuration === 'function' ? Number(mp.getDuration()) : 0;
     const mpTime = mp && typeof mp.getCurrentTime === 'function' ? Number(mp.getCurrentTime()) : NaN;
     const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
-    const dur = Number.isFinite(mpDur) && mpDur > 0 ? mpDur : (el && Number.isFinite(el.duration) ? el.duration : 0);
+    let dur = Number.isFinite(mpDur) && mpDur > 0 ? mpDur : (el && Number.isFinite(el.duration) ? el.duration : 0);
     let curTime = Number.isFinite(mpTime) && mpTime >= 0 && mpDur > 0 ? mpTime : (el ? el.currentTime : 0);
     let paused = mpState === 1 ? false : (mpState === 2 || mpState === 0 ? true : (!el || el.paused));
-    // Right after metadata changes, sites briefly keep the previous song's tail currentTime
-    if (Date.now() - metaSwitchedAt < 1400 && (
+    // Right after metadata changes, players briefly keep the previous song's tail time & duration
+    const justSwitched = Date.now() - metaSwitchedAt < 1400;
+    if (justSwitched && (
       (el && (el.readyState < 2 || el.seeking))
       || (dur > 10 && curTime > dur - 3.0)
+      || (prevSongDur > 0 && Math.abs(dur - prevSongDur) < 0.2 && curTime > 5)
     )) {
       curTime = 0;
+      dur = 0;
       paused = true;
     }
+    if (dur > 0) lastReportedDur = dur;
     const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
     let trackUrl = location.href;
     try {

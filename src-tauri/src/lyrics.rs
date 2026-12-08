@@ -447,21 +447,21 @@ fn length_ok(candidate: f64, wanted: &Wanted, limit: f64) -> bool {
     if wanted.duration <= 0.0 || candidate <= 0.0 {
         return true;
     }
-    let ratio = candidate / wanted.duration;
-    // Always allow sped-up / slowed uploads (0.5x..1.9x) when title+artist match; fit_lines rescales them.
-    if wanted.tempo || (ratio > 0.52 && ratio < 1.9) {
-        return true;
+    if wanted.tempo {
+        let ratio = candidate / wanted.duration;
+        return ratio > 0.5 && ratio < 2.0;
     }
     (candidate - wanted.duration).abs() <= limit
 }
 
 fn fit_lines(lines: Vec<LyricLine>, from: f64, wanted: &Wanted) -> Vec<LyricLine> {
-    if from <= 0.0 || wanted.duration <= 0.0 {
+    if !wanted.tempo || from <= 0.0 || wanted.duration <= 0.0 {
         return lines;
     }
     let k = wanted.duration / from;
-    // Rescale timestamps for tagged tempo edits OR whenever track length differs by >4% (unlabeled sped-up/slowed)
-    if (wanted.tempo || (k - 1.0).abs() > 0.04) && k > 0.5 && k < 2.0 {
+    // Only rescale timestamps for genuine tempo edits (slowed/sped-up/nightcore);
+    // normal songs with longer/shorter video intros/outros still play at 1.0x speed.
+    if (k - 1.0).abs() > 0.04 && k > 0.5 && k < 2.0 {
         lines.into_iter().map(|mut l| { l.t *= k; l }).collect()
     } else {
         lines
