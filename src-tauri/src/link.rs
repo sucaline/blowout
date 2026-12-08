@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
 const PORT: u16 = 38765;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Client {
     role: String, // "chrome" | "web"
@@ -32,6 +33,8 @@ pub struct LinkHub {
     clients: RwLock<HashMap<u64, Client>>,
     params: RwLock<Option<Value>>,
     poll: Mutex<PollBuffer>,
+    ytm_auth: Mutex<Value>,
+    ytm_pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     token: String,
 }
 
@@ -41,8 +44,65 @@ impl LinkHub {
             clients: RwLock::new(HashMap::new()),
             params: RwLock::new(None),
             poll: Mutex::new(PollBuffer::default()),
+            ytm_auth: Mutex::new(json!({ "signedIn": false, "ready": false })),
+            ytm_pending: Mutex::new(HashMap::new()),
             token,
         })
+    }
+
+    pub fn ytm_auth_state(&self) -> Value {
+        self.ytm_auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn reset_ytm_auth(&self) {
+        *self.ytm_auth.lock().unwrap_or_else(|e| e.into_inner()) =
+            json!({ "signedIn": false, "ready": false });
+    }
+
+    /// Send an RPC request (home/library/playlist/search/queue/play) to the signed-in YTM guest engine.
+    pub async fn ytm_request(&self, action: &str, payload: Value) -> Result<Value, String> {
+        let req_id = format!("ytm-{}", NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel::<Value>();
+        {
+            let mut pending = self.ytm_pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.insert(req_id.clone(), tx);
+        }
+        let msg = json!({
+            "type": "ytm_req",
+            "id": req_id,
+            "action": action,
+            "payload": payload,
+        })
+        .to_string();
+        let sent = {
+            let clients = self.clients.read().await;
+            let mut ok = false;
+            for c in clients.values() {
+                if c.role == "web" && c.tx.send(msg.clone()).is_ok() {
+                    ok = true;
+                    break;
+                }
+            }
+            ok
+        };
+        if !sent {
+            self.ytm_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            return Err("In-app YouTube Music engine is still starting — try again in a moment.".to_string());
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(_)) => Err("In-app YouTube Music connection closed.".to_string()),
+            Err(_) => {
+                self.ytm_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                Err("In-app YouTube Music request timed out.".to_string())
+            }
+        }
     }
 
     /// Drain latest high-frequency meter/track/pcm updates without calling WebView2 ExecuteScript.
@@ -188,6 +248,31 @@ impl LinkHub {
                                         if role == "web" {
                                             if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
                                                 let _ = app.emit_to("ui", "web:url", url);
+                                            }
+                                        }
+                                    }
+                                    "ytm_auth" => {
+                                        if role == "web" {
+                                            if let Some(auth) = val.get("auth") {
+                                                let mut cur = hub.ytm_auth.lock().unwrap_or_else(|e| e.into_inner());
+                                                *cur = auth.clone();
+                                                drop(cur);
+                                                let _ = app.emit_to("ui", "ytm:auth", auth.clone());
+                                            }
+                                        }
+                                    }
+                                    "ytm_res" => {
+                                        if role == "web" {
+                                            if let Some(req_id) = val.get("id").and_then(|v| v.as_str()) {
+                                                let sender = hub
+                                                    .ytm_pending
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .remove(req_id);
+                                                if let Some(tx) = sender {
+                                                    let data = val.get("result").cloned().unwrap_or(Value::Null);
+                                                    let _ = tx.send(data);
+                                                }
                                             }
                                         }
                                     }

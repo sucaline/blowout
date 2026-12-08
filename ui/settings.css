@@ -180,3 +180,36 @@ body:not(.shader-on) #shader-color-row {
 .card .segmented { background: var(--surface); }
 .card .segmented.three { grid-template-columns: repeat(3, 1fr); }
 .card details .text-input { margin-top: 10px; }
+
+/* Acknowledgment checkbox row (In-App YouTube Music) */
+.ack-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 13px;
+  border-radius: var(--r-inner);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+.ack-row:hover { border-color: var(--line-strong); }
+.ack-row input[type="checkbox"] {
+  margin: 2px 0 0;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.ack-row.needs-ack {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(220, 235, 122, 0.22);
+}
+.switch[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{
-    LogicalPosition, LogicalSize, Manager, State, WebviewBuilder, WebviewUrl, WindowBuilder,
+    Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewBuilder, WebviewUrl,
+    WindowBuilder,
 };
 use transcribe::{TranscribeRequest, TranscribeResponse, TranscribeUrlRequest, Transcriber};
 
@@ -262,6 +263,60 @@ fn web_back(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn ytm_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let bounds = Bounds {
+        x: 0.0,
+        y: 0.0,
+        width: 1024.0,
+        height: 680.0,
+        visible: false,
+    };
+    if let Some(wv) = app.get_webview("player") {
+        let _ = wv.hide();
+        // Only navigate to music.youtube.com if not already on it
+        let _ = wv.eval("if (location.host !== 'music.youtube.com') location.href = 'https://music.youtube.com/';");
+        return Ok(());
+    }
+    web_open(app, state, "https://music.youtube.com/".to_string(), bounds)
+}
+
+#[tauri::command]
+fn ytm_signin(app: tauri::AppHandle, state: State<'_, AppState>, bounds: Bounds) -> Result<(), String> {
+    let url = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F".to_string();
+    web_open(app, state, url, bounds)
+}
+
+#[tauri::command]
+fn ytm_signout(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.hub.reset_ytm_auth();
+    let _ = app.emit_to("ui", "ytm:auth", json!({ "signedIn": false, "ready": false }));
+    if let Some(wv) = app.get_webview("player") {
+        let _ = wv.hide();
+        if let Ok(url) = "https://accounts.google.com/Logout?continue=https%3A%2F%2Fmusic.youtube.com%2F".parse() {
+            let _ = wv.navigate(url);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn ytm_auth_state(state: State<'_, AppState>) -> Value {
+    state.hub.ytm_auth_state()
+}
+
+#[tauri::command]
+async fn ytm_rpc(
+    state: State<'_, AppState>,
+    action: String,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    state
+        .hub
+        .ytm_request(&action, payload.unwrap_or_else(|| json!({})))
+        .await
+}
+
 fn apply_player_bounds(wv: &tauri::Webview, bounds: &Bounds) {
     if bounds.visible && bounds.width > 10.0 && bounds.height > 10.0 {
         let _ = wv.set_position(LogicalPosition::new(bounds.x, bounds.y));
@@ -348,6 +403,11 @@ pub fn run() {
             web_open,
             web_bounds,
             web_back,
+            ytm_init,
+            ytm_signin,
+            ytm_signout,
+            ytm_auth_state,
+            ytm_rpc,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BLOWOUT");

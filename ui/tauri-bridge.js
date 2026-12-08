@@ -216,12 +216,15 @@
     const stage = document.getElementById('stage');
     if (!stage) return { x: 0, y: 0, width: 1, height: 1, visible: false };
     const r = stage.getBoundingClientRect();
+    const viewMode = stage.dataset.view;
+    const isSignin = viewMode === 'ytm-signin';
+    const topOffset = isSignin ? 52 : 0;
     return {
       x: Math.round(r.left),
-      y: Math.round(r.top),
+      y: Math.round(r.top + topOffset),
       width: Math.max(1, Math.round(r.width)),
-      height: Math.max(1, Math.round(r.height)),
-      visible: stage.dataset.view === 'web',
+      height: Math.max(1, Math.round(r.height - topOffset)),
+      visible: viewMode === 'web' || isSignin,
     };
   }
 
@@ -324,5 +327,11 @@
     onTranscribeProgress: (cb) => { listen('transcribe:progress', (e) => cb(e.payload)); },
     setCapture: (active, target) => { invoke('boost_capture', { active: Boolean(active), target }).catch(() => {}); },
     onPcm: (cb) => { pcmListeners.add(cb); },
+    ytmInit: () => invoke('ytm_init').catch((err) => ({ error: String(err) })),
+    ytmSignin: () => invoke('ytm_signin', { bounds: getStageBounds() }).catch((err) => ({ error: String(err) })),
+    ytmSignout: () => invoke('ytm_signout').catch(() => {}),
+    ytmAuthState: () => invoke('ytm_auth_state').catch(() => ({ signedIn: false, ready: false })),
+    onYtmAuth: (cb) => { listen('ytm:auth', (e) => cb(e.payload)); },
+    ytmRpc: (action, payload = {}) => invoke('ytm_rpc', { action, payload }).catch((err) => ({ error: String(err) })),
   };
 })();

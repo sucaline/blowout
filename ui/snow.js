@@ -25,6 +25,12 @@
     '.btn',
     '.now-buttons .round-big',
     '.brand-mark',
+    '.ytm-card',
+    '.ytm-mini',
+    '.ytm-signin-card',
+    '.ytm-tab',
+    '.ytm-search-box',
+    '.ytm-pl-art',
   ].join(',');
 
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
