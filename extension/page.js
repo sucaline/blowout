@@ -726,6 +726,25 @@
   let prevSongDur = 0;
   let lastReportedDur = 0;
   let lastTrackSentAt = 0;
+  let loopTrack = false;
+  let lastLoopKickAt = 0;
+  function maybeLoopTrack(mp, el, dur, curTime, paused) {
+    if (!loopTrack || paused || !(dur > 4)) return false;
+    if (curTime < dur - 0.45) return false;
+    const now = Date.now();
+    if (now - lastLoopKickAt < 1200) return false;
+    lastLoopKickAt = now;
+    try {
+      if (mp && typeof mp.seekTo === 'function') {
+        mp.seekTo(0, true);
+        if (typeof mp.playVideo === 'function') mp.playVideo();
+      } else if (el) {
+        el.currentTime = 0;
+        el.play().catch(() => {});
+      }
+    } catch {}
+    return true;
+  }
   window.addEventListener('pointerdown', () => { clickedAt = Date.now(); }, true);
   function reportTrack(force = false) {
     const now = performance.now();
@@ -759,6 +778,10 @@
       paused = true;
     }
     if (dur > 0) lastReportedDur = dur;
+    if (el) el.loop = loopTrack;
+    if (maybeLoopTrack(mp, el, dur, curTime, paused)) {
+      curTime = 0;
+    }
     const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
     let trackUrl = location.href;
     try {
@@ -1051,6 +1074,9 @@
         if (target && target.paused && !target.ended) {
           if (!act('play')) target.play().catch(() => {});
         }
+      } else if (action === 'loop') {
+        loopTrack = Boolean(time);
+        if (el) el.loop = loopTrack;
       } else if (action === 'toggle' && el) {
         if (act(el.paused ? 'play' : 'pause')) return;
         if (el.paused) el.play().catch(() => {});

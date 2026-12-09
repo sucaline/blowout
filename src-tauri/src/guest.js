@@ -146,6 +146,25 @@
   let metaSwitchedAt = 0;
   let prevSongDur = 0;
   let lastReportedDur = 0;
+  let loopTrack = false;
+  let lastLoopKickAt = 0;
+  function maybeLoopTrack(mp, el, dur, curTime, paused) {
+    if (!loopTrack || paused || !(dur > 4)) return false;
+    if (curTime < dur - 0.45) return false;
+    const now = Date.now();
+    if (now - lastLoopKickAt < 1200) return false;
+    lastLoopKickAt = now;
+    try {
+      if (mp && typeof mp.seekTo === 'function') {
+        mp.seekTo(0, true);
+        if (typeof mp.playVideo === 'function') mp.playVideo();
+      } else if (el) {
+        el.currentTime = 0;
+        el.play().catch(() => {});
+      }
+    } catch {}
+    return true;
+  }
   function reportTrack() {
     if (location.href !== lastUrl && location.href !== 'about:blank') {
       lastUrl = location.href;
@@ -179,6 +198,10 @@
       paused = true;
     }
     if (dur > 0) lastReportedDur = dur;
+    if (el) el.loop = loopTrack;
+    if (maybeLoopTrack(mp, el, dur, curTime, paused)) {
+      curTime = 0;
+    }
     const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
     let trackUrl = location.href;
     try {
@@ -336,6 +359,9 @@
             }
             setTimeout(reportTrack, 40);
             setTimeout(reportTrack, 180);
+          } else if (action === 'loop') {
+            loopTrack = Boolean(time);
+            if (el) el.loop = loopTrack;
           } else if (action === 'toggle') {
             const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
             const wantPlay = mpState === 1 ? false : (mpState === 2 || mpState === 5 || mpState === 0 ? true : (!el || el.paused));

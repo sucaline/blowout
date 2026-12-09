@@ -174,7 +174,10 @@ function setTrack(info) {
   if (typeof syncYtmMini === 'function') syncYtmMini();
   $('now-page').hidden = source !== 'web';
   $('now-page').textContent = opt('ytmInApp') ? 'Music' : 'Source';
-  $('loop').hidden = source !== 'file';
+  $('loop').hidden = false;
+  if (source === 'web' || source === 'chrome') {
+    window.boost.control('loop', looping ? 1 : 0, source);
+  }
   $('now-next').disabled = source === 'file';
   transcribeGen++;
   transcribingFile = false;
@@ -416,10 +419,18 @@ seek.addEventListener('change', () => {
   if (duration()) control('seek', (seek.value / 1000) * duration());
   seeking = false;
 });
-$('loop').addEventListener('click', (e) => {
-  local.loop = !local.loop;
-  e.currentTarget.setAttribute('aria-pressed', String(local.loop));
-});
+let looping = false;
+function setLooping(on) {
+  looping = Boolean(on);
+  local.loop = looping;
+  $('loop').setAttribute('aria-pressed', String(looping));
+  if ($('ytm-mini-loop')) $('ytm-mini-loop').setAttribute('aria-pressed', String(looping));
+  if (source === 'web' || source === 'chrome') {
+    window.boost.control('loop', looping ? 1 : 0, source);
+  }
+  showStatus(looping ? 'Looping current song.' : 'Loop off.');
+}
+$('loop').addEventListener('click', () => setLooping(!looping));
 window.addEventListener('keydown', (e) => {
   const typing = /^(INPUT|BUTTON|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
   if (e.code === 'Space' && !typing && stage.dataset.view === 'now') {
@@ -2128,6 +2139,7 @@ if ($('ytm-mini-lyrics')) $('ytm-mini-lyrics').addEventListener('click', () => s
 if ($('ytm-mini-prev')) $('ytm-mini-prev').addEventListener('click', () => control('prev'));
 if ($('ytm-mini-play')) $('ytm-mini-play').addEventListener('click', () => control('toggle'));
 if ($('ytm-mini-next')) $('ytm-mini-next').addEventListener('click', () => control('next'));
+if ($('ytm-mini-loop')) $('ytm-mini-loop').addEventListener('click', () => setLooping(!looping));
 
 if (window.boost.onYtmAuth) {
   window.boost.onYtmAuth((auth) => applyYtmAuth(auth));
