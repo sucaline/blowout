@@ -738,6 +738,34 @@
   let lastTrackSentAt = 0;
   let loopTrack = false;
   let lastLoopKickAt = 0;
+  let lockedVideoId = '';
+  let userSwitchUntil = 0;
+  let lastSnapBackAt = 0;
+  let hookedMp = null;
+
+  function getCurrentVideoId(mp) {
+    try {
+      const p = mp || document.querySelector('#movie_player');
+      const vid = p && typeof p.getVideoData === 'function' ? p.getVideoData().video_id : '';
+      if (vid) return String(vid);
+    } catch {}
+    const m = /[?&]v=([A-Za-z0-9_-]{11})/.exec(location.search || '');
+    return m ? m[1] : '';
+  }
+
+  function ensureMpLoopHook(mp) {
+    if (!mp || mp === hookedMp || typeof mp.addEventListener !== 'function') return;
+    hookedMp = mp;
+    try {
+      mp.addEventListener('onStateChange', (st) => {
+        if (!loopTrack) return;
+        if (Number(st) === 0) {
+          const el = playing();
+          maybeLoopTrack(mp, el, 0, 0, false, true);
+        }
+      });
+    } catch {}
+  }
 
   function getYtmRepeatMode() {
     if (location.host !== 'music.youtube.com') return null;
@@ -782,6 +810,7 @@
 
   function maybeLoopTrack(mp, el, dur, curTime, paused, ended = false) {
     if (!loopTrack) return false;
+    const hasMp = Boolean(mp && typeof mp.seekTo === 'function');
     const mpDur = mp && typeof mp.getDuration === 'function' ? Number(mp.getDuration()) : 0;
     const elDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
     const loopDur = elDur > 0 && mpDur > 0 ? Math.min(elDur, mpDur) : (elDur || mpDur || (Number.isFinite(dur) ? dur : 0));
@@ -794,17 +823,23 @@
     if (!isEnded && paused) return false;
     const nativeOne = getYtmRepeatMode() === 'ONE';
     const rate = Math.max(0.5, Number(el && el.playbackRate) || 1);
-    const lead = Math.max(0.95, 0.7 * rate);
-    if (nativeOne ? !isEnded : (!isEnded && pos < loopDur - lead)) return false;
+    const lead = nativeOne ? Math.max(0.28, 0.25 * rate) : Math.max(0.75, 0.55 * rate);
+    if (!isEnded && pos < loopDur - lead) return false;
     const now = Date.now();
     if (now - lastLoopKickAt < 900) return false;
     lastLoopKickAt = now;
     try {
-      if (mp && typeof mp.seekTo === 'function') {
+      if (hasMp) {
         mp.seekTo(0, true);
         if (typeof mp.playVideo === 'function') mp.playVideo();
-      }
-      if (el) {
+        setTimeout(() => {
+          try {
+            if (!loopTrack) return;
+            const st = typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
+            if (st === 2 || st === 0 || st === 5) mp.playVideo();
+          } catch {}
+        }, 180);
+      } else if (el) {
         el.currentTime = 0;
         el.play().catch(() => {});
       }
@@ -827,6 +862,30 @@
     }
     const el = playing();
     const mp = document.querySelector('#movie_player');
+    ensureMpLoopHook(mp);
+    const curVid = getCurrentVideoId(mp);
+    if (loopTrack && curVid) {
+      if (!lockedVideoId) {
+        lockedVideoId = curVid;
+      } else if (curVid !== lockedVideoId) {
+        const nowTs = Date.now();
+        if (nowTs < userSwitchUntil || nowTs - clickedAt < 4000) {
+          lockedVideoId = curVid;
+        } else if (nowTs - lastSnapBackAt > 2500) {
+          lastSnapBackAt = nowTs;
+          try {
+            if (mp && typeof mp.loadVideoById === 'function') {
+              mp.loadVideoById(lockedVideoId, 0);
+              if (typeof mp.playVideo === 'function') mp.playVideo();
+            } else if (mp && typeof mp.previousVideo === 'function') {
+              mp.previousVideo();
+            }
+            syncYtmNativeRepeat(true);
+          } catch {}
+          return;
+        }
+      }
+    }
     const mpDur = mp && typeof mp.getDuration === 'function' ? Number(mp.getDuration()) : 0;
     const mpTime = mp && typeof mp.getCurrentTime === 'function' ? Number(mp.getCurrentTime()) : NaN;
     const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
@@ -845,7 +904,8 @@
       paused = true;
     }
     if (dur > 0) lastReportedDur = dur;
-    if (el) el.loop = loopTrack;
+    const hasMp = Boolean(mp && typeof mp.seekTo === 'function');
+    if (el) el.loop = hasMp ? false : loopTrack;
     const ended = mpState === 0 || Boolean(el && el.ended);
     if (maybeLoopTrack(mp, el, dur, curTime, paused, ended)) {
       curTime = 0;
@@ -1123,8 +1183,8 @@
     } else if (message.type === 'control') {
       const el = playing();
       const { action, time } = message;
-      if (action === 'next') { act('nexttrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
-      else if (action === 'prev') { act('previoustrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
+      if (action === 'next') { userSwitchUntil = Date.now() + 5000; lockedVideoId = ''; act('nexttrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
+      else if (action === 'prev') { userSwitchUntil = Date.now() + 5000; lockedVideoId = ''; act('previoustrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
       else if (action === 'seek') {
         const mp = document.querySelector('#movie_player');
         if (mp && typeof mp.seekTo === 'function') {
@@ -1143,8 +1203,16 @@
           if (!act('play')) target.play().catch(() => {});
         }
       } else if (action === 'loop') {
+        const mp = document.querySelector('#movie_player');
+        const wasLooping = loopTrack;
         loopTrack = Boolean(time);
-        if (el) el.loop = loopTrack;
+        const hasMp = Boolean(mp && typeof mp.seekTo === 'function');
+        if (el) el.loop = hasMp ? false : loopTrack;
+        if (loopTrack) {
+          if (!wasLooping || !lockedVideoId) lockedVideoId = getCurrentVideoId(mp);
+        } else {
+          lockedVideoId = '';
+        }
         syncYtmNativeRepeat(loopTrack);
       } else if (action === 'toggle' && el) {
         if (act(el.paused ? 'play' : 'pause')) return;
