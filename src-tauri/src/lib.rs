@@ -93,6 +93,11 @@ fn boost_poll(state: State<'_, AppState>, include_meter: bool) -> Value {
 }
 
 #[tauri::command]
+fn boost_ws_url(state: State<'_, AppState>) -> String {
+    format!("ws://127.0.0.1:38765/?role=ui&t={}", state.hub.token())
+}
+
+#[tauri::command]
 fn boost_show_extension(app: tauri::AppHandle) -> Result<(), String> {
     let dir = resolve_extension_dir(&app);
     #[cfg(target_os = "windows")]
@@ -440,6 +445,7 @@ pub fn run() {
             boost_capture,
             boost_linked,
             boost_poll,
+            boost_ws_url,
             boost_show_extension,
             boost_show_cookies_folder,
             app_settings,

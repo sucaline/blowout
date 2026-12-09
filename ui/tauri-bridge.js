@@ -35,41 +35,46 @@
   const trackListeners = new Set();
   const pcmListeners = new Set();
 
-  // Pull high-frequency meter/track/pcm updates via IPC invoke instead of WebView2 ExecuteScript
-  // (avoids compiling 50+ anonymous V8 scripts/sec that caused multi-GB WebView2 memory growth).
-  let pollBusy = false;
-  let pollTimer = 0;
-  function schedulePoll() {
-    clearTimeout(pollTimer);
-    const delay = document.hidden ? 500 : 40;
-    pollTimer = setTimeout(runPoll, delay);
-  }
-  async function runPoll() {
-    if (pollBusy) return schedulePoll();
-    pollBusy = true;
-    try {
-      const data = await invoke('boost_poll', { includeMeter: !document.hidden });
-      if (data) {
-        if (data.meter) {
-          for (const cb of meterListeners) cb(data.meter);
-        }
-        if (data.track) {
-          for (const cb of trackListeners) cb(data.track);
-        }
-        if (Array.isArray(data.pcm) && data.pcm.length) {
-          for (const chunk of data.pcm) {
-            for (const cb of pcmListeners) cb(chunk);
-          }
-        }
-      }
-    } catch { /* ignore transient poll errors */ }
-    finally {
-      pollBusy = false;
-      schedulePoll();
+  // Stream high-frequency meter/track/pcm updates over a single native localhost WebSocket
+  // instead of 25 Hz Tauri invoke() calls (eliminates WebView2 custom-protocol/ExecuteScript RAM leaks).
+  let uiWs = null;
+  let uiWsUrl = '';
+  let uiWsTimer = 0;
+  function sendUiVis() {
+    if (uiWs && uiWs.readyState === 1) {
+      uiWs.send(JSON.stringify({ type: 'vis', hidden: Boolean(document.hidden) }));
     }
   }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedulePoll(); });
-  schedulePoll();
+  async function connectUiStream() {
+    clearTimeout(uiWsTimer);
+    try {
+      if (!uiWsUrl) uiWsUrl = await invoke('boost_ws_url');
+      if (!uiWsUrl) throw new Error('missing ws url');
+      const sock = new WebSocket(uiWsUrl);
+      uiWs = sock;
+      sock.onopen = () => sendUiVis();
+      sock.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === 'meter' && msg.meter) {
+          for (const cb of meterListeners) cb(msg.meter);
+        } else if (msg.type === 'track' && msg.track) {
+          for (const cb of trackListeners) cb(msg.track);
+        } else if (msg.type === 'pcm' && msg.pcm) {
+          for (const cb of pcmListeners) cb(msg.pcm);
+        }
+      };
+      sock.onclose = () => {
+        if (uiWs === sock) uiWs = null;
+        uiWsTimer = setTimeout(connectUiStream, 1200);
+      };
+      sock.onerror = () => {};
+    } catch {
+      uiWsTimer = setTimeout(connectUiStream, 1500);
+    }
+  }
+  document.addEventListener('visibilitychange', sendUiVis);
+  connectUiStream();
 
   function build() {
     ctx = new AudioContext();
@@ -185,21 +190,41 @@
     return { bars, peak, rms: Math.sqrt(sum / outData.length), outPeak, role: 'host' };
   }
 
-  setInterval(() => {
+  let localMeterTimer = 0;
+  function syncLocalMeter() {
     const el = document.getElementById('local');
-    if (el && el.src) hookLocal();
-    if (!ctx) return;
-    let active = false;
-    for (const m of hooked) if (!m.paused && !m.ended && m.readyState > 2) active = true;
-    if (active) {
-      const m = measure();
-      for (const cb of meterListeners) cb(m);
-    } else if (wasActive) {
-      const zero = { bars: new Array(BARS).fill(0), peak: 0, rms: 0, role: 'host' };
-      for (const cb of meterListeners) cb(zero);
+    if (el && el.src && !el.paused && !el.ended) {
+      hookLocal();
+      if (!localMeterTimer) {
+        localMeterTimer = setInterval(() => {
+          const mEl = document.getElementById('local');
+          if (!ctx || !mEl || mEl.paused || mEl.ended) {
+            if (wasActive) {
+              const zero = { bars: new Array(BARS).fill(0), peak: 0, rms: 0, role: 'host' };
+              for (const cb of meterListeners) cb(zero);
+              wasActive = false;
+            }
+            clearInterval(localMeterTimer);
+            localMeterTimer = 0;
+            return;
+          }
+          if (mEl.readyState > 2 && !document.hidden) {
+            const m = measure();
+            for (const cb of meterListeners) cb(m);
+            wasActive = true;
+          }
+        }, 45);
+      }
     }
-    wasActive = active;
-  }, 40);
+  }
+  const attachLocalWatch = () => {
+    const el = document.getElementById('local');
+    if (!el) return;
+    el.addEventListener('play', syncLocalMeter);
+    el.addEventListener('playing', syncLocalMeter);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attachLocalWatch, { once: true });
+  else attachLocalWatch();
 
   function bytesToBase64(pcm) {
     if (typeof pcm === 'string') return pcm;

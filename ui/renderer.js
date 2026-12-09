@@ -425,9 +425,7 @@ function setLooping(on) {
   local.loop = looping;
   $('loop').setAttribute('aria-pressed', String(looping));
   if ($('ytm-mini-loop')) $('ytm-mini-loop').setAttribute('aria-pressed', String(looping));
-  if (source === 'web' || source === 'chrome') {
-    window.boost.control('loop', looping ? 1 : 0, source);
-  }
+  window.boost.control('loop', looping ? 1 : 0, 'all');
   showStatus(looping ? 'Looping current song.' : 'Loop off.');
 }
 $('loop').addEventListener('click', () => setLooping(!looping));
@@ -1147,20 +1145,23 @@ function drawNowPlaying(clipping) {
   const clipTarget = clipping && !calm ? 1 : 0;
   clipAmt += (clipTarget - clipAmt) * (clipTarget > clipAmt ? 0.24 : 0.055);
   if (clipAmt < 0.005) clipAmt = 0;
-  stage.style.setProperty('--bass', calm ? '0' : bass.toFixed(3));
-  stage.style.setProperty('--clip', calm ? '0' : clipAmt.toFixed(3));
+  const bassStr = calm ? '0' : bass.toFixed(2);
+  const clipStr = calm ? '0' : clipAmt.toFixed(2);
+  if (bassStr !== lastBassVar) { stage.style.setProperty('--bass', bassStr); lastBassVar = bassStr; }
+  if (clipStr !== lastClipVar) { stage.style.setProperty('--clip', clipStr); lastClipVar = clipStr; }
   stage.classList.toggle('clipping', clipAmt > 0.02 && !calm);
   if (shaderBg) shaderBg.setBass(calm ? 0 : bass);
 }
 
+let lastBassVar = '';
+let lastClipVar = '';
+let drawRaf = 0;
 let meterIdleFrames = 0;
 let displayBars = [];
 let lastRms = 0;
 function draw() {
-  if (document.hidden) {
-    requestAnimationFrame(draw);
-    return;
-  }
+  drawRaf = 0;
+  if (document.hidden) return;
   const nowTs = performance.now();
   const age = nowTs - meterAt;
   const stale = age > 2200;
@@ -1252,14 +1253,17 @@ function draw() {
     if (shaderBg) shaderBg.setBass(opt('calm') ? 0 : bass);
     if ($('ytm-mini-play')) setText($('ytm-mini-play'), isPaused() ? '▶' : '❚❚');
   } else if (shaderBg) shaderBg.setBass(0);
-  requestAnimationFrame(draw);
+  drawRaf = requestAnimationFrame(draw);
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !drawRaf) drawRaf = requestAnimationFrame(draw);
+});
 
 render();
 renderTranslate();
 renderLag();
 window.boost.setParams(params);
-requestAnimationFrame(draw);
+drawRaf = requestAnimationFrame(draw);
 
 // ---------- Discord Rich Presence ----------
 const discordOn = () => localStorage.getItem('discord') === 'on';

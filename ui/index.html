@@ -234,7 +234,14 @@
                   <button id="ytm-mini-next" type="button" class="round ytm-mini-btn" aria-label="Next" title="Next">
                     <svg viewBox="0 0 20 20" fill="currentColor"><path d="M13.2 5H15v10h-1.8V5ZM4 5l7.5 5L4 15V5Z"/></svg>
                   </button>
-                  <button id="ytm-mini-loop" type="button" class="ghost-pill" aria-pressed="false" title="Loop current song">Loop</button>
+                  <button id="ytm-mini-loop" type="button" class="round ytm-mini-btn round-loop" aria-label="Loop current song" aria-pressed="false" title="Loop current song">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M17 2l4 4-4 4"/>
+                      <path d="M3 11v-1a4 4 0 0 1 4-4h14"/>
+                      <path d="M7 22l-4-4 4-4"/>
+                      <path d="M21 13v1a4 4 0 0 1-4 4H3"/>
+                    </svg>
+                  </button>
                   <button id="ytm-mini-lyrics" type="button" class="ghost-pill">Lyrics</button>
                 </div>
               </div>
@@ -280,11 +287,18 @@
                   <button id="now-next" class="round" aria-label="Next" title="Next">
                     <svg viewBox="0 0 20 20" fill="currentColor"><path d="M13.2 5H15v10h-1.8V5ZM4 5l7.5 5L4 15V5Z"/></svg>
                   </button>
+                  <button id="loop" class="round round-loop" aria-label="Loop current song" aria-pressed="false" title="Loop current song">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M17 2l4 4-4 4"/>
+                      <path d="M3 11v-1a4 4 0 0 1 4-4h14"/>
+                      <path d="M7 22l-4-4 4-4"/>
+                      <path d="M21 13v1a4 4 0 0 1-4 4H3"/>
+                    </svg>
+                  </button>
                 </div>
 
                 <div class="now-tools">
                   <button id="now-page" class="ghost-pill">Source</button>
-                  <button id="loop" class="ghost-pill" aria-pressed="false">Loop</button>
                   <button id="transcribe" class="ghost-pill" aria-pressed="false" title="Transcribe vocals locally with Whisper">Transcribe</button>
                   <button id="translate" class="ghost-pill" aria-pressed="false">Translate</button>
                   <select id="lang" class="select" aria-label="Translate to">

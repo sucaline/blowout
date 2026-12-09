@@ -628,6 +628,28 @@ body.shader-on .pane-settings {
 }
 .round-big:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
 
+.round-loop {
+  position: relative;
+  color: rgba(255, 255, 255, 0.48);
+}
+.round-loop svg { width: 20px; height: 20px; }
+.round-loop:hover:not(:disabled) { color: rgba(255, 255, 255, 0.9); }
+.round-loop[aria-pressed="true"] {
+  color: var(--volt, #FFFFFF);
+  background: rgba(255, 255, 255, 0.14);
+}
+.round-loop[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .now-tools {
   display: flex;
   flex-wrap: wrap;

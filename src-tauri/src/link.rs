@@ -4,8 +4,9 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, RwLock};
@@ -32,10 +33,20 @@ struct PollBuffer {
 pub struct LinkHub {
     clients: RwLock<HashMap<u64, Client>>,
     params: RwLock<Option<Value>>,
+    loop_track: AtomicBool,
+    ui_hidden: AtomicBool,
+    last_meter_ms: AtomicU64,
     poll: Mutex<PollBuffer>,
     ytm_auth: Mutex<Value>,
     ytm_pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     token: String,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl LinkHub {
@@ -43,11 +54,24 @@ impl LinkHub {
         Arc::new(Self {
             clients: RwLock::new(HashMap::new()),
             params: RwLock::new(None),
+            loop_track: AtomicBool::new(false),
+            ui_hidden: AtomicBool::new(false),
+            last_meter_ms: AtomicU64::new(0),
             poll: Mutex::new(PollBuffer::default()),
             ytm_auth: Mutex::new(json!({ "signedIn": false, "ready": false })),
             ytm_pending: Mutex::new(HashMap::new()),
             token,
         })
+    }
+
+    async fn push_ui(&self, payload: Value) {
+        let msg = payload.to_string();
+        let clients = self.clients.read().await;
+        for c in clients.values() {
+            if c.role == "ui" {
+                let _ = c.tx.send(msg.clone());
+            }
+        }
     }
 
     pub fn ytm_auth_state(&self) -> Value {
@@ -132,15 +156,27 @@ impl LinkHub {
         let msg = json!({ "type": "params", "params": next }).to_string();
         let clients = self.clients.read().await;
         for c in clients.values() {
-            let _ = c.tx.send(msg.clone());
+            if c.role != "ui" {
+                let _ = c.tx.send(msg.clone());
+            }
         }
     }
 
     pub async fn send_to(&self, target: &str, payload: Value) {
+        if payload.get("type").and_then(|v| v.as_str()) == Some("control")
+            && payload.get("action").and_then(|v| v.as_str()) == Some("loop")
+        {
+            let on = payload
+                .get("time")
+                .and_then(|v| v.as_f64())
+                .map(|n| n > 0.0)
+                .unwrap_or(false);
+            self.loop_track.store(on, Ordering::Relaxed);
+        }
         let msg = payload.to_string();
         let clients = self.clients.read().await;
         for c in clients.values() {
-            if target == "all" || c.role == target {
+            if c.role != "ui" && (target == "all" || c.role == target) {
                 let _ = c.tx.send(msg.clone());
             }
         }
@@ -175,7 +211,11 @@ impl LinkHub {
                             role = "chrome".to_string();
                             Ok(resp)
                         } else if query.split('&').any(|p| p == expected_token) {
-                            role = "web".to_string();
+                            role = if query.split('&').any(|p| p == "role=ui") {
+                                "ui".to_string()
+                            } else {
+                                "web".to_string()
+                            };
                             Ok(resp)
                         } else {
                             let mut err = ErrorResponse::new(Some("Forbidden".to_string()));
@@ -193,9 +233,14 @@ impl LinkHub {
                     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
                     let (mut write, mut read) = ws.split();
 
-                    // Push current params right on connect
-                    if let Some(p) = hub.params.read().await.clone() {
-                        let _ = tx.send(json!({ "type": "params", "params": p }).to_string());
+                    // Push current params and loop state right on connect (players only)
+                    if role != "ui" {
+                        if let Some(p) = hub.params.read().await.clone() {
+                            let _ = tx.send(json!({ "type": "params", "params": p }).to_string());
+                        }
+                        if hub.loop_track.load(Ordering::Relaxed) {
+                            let _ = tx.send(json!({ "type": "control", "action": "loop", "time": 1.0 }).to_string());
+                        }
                     }
 
                     {
@@ -219,29 +264,39 @@ impl LinkHub {
                             if let Ok(mut val) = serde_json::from_str::<Value>(&text) {
                                 let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                 match kind {
+                                    "vis" => {
+                                        if role == "ui" {
+                                            let hidden = val.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+                                            hub.ui_hidden.store(hidden, Ordering::Relaxed);
+                                        }
+                                    }
                                     "track" => {
                                         if let Some(obj) = val.get_mut("track").and_then(|v| v.as_object_mut()) {
                                             obj.insert("via".to_string(), json!(role));
-                                            let mut buf = hub.poll.lock().unwrap_or_else(|e| e.into_inner());
-                                            buf.track = Some(Value::Object(std::mem::take(obj)));
+                                            let track_val = Value::Object(std::mem::take(obj));
+                                            hub.push_ui(json!({ "type": "track", "track": track_val })).await;
                                         }
                                     }
                                     "meter" => {
-                                        if let Some(obj) = val.get_mut("meter").and_then(|v| v.as_object_mut()) {
-                                            let r = if role == "chrome" { "chrome" } else { "guest" };
-                                            obj.insert("role".to_string(), json!(r));
-                                            let mut buf = hub.poll.lock().unwrap_or_else(|e| e.into_inner());
-                                            buf.meter = Some(Value::Object(std::mem::take(obj)));
+                                        if !hub.ui_hidden.load(Ordering::Relaxed) {
+                                            let ts = now_ms();
+                                            let prev = hub.last_meter_ms.load(Ordering::Relaxed);
+                                            if ts.saturating_sub(prev) >= 42 {
+                                                hub.last_meter_ms.store(ts, Ordering::Relaxed);
+                                                if let Some(obj) = val.get_mut("meter").and_then(|v| v.as_object_mut()) {
+                                                    let r = if role == "chrome" { "chrome" } else { "guest" };
+                                                    obj.insert("role".to_string(), json!(r));
+                                                    let meter_val = Value::Object(std::mem::take(obj));
+                                                    hub.push_ui(json!({ "type": "meter", "meter": meter_val })).await;
+                                                }
+                                            }
                                         }
                                     }
                                     "pcm" => {
                                         if let Some(obj) = val.get_mut("pcm").and_then(|v| v.as_object_mut()) {
                                             obj.insert("via".to_string(), json!(role));
-                                            let mut buf = hub.poll.lock().unwrap_or_else(|e| e.into_inner());
-                                            while buf.pcm.len() >= 4 {
-                                                buf.pcm.pop_front();
-                                            }
-                                            buf.pcm.push_back(Value::Object(std::mem::take(obj)));
+                                            let pcm_val = Value::Object(std::mem::take(obj));
+                                            hub.push_ui(json!({ "type": "pcm", "pcm": pcm_val })).await;
                                         }
                                     }
                                     "nav" => {

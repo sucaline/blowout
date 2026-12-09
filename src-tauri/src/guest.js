@@ -117,6 +117,16 @@
     for (const ev of ['play', 'playing', 'pause', 'seeked', 'loadedmetadata', 'durationchange', 'ratechange', 'ended']) {
       el.addEventListener(ev, () => reportTrack());
     }
+    el.addEventListener('timeupdate', () => {
+      if (!loopTrack) return;
+      const mp = document.querySelector('#movie_player');
+      maybeLoopTrack(mp, el, el.duration, el.currentTime, el.paused, el.ended);
+    });
+    el.addEventListener('ended', () => {
+      if (!loopTrack) return;
+      const mp = document.querySelector('#movie_player');
+      maybeLoopTrack(mp, el, el.duration, el.duration || el.currentTime, false, true);
+    }, true);
     wake();
   }
 
@@ -148,17 +158,75 @@
   let lastReportedDur = 0;
   let loopTrack = false;
   let lastLoopKickAt = 0;
-  function maybeLoopTrack(mp, el, dur, curTime, paused) {
-    if (!loopTrack || paused || !(dur > 4)) return false;
-    if (curTime < dur - 0.45) return false;
+
+  function getYtmRepeatMode() {
+    if (location.host !== 'music.youtube.com') return null;
+    const bar = document.querySelector('ytmusic-player-bar');
+    if (!bar) return null;
+    const candidates = [
+      bar.getAttribute && bar.getAttribute('repeat-mode'),
+      bar.repeatMode,
+      bar.store && typeof bar.store.getState === 'function' && bar.store.getState()?.queue?.repeatMode,
+    ];
+    for (const c of candidates) {
+      if (c === 'NONE' || c === 'ALL' || c === 'ONE') return c;
+    }
+    return null;
+  }
+
+  function syncYtmNativeRepeat(wantLoop) {
+    if (location.host !== 'music.youtube.com') return false;
+    const bar = document.querySelector('ytmusic-player-bar');
+    if (!bar) return false;
+    const target = wantLoop ? 'ONE' : 'NONE';
+    if (getYtmRepeatMode() === target) return true;
+    try {
+      if (bar.store && typeof bar.store.dispatch === 'function') {
+        bar.store.dispatch({ type: 'SET_REPEAT', payload: target });
+        if (getYtmRepeatMode() === target) return true;
+      }
+    } catch {}
+    const btn = bar.querySelector('.repeat button') || bar.querySelector('.repeat');
+    if (!btn) return false;
+    let tries = 0;
+    const step = () => {
+      if (loopTrack !== wantLoop) return;
+      if (getYtmRepeatMode() === target || tries >= 3) return;
+      tries++;
+      try { btn.click(); } catch {}
+      setTimeout(step, 90);
+    };
+    step();
+    return true;
+  }
+
+  function maybeLoopTrack(mp, el, dur, curTime, paused, ended = false) {
+    if (!loopTrack) return false;
+    const mpDur = mp && typeof mp.getDuration === 'function' ? Number(mp.getDuration()) : 0;
+    const elDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    const loopDur = elDur > 0 && mpDur > 0 ? Math.min(elDur, mpDur) : (elDur || mpDur || (Number.isFinite(dur) ? dur : 0));
+    if (!(loopDur > 4)) return false;
+    const mpTime = mp && typeof mp.getCurrentTime === 'function' ? Number(mp.getCurrentTime()) : NaN;
+    const elTime = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    const pos = Math.max(Number.isFinite(curTime) ? curTime : 0, Number.isFinite(mpTime) ? mpTime : 0, elTime);
+    const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
+    const isEnded = Boolean(ended || mpState === 0 || (el && el.ended));
+    if (!isEnded && paused) return false;
+    // If YouTube Music's own native Repeat One is confirmed ON, let it loop at exact 100% end
+    // and only intervene if the stream ended without restarting.
+    const nativeOne = getYtmRepeatMode() === 'ONE';
+    const rate = Math.max(0.5, Number(el && el.playbackRate) || 1);
+    const lead = Math.max(0.95, 0.7 * rate);
+    if (nativeOne ? !isEnded : (!isEnded && pos < loopDur - lead)) return false;
     const now = Date.now();
-    if (now - lastLoopKickAt < 1200) return false;
+    if (now - lastLoopKickAt < 900) return false;
     lastLoopKickAt = now;
     try {
       if (mp && typeof mp.seekTo === 'function') {
         mp.seekTo(0, true);
         if (typeof mp.playVideo === 'function') mp.playVideo();
-      } else if (el) {
+      }
+      if (el) {
         el.currentTime = 0;
         el.play().catch(() => {});
       }
@@ -177,6 +245,7 @@
       prevSongDur = lastReportedDur;
       lastMetaKey = key;
       metaSwitchedAt = Date.now();
+      if (loopTrack) setTimeout(() => syncYtmNativeRepeat(true), 200);
     }
     const el = playing();
     const mp = document.querySelector('#movie_player');
@@ -199,7 +268,8 @@
     }
     if (dur > 0) lastReportedDur = dur;
     if (el) el.loop = loopTrack;
-    if (maybeLoopTrack(mp, el, dur, curTime, paused)) {
+    const ended = mpState === 0 || Boolean(el && el.ended);
+    if (maybeLoopTrack(mp, el, dur, curTime, paused, ended)) {
       curTime = 0;
     }
     const art = info.artwork && info.artwork.length ? info.artwork[info.artwork.length - 1].src : '';
@@ -362,6 +432,7 @@
           } else if (action === 'loop') {
             loopTrack = Boolean(time);
             if (el) el.loop = loopTrack;
+            syncYtmNativeRepeat(loopTrack);
           } else if (action === 'toggle') {
             const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
             const wantPlay = mpState === 1 ? false : (mpState === 2 || mpState === 5 || mpState === 0 ? true : (!el || el.paused));
@@ -886,6 +957,7 @@
             el.play().catch(() => {});
           }
         }
+        if (loopTrack) syncYtmNativeRepeat(true);
         reportTrack();
       } catch {}
     };

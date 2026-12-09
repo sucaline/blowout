@@ -142,7 +142,7 @@
 
     function scanSurfaces(force = false) {
       const now = performance.now();
-      if (!force && now - lastScan < 450) return;
+      if (!force && now - lastScan < 1200) return;
       lastScan = now;
 
       const nodes = document.querySelectorAll(SURFACE_SELECTORS);
@@ -518,12 +518,20 @@
       }
     }
 
+    const ALPHA_STYLES = [
+      'rgba(242, 246, 255, 0.50)',
+      'rgba(242, 246, 255, 0.72)',
+      'rgba(242, 246, 255, 0.92)',
+    ];
+    const buckets = [[], [], []];
+
     function step(now) {
       raf = 0;
       if (!enabled || paused || document.hidden) return;
       raf = requestAnimationFrame(step);
+      if (lastTs && now - lastTs < 30) return;
 
-      const dt = lastTs ? clamp((now - lastTs) / 16.667, 0.4, 2.0) : 1;
+      const dt = lastTs ? clamp((now - lastTs) / 16.667, 0.4, 2.5) : 1;
       lastTs = now;
 
       scanSurfaces(false);
@@ -556,7 +564,10 @@
       const wakeActive = cursor.inside && cursor.speed > 0.6;
       const wakeRSq = WAKE_R * WAKE_R;
 
-      // 1. Update & draw falling snowflakes
+      // 1. Update & batch-draw falling snowflakes (3 fill calls instead of 200+)
+      buckets[0].length = 0;
+      buckets[1].length = 0;
+      buckets[2].length = 0;
       for (let i = 0; i < flakes.length; i++) {
         const f = flakes[i];
         const prevY = f.y;
@@ -612,9 +623,19 @@
         if (f.x < -8) f.x = width + 6;
         else if (f.x > width + 8) f.x = -6;
 
-        ctx.fillStyle = `rgba(242, 246, 255, ${f.alpha.toFixed(2)})`;
+        const tier = f.alpha < 0.6 ? 0 : f.alpha < 0.8 ? 1 : 2;
+        buckets[tier].push(f);
+      }
+      for (let t = 0; t < 3; t++) {
+        const list = buckets[t];
+        if (!list.length) continue;
+        ctx.fillStyle = ALPHA_STYLES[t];
         ctx.beginPath();
-        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        for (let i = 0; i < list.length; i++) {
+          const f = list[i];
+          ctx.moveTo(f.x + f.r, f.y);
+          ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        }
         ctx.fill();
       }
 
