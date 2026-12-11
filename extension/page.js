@@ -618,12 +618,12 @@
         el.addEventListener(ev, () => reportTrack(true));
       }
       el.addEventListener('timeupdate', () => {
-        if (!loopTrack) return;
+        if (!loopTrack || el !== playing()) return;
         const mp = document.querySelector('#movie_player');
         maybeLoopTrack(mp, el, el.duration, el.currentTime, el.paused, el.ended);
       });
       el.addEventListener('ended', () => {
-        if (!loopTrack) return;
+        if (!loopTrack || el !== playing()) return;
         const mp = document.querySelector('#movie_player');
         maybeLoopTrack(mp, el, el.duration, el.duration || el.currentTime, false, true);
       }, true);
@@ -741,6 +741,9 @@
   let lockedVideoId = '';
   let userSwitchUntil = 0;
   let lastSnapBackAt = 0;
+  let maxPosSeen = 0;
+  let maxPosDur = 0;
+  let reachedEndAt = 0;
   let hookedMp = null;
 
   function getCurrentVideoId(mp) {
@@ -808,26 +811,44 @@
     return true;
   }
 
+  function resolveLoopDur(mp, el, fallbackDur) {
+    const mpDur = mp && typeof mp.getDuration === 'function' ? Number(mp.getDuration()) : 0;
+    const elDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    if (mpDur > 4) {
+      if (elDur > 4 && Math.abs(mpDur - elDur) <= 2.5) return Math.min(elDur, mpDur);
+      return mpDur;
+    }
+    if (elDur > 4) return elDur;
+    return Number.isFinite(fallbackDur) && fallbackDur > 4 ? fallbackDur : 0;
+  }
+
   function maybeLoopTrack(mp, el, dur, curTime, paused, ended = false) {
     if (!loopTrack) return false;
     const hasMp = Boolean(mp && typeof mp.seekTo === 'function');
-    const mpDur = mp && typeof mp.getDuration === 'function' ? Number(mp.getDuration()) : 0;
-    const elDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-    const loopDur = elDur > 0 && mpDur > 0 ? Math.min(elDur, mpDur) : (elDur || mpDur || (Number.isFinite(dur) ? dur : 0));
-    if (!(loopDur > 4)) return false;
+    const loopDur = resolveLoopDur(mp, el, dur);
+    if (!(loopDur > 6)) return false;
     const mpTime = mp && typeof mp.getCurrentTime === 'function' ? Number(mp.getCurrentTime()) : NaN;
     const elTime = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
-    const pos = Math.max(Number.isFinite(curTime) ? curTime : 0, Number.isFinite(mpTime) ? mpTime : 0, elTime);
+    const pos = hasMp && Number.isFinite(mpTime) && mpTime >= 0 ? mpTime : (Number.isFinite(curTime) ? curTime : elTime);
     const mpState = mp && typeof mp.getPlayerState === 'function' ? Number(mp.getPlayerState()) : NaN;
     const isEnded = Boolean(ended || mpState === 0 || (el && el.ended));
     if (!isEnded && paused) return false;
+    if (pos <= loopDur + 2 && pos > maxPosSeen) {
+      maxPosSeen = pos;
+      maxPosDur = loopDur;
+    }
+    const nearEndFloor = Math.max(3, loopDur - 5);
+    if (maxPosSeen >= nearEndFloor) reachedEndAt = Date.now();
+    if (maxPosSeen < nearEndFloor) return false;
     const nativeOne = getYtmRepeatMode() === 'ONE';
     const rate = Math.max(0.5, Number(el && el.playbackRate) || 1);
     const lead = nativeOne ? Math.max(0.28, 0.25 * rate) : Math.max(0.75, 0.55 * rate);
     if (!isEnded && pos < loopDur - lead) return false;
     const now = Date.now();
-    if (now - lastLoopKickAt < 900) return false;
+    if (now - lastLoopKickAt < 1200) return false;
     lastLoopKickAt = now;
+    maxPosSeen = 0;
+    reachedEndAt = now;
     try {
       if (hasMp) {
         mp.seekTo(0, true);
@@ -869,10 +890,17 @@
         lockedVideoId = curVid;
       } else if (curVid !== lockedVideoId) {
         const nowTs = Date.now();
-        if (nowTs < userSwitchUntil || nowTs - clickedAt < 4000) {
+        const manualSwitch = nowTs < userSwitchUntil || nowTs - clickedAt < 4500;
+        const justFinishedTrack = (nowTs - reachedEndAt < 4500) || (maxPosDur > 6 && maxPosSeen >= maxPosDur - 8);
+        if (manualSwitch || !justFinishedTrack) {
           lockedVideoId = curVid;
-        } else if (nowTs - lastSnapBackAt > 2500) {
+          maxPosSeen = 0;
+          maxPosDur = 0;
+          reachedEndAt = 0;
+        } else if (nowTs - lastSnapBackAt > 3000) {
           lastSnapBackAt = nowTs;
+          maxPosSeen = 0;
+          reachedEndAt = 0;
           try {
             if (mp && typeof mp.loadVideoById === 'function') {
               mp.loadVideoById(lockedVideoId, 0);
@@ -1183,9 +1211,10 @@
     } else if (message.type === 'control') {
       const el = playing();
       const { action, time } = message;
-      if (action === 'next') { userSwitchUntil = Date.now() + 5000; lockedVideoId = ''; act('nexttrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
-      else if (action === 'prev') { userSwitchUntil = Date.now() + 5000; lockedVideoId = ''; act('previoustrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
+      if (action === 'next') { userSwitchUntil = Date.now() + 5000; lockedVideoId = ''; maxPosSeen = 0; reachedEndAt = 0; act('nexttrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
+      else if (action === 'prev') { userSwitchUntil = Date.now() + 5000; lockedVideoId = ''; maxPosSeen = 0; reachedEndAt = 0; act('previoustrack'); setTimeout(() => reportTrack(true), 60); setTimeout(() => reportTrack(true), 220); }
       else if (action === 'seek') {
+        if (Number(time) < maxPosSeen) { maxPosSeen = Math.max(0, Number(time) || 0); reachedEndAt = 0; }
         const mp = document.querySelector('#movie_player');
         if (mp && typeof mp.seekTo === 'function') {
           try { mp.seekTo(time, true); } catch {}
@@ -1209,9 +1238,15 @@
         const hasMp = Boolean(mp && typeof mp.seekTo === 'function');
         if (el) el.loop = hasMp ? false : loopTrack;
         if (loopTrack) {
-          if (!wasLooping || !lockedVideoId) lockedVideoId = getCurrentVideoId(mp);
+          if (!wasLooping || !lockedVideoId) {
+            lockedVideoId = getCurrentVideoId(mp);
+            maxPosSeen = 0;
+            reachedEndAt = 0;
+          }
         } else {
           lockedVideoId = '';
+          maxPosSeen = 0;
+          reachedEndAt = 0;
         }
         syncYtmNativeRepeat(loopTrack);
       } else if (action === 'toggle' && el) {
