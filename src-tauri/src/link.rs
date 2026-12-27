@@ -1,6 +1,7 @@
 // Local WebSocket hub on 127.0.0.1:38765.
 // Serves BOTH the BLOWOUT Link Chrome extension (Origin: chrome-extension://)
 // and the embedded Tauri child WebView2 player (authenticated by a per-launch random token).
+// On Linux the player connects through a native WebKit channel instead (see attach_player).
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -8,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+#[cfg(target_os = "linux")]
+use tauri::Manager;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -182,6 +185,136 @@ impl LinkHub {
         }
     }
 
+    /// Push current params and loop state to a player that just connected.
+    async fn greet(&self, tx: &mpsc::UnboundedSender<String>) {
+        if let Some(p) = self.params.read().await.clone() {
+            let _ = tx.send(json!({ "type": "params", "params": p }).to_string());
+        }
+        if self.loop_track.load(Ordering::Relaxed) {
+            let _ = tx.send(json!({ "type": "control", "action": "loop", "time": 1.0 }).to_string());
+        }
+    }
+
+    async fn handle_frame(&self, app: &AppHandle, role: &str, text: &str) {
+        if let Ok(mut val) = serde_json::from_str::<Value>(&text) {
+            let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "vis" => {
+                    if role == "ui" {
+                        let hidden = val.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+                        self.ui_hidden.store(hidden, Ordering::Relaxed);
+                    }
+                }
+                "track" => {
+                    if let Some(obj) = val.get_mut("track").and_then(|v| v.as_object_mut()) {
+                        obj.insert("via".to_string(), json!(role));
+                        let track_val = Value::Object(std::mem::take(obj));
+                        self.push_ui(json!({ "type": "track", "track": track_val })).await;
+                    }
+                }
+                "meter" => {
+                    if !self.ui_hidden.load(Ordering::Relaxed) {
+                        let ts = now_ms();
+                        let prev = self.last_meter_ms.load(Ordering::Relaxed);
+                        if ts.saturating_sub(prev) >= 42 {
+                            self.last_meter_ms.store(ts, Ordering::Relaxed);
+                            if let Some(obj) = val.get_mut("meter").and_then(|v| v.as_object_mut()) {
+                                let r = if role == "chrome" { "chrome" } else { "guest" };
+                                obj.insert("role".to_string(), json!(r));
+                                let meter_val = Value::Object(std::mem::take(obj));
+                                self.push_ui(json!({ "type": "meter", "meter": meter_val })).await;
+                            }
+                        }
+                    }
+                }
+                "pcm" => {
+                    if let Some(obj) = val.get_mut("pcm").and_then(|v| v.as_object_mut()) {
+                        obj.insert("via".to_string(), json!(role));
+                        let pcm_val = Value::Object(std::mem::take(obj));
+                        self.push_ui(json!({ "type": "pcm", "pcm": pcm_val })).await;
+                    }
+                }
+                "nav" => {
+                    if role == "web" {
+                        if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
+                            let _ = app.emit_to("ui", "web:url", url);
+                        }
+                    }
+                }
+                "ytm_auth" => {
+                    if role == "web" {
+                        if let Some(auth) = val.get("auth") {
+                            let mut cur = self.ytm_auth.lock().unwrap_or_else(|e| e.into_inner());
+                            *cur = auth.clone();
+                            drop(cur);
+                            let _ = app.emit_to("ui", "ytm:auth", auth.clone());
+                        }
+                    }
+                }
+                "ytm_res" => {
+                    if role == "web" {
+                        if let Some(req_id) = val.get("id").and_then(|v| v.as_str()) {
+                            let sender = self
+                                .ytm_pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(req_id);
+                            if let Some(tx) = sender {
+                                let data = val.get("result").cloned().unwrap_or(Value::Null);
+                                let _ = tx.send(data);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Connect the embedded player over a native channel instead of the WebSocket (see linux.rs).
+    /// Frames sent to the returned channel are `<token>\n<json>`: other scripts and frames on the
+    /// page can post there too, and only guest.js knows the token.
+    #[cfg(target_os = "linux")]
+    pub fn attach_player(self: &Arc<Self>, wv: tauri::Webview) -> mpsc::UnboundedSender<String> {
+        let (frames_tx, mut frames) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let app = wv.app_handle().clone();
+
+        tauri::async_runtime::spawn(async move {
+            while let Some(text) = rx.recv().await {
+                // A JSON string is also a valid JavaScript string literal
+                let arg = Value::String(text).to_string();
+                let _ = wv.eval(format!("window.__blowoutReceive && window.__blowoutReceive({arg})"));
+            }
+        });
+
+        let hub = self.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                let Some((token, text)) = frame.split_once('\n') else { continue };
+                if token != hub.token {
+                    continue;
+                }
+                // guest.js says hello once per page load
+                if text == r#"{"type":"hello"}"# {
+                    let client = Client { role: "web".to_string(), tx: tx.clone() };
+                    hub.clients.write().await.insert(id, client);
+                    hub.greet(&tx).await;
+                    continue;
+                }
+                hub.handle_frame(&app, "web", text).await;
+            }
+        });
+        frames_tx
+    }
+
+    /// Forget the native player channel after its webview has closed.
+    #[cfg(target_os = "linux")]
+    pub async fn detach_player(&self) {
+        self.clients.write().await.retain(|_, c| c.role != "web");
+    }
+
     pub fn start(self: Arc<Self>, app: AppHandle) {
         tauri::async_runtime::spawn(async move {
             let listener = match TcpListener::bind(("127.0.0.1", PORT)).await {
@@ -233,14 +366,8 @@ impl LinkHub {
                     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
                     let (mut write, mut read) = ws.split();
 
-                    // Push current params and loop state right on connect (players only)
                     if role != "ui" {
-                        if let Some(p) = hub.params.read().await.clone() {
-                            let _ = tx.send(json!({ "type": "params", "params": p }).to_string());
-                        }
-                        if hub.loop_track.load(Ordering::Relaxed) {
-                            let _ = tx.send(json!({ "type": "control", "action": "loop", "time": 1.0 }).to_string());
-                        }
+                        hub.greet(&tx).await;
                     }
 
                     {
@@ -261,79 +388,7 @@ impl LinkHub {
 
                     while let Some(Ok(frame)) = read.next().await {
                         if let Message::Text(text) = frame {
-                            if let Ok(mut val) = serde_json::from_str::<Value>(&text) {
-                                let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                match kind {
-                                    "vis" => {
-                                        if role == "ui" {
-                                            let hidden = val.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
-                                            hub.ui_hidden.store(hidden, Ordering::Relaxed);
-                                        }
-                                    }
-                                    "track" => {
-                                        if let Some(obj) = val.get_mut("track").and_then(|v| v.as_object_mut()) {
-                                            obj.insert("via".to_string(), json!(role));
-                                            let track_val = Value::Object(std::mem::take(obj));
-                                            hub.push_ui(json!({ "type": "track", "track": track_val })).await;
-                                        }
-                                    }
-                                    "meter" => {
-                                        if !hub.ui_hidden.load(Ordering::Relaxed) {
-                                            let ts = now_ms();
-                                            let prev = hub.last_meter_ms.load(Ordering::Relaxed);
-                                            if ts.saturating_sub(prev) >= 42 {
-                                                hub.last_meter_ms.store(ts, Ordering::Relaxed);
-                                                if let Some(obj) = val.get_mut("meter").and_then(|v| v.as_object_mut()) {
-                                                    let r = if role == "chrome" { "chrome" } else { "guest" };
-                                                    obj.insert("role".to_string(), json!(r));
-                                                    let meter_val = Value::Object(std::mem::take(obj));
-                                                    hub.push_ui(json!({ "type": "meter", "meter": meter_val })).await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    "pcm" => {
-                                        if let Some(obj) = val.get_mut("pcm").and_then(|v| v.as_object_mut()) {
-                                            obj.insert("via".to_string(), json!(role));
-                                            let pcm_val = Value::Object(std::mem::take(obj));
-                                            hub.push_ui(json!({ "type": "pcm", "pcm": pcm_val })).await;
-                                        }
-                                    }
-                                    "nav" => {
-                                        if role == "web" {
-                                            if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
-                                                let _ = app.emit_to("ui", "web:url", url);
-                                            }
-                                        }
-                                    }
-                                    "ytm_auth" => {
-                                        if role == "web" {
-                                            if let Some(auth) = val.get("auth") {
-                                                let mut cur = hub.ytm_auth.lock().unwrap_or_else(|e| e.into_inner());
-                                                *cur = auth.clone();
-                                                drop(cur);
-                                                let _ = app.emit_to("ui", "ytm:auth", auth.clone());
-                                            }
-                                        }
-                                    }
-                                    "ytm_res" => {
-                                        if role == "web" {
-                                            if let Some(req_id) = val.get("id").and_then(|v| v.as_str()) {
-                                                let sender = hub
-                                                    .ytm_pending
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .remove(req_id);
-                                                if let Some(tx) = sender {
-                                                    let data = val.get("result").cloned().unwrap_or(Value::Null);
-                                                    let _ = tx.send(data);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
+                            hub.handle_frame(&app, &role, &text).await;
                         }
                     }
 

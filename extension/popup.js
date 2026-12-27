@@ -6,7 +6,7 @@ function show(status) {
   state.classList.toggle('on', linked);
   state.textContent = linked ? 'Linked to the BLOWOUT app' : 'Standalone (no app needed)';
   help.textContent = linked
-    ? 'Play something on YouTube Music, YouTube or Spotify in this browser. The app controls the boost and shows the lyrics.'
+    ? 'Play something on YouTube Music, YouTube, Spotify or Deezer in this browser. The app controls the boost and shows the lyrics.'
     : 'Use the BLOWOUT button in the corner of the music page to boost it. Optional: open the BLOWOUT app on this PC and it takes over with lyrics and controls. Tabs open before you installed this need a refresh.';
 }
 

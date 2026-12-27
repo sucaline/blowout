@@ -4,12 +4,13 @@ Bass boost and loud the hell out of any song, live. Clipping is a feature.
 
 > **Disclaimer:** The Chrome extension (**BLOWOUT Link**) is not on the Chrome Web Store — you load
 > it unpacked in Developer mode if you want to link your real Chrome browser. It is open source
-> (`extension/`), only runs on `music.youtube.com`, `www.youtube.com`, and `open.spotify.com`, and
+> (`extension/`), only runs on `music.youtube.com`, `www.youtube.com`, `open.spotify.com`,
+> and `www.deezer.com`, and
 > only talks to the BLOWOUT app on `127.0.0.1`. Or skip the extension completely and use the built-in
-> **In-App YouTube Music** player. BLOWOUT is not affiliated with YouTube, Google, or Spotify.
+> **In-App YouTube Music** player. BLOWOUT is not affiliated with YouTube, Google, Spotify, or Deezer.
 
 Play music through the built-in **In-App YouTube Music** player, link your real Chrome, paste any
-YouTube / YouTube Music / Spotify link, or drop in a local audio file — everything runs live through:
+YouTube / YouTube Music / Spotify / Deezer link, or drop in a local audio file — everything runs live through:
 
 ```
 media ─► low-shelf (bass) ─► drive (loudness) ─► clipper ─► output volume ─► speakers
@@ -29,9 +30,15 @@ Built natively with **Tauri v2 + Rust** (~17 MB installer, low idle RAM, hardwar
 
 - **Boost & Loudness:** Bass shelf and loudness drive up to `+40 dB` each, adjustable bass reach (`below 60–250 Hz`), three clip curves (**Soft**, **Hard**, **Square**), and four presets (**Warm**, **Boosted**, **Fried**, **Earrape**).
 - **Post-clipper output volume:** Keep the crunch and dial the speaker level down safely.
-- **Speed & Pitch:** `0.5x` to `2.0x` playback speed on local files, YouTube, YouTube Music, Spotify, and Chrome. **Keep pitch** is on by default for clean tempo changes; turn it off for nightcore / slowed-down pitch shifts.
+- **Speed & Pitch:** `0.5x` to `2.0x` playback speed on local files, YouTube, YouTube Music, Spotify, Deezer, and Chrome. **Keep pitch** is on by default for clean tempo changes; turn it off for nightcore / slowed-down pitch shifts.
 - **Live spectrum meter:** 48-band logarithmic spectrum, dBFS readout, and pre-clip headroom indicator.
 - **Local files:** Click the folder icon or drag and drop `.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.opus`, or `.aac` files directly onto the window.
+
+### YouTube ad blocking
+
+YouTube and YouTube Music play without ads inside BLOWOUT, using the filters from [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home). Turn it off under **Settings → Playback → Block YouTube ads**. On youtube.com the first video can show a loading spinner for 10–20 seconds where the ad would have been; YouTube Music starts right away.
+
+The filters are built in (`src-tauri/adblock/`), so they update with BLOWOUT. Run `node scripts/update-adblock.mjs` before a release to refresh them. BLOWOUT Link does not block ads in your own browser; install uBlock Origin Lite there.
 
 ### Native In-App YouTube Music Player
 
@@ -85,9 +92,64 @@ Prefer keeping music in your regular Chrome / Edge / Brave browser? Load the bun
 
 1. Open BLOWOUT, click **Use signed-in Chrome** on the Home screen → **Open folder** (or unzip `BLOWOUT-extension-<version>.zip`).
 2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder.
-3. Play any song on YouTube Music, YouTube, or Spotify (refresh tabs that were already open).
+3. Play any song on YouTube Music, YouTube, Spotify, or Deezer (refresh tabs that were already open).
 
 BLOWOUT links automatically over `127.0.0.1:38765`, boosts audio in-tab, and syncs playback controls, spectrum meter, and lyrics. With the desktop app closed, the extension also provides a standalone floating **BLOWOUT** panel on the page.
+
+---
+
+## Desktop app (Linux)
+
+Everything in the Windows section above works on Linux (x86-64), with these differences:
+
+- **Install:** build it yourself (below). `npx tauri build` makes a `.deb`, an `.rpm` and an `.AppImage`.
+- **App menu and icon:** the packages install them. The AppImage and a self-built binary add themselves to the app menu on first start; to undo that, delete `~/.local/share/applications/blowout.desktop` and `~/.local/share/icons/hicolor/*/apps/blowout.*`.
+- **Open with:** choose BLOWOUT for an audio file in your file manager, or run `blowout song.mp3` or `blowout <link>`. A running window is reused.
+- **Media keys** and desktop media controls work through MPRIS. **Ctrl+O** opens a file, **Ctrl+L** goes to the address bar, **Ctrl+Q** quits.
+- **Ad blocking** is built in because the Linux web engine (WebKitGTK) cannot install Firefox or Chrome extensions.
+- **Spotify** cannot play inside the app: its web player needs Widevine DRM, which WebKitGTK does not have. Play it in Chrome / Chromium / Brave with **BLOWOUT Link** instead.
+- **Playback** uses GStreamer. If a file or video stays silent, install the *good* and *libav* plugin packages (Arch: `gst-plugins-good gst-libav`).
+- **Whisper** runs on Vulkan or the CPU by default; CUDA needs a CUDA build (below). Pick **Vulkan** under **Settings → Lyrics → Transcription hardware**; its runtime (~55 MB) is downloaded on first use.
+- **Discord** works with the native, Flatpak and Snap apps, and with Vesktop.
+- **Keep window on top** is ignored by most Wayland compositors. Use a window rule instead.
+- **Files:** settings, models, your login session and `cookies.txt` live in `~/.local/share/io.github.sucaline.blowout`.
+- **Blank window?** Some NVIDIA driver and WebKitGTK combinations need `WEBKIT_DISABLE_DMABUF_RENDERER=1 blowout`.
+
+---
+
+## One folder for Windows and Linux
+
+Both versions build from this same source folder: each system picks its own code and settings (`tauri.linux.conf.json` is only read on Linux). Build each version on its own system. If you share one folder between them, such as on a dual-boot drive, run `npm install` again after switching, because it only keeps the build tool for the current system.
+
+---
+
+## Building from source (Linux)
+
+Prerequisites: Node.js, Rust, CMake, Clang, a C++ compiler, and the WebKitGTK 4.1 development files:
+
+```bash
+# Arch / CachyOS
+sudo pacman -S --needed nodejs npm rust cmake clang base-devel webkit2gtk-4.1 gst-plugins-good gst-libav
+# Debian / Ubuntu
+sudo apt install nodejs npm cmake clang build-essential libwebkit2gtk-4.1-dev librsvg2-dev \
+  gstreamer1.0-plugins-good gstreamer1.0-libav
+# Fedora
+sudo dnf install nodejs npm rust cargo cmake clang gcc-c++ webkit2gtk4.1-devel librsvg2-devel \
+  gstreamer1-plugins-good gstreamer1-plugin-libav
+
+npm install
+npx tauri dev                    # run it
+npx tauri build                  # packages in src-tauri/target/release/bundle/
+npx tauri build --bundles deb    # just one kind
+```
+
+The AppImage also needs `patchelf`. On Arch and other distros with very new libraries, set `NO_STRIP=true` as well.
+
+For CUDA Whisper, install CUDA 13 and build as below. The result only starts on machines that have the CUDA 13 libraries. Do not set `WHISPER_DONT_GENERATE_BINDINGS` on Linux: the bundled bindings are for Windows.
+
+```bash
+GGML_CUDA_FA=OFF CMAKE_CUDA_ARCHITECTURES=75-virtual npx tauri build --features cuda
+```
 
 ---
 

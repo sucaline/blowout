@@ -133,6 +133,13 @@
                   </svg>
                   <span>Spotify</span>
                 </button>
+
+                <button class="source-pill" data-url="https://www.deezer.com/">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+                    <path d="M4 8.2v3.6M7 5.6v8.8M10 7.8v4.4M13 4.4v11.2M16 8.2v3.6"/>
+                  </svg>
+                  <span>Deezer</span>
+                </button>
               </div>
 
               <div class="empty-links">
@@ -438,6 +445,13 @@
                 <h2>Playback</h2>
                 <div class="opt">
                   <div class="opt-text">
+                    <p class="opt-name">Block YouTube ads</p>
+                    <p class="hint">Uses the filters from uBlock Origin Lite on YouTube and YouTube Music. Changing this reloads the player.</p>
+                  </div>
+                  <button id="set-adblock" class="switch" role="switch" aria-checked="true" aria-label="Block YouTube ads"><span></span></button>
+                </div>
+                <div class="opt">
+                  <div class="opt-text">
                     <p class="opt-name">Open Now Playing automatically</p>
                     <p class="hint" id="set-autonow-hint">Jump to lyrics when you pick a song.</p>
                   </div>
@@ -452,7 +466,7 @@
                 </div>
                 <div class="opt">
                   <div class="opt-text">
-                    <p class="opt-name">Start with Windows</p>
+                    <p class="opt-name" id="set-login-name">Start with Windows</p>
                     <p class="hint" id="set-login-hint">Only applies to the installed app.</p>
                   </div>
                   <button id="set-login" class="switch" role="switch" aria-checked="false" aria-label="Start with Windows"><span></span></button>
@@ -709,6 +723,7 @@
 
   <canvas id="snow-canvas" class="snow-canvas" hidden aria-hidden="true"></canvas>
 
+  <script src="webkit-audio.js"></script>
   <script src="tauri-bridge.js"></script>
   <script src="hct.js"></script>
   <script src="shaders.js"></script>

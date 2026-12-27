@@ -642,6 +642,28 @@
     return play.apply(this, arguments);
   };
 
+  // Players like Deezer build `new Audio()` elements that never enter the page and can start without
+  // a call to our play(). Follow every media element from birth.
+  const follow = (el) => {
+    // Deezer's previews come from its CDN, which allows this; without it Web Audio gets silence
+    if (/(^|\.)deezer\.com$/.test(location.hostname)) el.crossOrigin = 'anonymous';
+    el.addEventListener('play', () => { try { notice(el); } catch {} });
+    return el;
+  };
+  const NativeAudio = window.Audio;
+  window.Audio = new Proxy(NativeAudio, {
+    construct: (target, args) => {
+      const el = follow(new target());
+      if (args.length) el.src = args[0];
+      return el;
+    },
+  });
+  const origCreate = Document.prototype.createElement;
+  Document.prototype.createElement = function (tag) {
+    const el = origCreate.apply(this, arguments);
+    return el instanceof HTMLMediaElement ? follow(el) : el;
+  };
+
   // The page's own media-key handlers, so the app can press next/previous/seek.
   const handlers = {};
   const setHandler = MediaSession.prototype.setActionHandler;

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=BLOWOUT
+GenericName=Music Player
+Comment=Bass boost and loud the hell out of any song, live.
+Exec={{exec}} %U
+Icon={{icon}}
+StartupWMClass=blowout
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=bass;boost;loud;youtube;deezer;lyrics;
+MimeType=audio/mpeg;audio/x-wav;audio/vnd.wave;audio/flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/mp4;audio/aac;
+SingleMainWindow=true
+Terminal=false

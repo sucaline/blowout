@@ -1,0 +1,2 @@
+# Installed as is on Linux, where Windows line endings would break it
+*.desktop text eol=lf

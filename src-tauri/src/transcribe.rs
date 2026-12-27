@@ -277,7 +277,9 @@ fn cuda_runtime_available() -> bool {
             }
             #[cfg(not(target_os = "windows"))]
             {
-                Some(Vec::new())
+                // The CUDA libraries are linked normally here, so they are present if we got this
+                // far; whether there is a GPU to use them is a separate question.
+                Path::new("/dev/nvidiactl").exists().then(Vec::new)
             }
         })
         .is_some()
@@ -456,7 +458,7 @@ impl Transcriber {
             "cuda" => {
                 if !has_cuda {
                     return Err(
-                        "CUDA 13 runtime DLLs were not found. Switch hardware to Auto or CPU."
+                        "No CUDA 13 runtime or NVIDIA GPU was found. Switch hardware to Auto or CPU."
                             .to_string(),
                     );
                 }
@@ -605,7 +607,7 @@ impl Transcriber {
             "cuda" => {
                 if !has_cuda {
                     return Err(
-                        "CUDA 13 runtime DLLs were not found. Switch hardware to Auto or CPU."
+                        "No CUDA 13 runtime or NVIDIA GPU was found. Switch hardware to Auto or CPU."
                             .to_string(),
                     );
                 }
@@ -687,7 +689,17 @@ fn trim_process_memory() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_process_memory() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 fn trim_process_memory() {}
 
 /// Detect slowed/daycore uploads from title so Whisper hears vocals near normal human pitch/speed

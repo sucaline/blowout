@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "blowout",
+  "bundle": {
+    "targets": [
+      "deb",
+      "rpm",
+      "appimage"
+    ],
+    "category": "Music",
+    "icon": [
+      "icons/linux/32x32.png",
+      "icons/linux/64x64.png",
+      "icons/linux/128x128.png",
+      "icons/linux/128x128@2x.png",
+      "icons/linux/512x512.png"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good"
+        ],
+        "recommends": [
+          "gstreamer1.0-libav",
+          "xdg-utils"
+        ],
+        "desktopTemplate": "linux.desktop",
+        "files": {
+          "/usr/share/icons/hicolor/scalable/apps/blowout.svg": "icons/linux/icon.svg"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "gstreamer1-plugins-base",
+          "gstreamer1-plugins-good"
+        ],
+        "recommends": [
+          "gstreamer1-plugin-libav",
+          "xdg-utils"
+        ],
+        "desktopTemplate": "linux.desktop",
+        "files": {
+          "/usr/share/icons/hicolor/scalable/apps/blowout.svg": "icons/linux/icon.svg"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": true
+      }
+    }
+  }
+}

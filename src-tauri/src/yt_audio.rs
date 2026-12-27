@@ -1,5 +1,5 @@
 // Full-song YouTube & YouTube Music audio fetcher + pure-Rust 16 kHz mono PCM decoder.
-// Uses yt-dlp (system PATH or auto-downloaded once into app_data/tools/yt-dlp.exe) to grab the
+// Uses yt-dlp (system PATH or auto-downloaded once into app_data/tools) to grab the
 // audio-only m4a stream (~2-3 MB, ~1s download) and decodes natively in Rust via Symphonia
 // (zero ffmpeg required) so CUDA Whisper can transcribe an entire song in ~2-4 seconds.
 use futures_util::StreamExt;
@@ -17,7 +17,23 @@ use symphonia::core::probe::Hint;
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 
+#[cfg(target_os = "windows")]
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+#[cfg(all(not(target_os = "windows"), not(target_arch = "aarch64")))]
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
+#[cfg(all(not(target_os = "windows"), target_arch = "aarch64"))]
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64";
+
+/// Downloads are not executable on Linux until marked so.
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = path;
+    Ok(())
+}
 
 /// Extract an 11-char YouTube video ID from any youtube.com / music.youtube.com / youtu.be / ytimg URL.
 pub fn extract_video_id(url: &str) -> Option<String> {
@@ -30,7 +46,7 @@ pub fn extract_video_id(url: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
-/// Find system `yt-dlp` or auto-download the official Windows binary once into `tools/yt-dlp.exe`.
+/// Find system `yt-dlp` or auto-download the official binary once into `tools/`.
 pub async fn ensure_ytdlp(
     tools_dir: &Path,
     http: &reqwest::Client,
@@ -47,7 +63,7 @@ pub async fn ensure_ytdlp(
         }
     }
 
-    // 2. Check cached app_data/tools/yt-dlp.exe
+    // 2. Check cached app_data/tools
     let dest = tools_dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
     if dest.is_file()
         && std::fs::metadata(&dest)
@@ -101,6 +117,7 @@ pub async fn ensure_ytdlp(
     }
     out.flush().await.map_err(|e| e.to_string())?;
     drop(out);
+    make_executable(&tmp).map_err(|e| e.to_string())?;
     tokio::fs::rename(&tmp, &dest)
         .await
         .map_err(|e| e.to_string())?;
@@ -432,12 +449,14 @@ mod tests {
 
     #[test]
     fn live_yt_fetch_decode_and_cuda_transcribe() {
-        // Real end-to-end check: download yt-dlp.exe once into app_data/tools, fetch a short public YT video,
+        // Real end-to-end check: download yt-dlp once into app_data/tools, fetch a short public YT video,
         // decode via pure-Rust Symphonia, and transcribe on RTX 5050 CUDA!
-        let app_data = PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
+        let app_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
             .join("io.github.sucaline.blowout");
         let tools_dir = app_data.join("tools");
-        let ytdlp = tools_dir.join("yt-dlp.exe");
+        let ytdlp = tools_dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
         if !ytdlp.is_file() {
             std::fs::create_dir_all(&tools_dir).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -447,6 +466,7 @@ mod tests {
                 assert!(res.status().is_success());
                 let bytes = res.bytes().await.unwrap();
                 std::fs::write(&ytdlp, &bytes).unwrap();
+                make_executable(&ytdlp).unwrap();
             });
         }
         let tmp = std::env::temp_dir().join("blowout-yt-test.%(ext)s");

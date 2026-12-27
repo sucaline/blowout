@@ -1,4 +1,4 @@
-// Injected into the embedded Tauri WebView2 player (YouTube, YouTube Music, Spotify).
+// Injected into the embedded Tauri player webview (YouTube, YouTube Music, Deezer, Spotify).
 // Runs the exact BLOWOUT live Web Audio DSP chain and talks to the Rust backend over
 // 127.0.0.1:38765 using the per-session token — keeping third-party sites completely sandboxed.
 (() => {
@@ -32,6 +32,9 @@
     }),
     square: makeCurve((x) => Math.tanh(40 * x)),
   };
+
+  // WebKitGTK fixes from ui/webkit-audio.js; lib.rs fills this in on Linux only
+  const webkitAudio = null /*__BLOWOUT_WEBKIT_AUDIO__*/;
 
   let ctx = null;
   let input, shelf, drive, shaper, master, preClip, postClip, outTap, appliedCurve;
@@ -77,11 +80,16 @@
       shaper.curve = curve;
       appliedCurve = curve;
     }
+    if (webkitAudio) {
+      const speed = Math.min(4, Math.max(0.25, Number(params.speed) || 1));
+      webkitAudio.route(ctx, input, shelf, params.keepPitch === false ? speed : 1);
+    }
   }
 
   function applyRate(el) {
     const speed = Math.min(4, Math.max(0.25, Number(params.speed) || 1));
-    const keep = params.keepPitch !== false;
+    // WebKitGTK must always keep the pitch; apply() shifts it back when that is unwanted
+    const keep = Boolean(webkitAudio) || params.keepPitch !== false;
     if (speed === 1) {
       if (!retimed.has(el)) return;
       retimed.delete(el);
@@ -107,7 +115,9 @@
     hooked.add(el);
     if (!ctx) build();
     try {
-      ctx.createMediaElementSource(el).connect(input);
+      const source = ctx.createMediaElementSource(el);
+      source.connect(input);
+      if (webkitAudio) webkitAudio.watch(el, source, ctx);
     } catch {
       return;
     }
@@ -135,6 +145,30 @@
   HTMLMediaElement.prototype.play = function () {
     try { hook(this); } catch {}
     return origPlay.apply(this, arguments);
+  };
+  // YouTube Music asks "leave this page?" mid-song, which would block switching source in the app
+  window.addEventListener('beforeunload', (e) => e.stopImmediatePropagation(), true);
+
+  // Players like Deezer build `new Audio()` elements that never enter the page and can start without
+  // a call to our play(). Follow every media element from birth.
+  const follow = (el) => {
+    // Deezer's previews come from its CDN, which allows this; without it Web Audio gets silence
+    if (/(^|\.)deezer\.com$/.test(location.hostname)) el.crossOrigin = 'anonymous';
+    el.addEventListener('play', () => { try { hook(el); } catch {} });
+    return el;
+  };
+  const NativeAudio = window.Audio;
+  window.Audio = new Proxy(NativeAudio, {
+    construct: (target, args) => {
+      const el = follow(new target());
+      if (args.length) el.src = args[0];
+      return el;
+    },
+  });
+  const origCreate = Document.prototype.createElement;
+  Document.prototype.createElement = function (tag) {
+    const el = origCreate.apply(this, arguments);
+    return el instanceof HTMLMediaElement ? follow(el) : el;
   };
   const handlers = {};
   if (window.MediaSession && MediaSession.prototype.setActionHandler) {
@@ -407,6 +441,18 @@
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
   };
 
+  // WebKitGTK blocks ws:// from https pages, so on Linux lib.rs adds a native message channel
+  // instead: this handler for messages out, __blowoutReceive for messages in.
+  function connectNative(port) {
+    const sock = { readyState: 1, send: (text) => port.postMessage(`${TOKEN}\n${text}`) };
+    Object.defineProperty(window, '__blowoutReceive', { value: (text) => sock.onmessage({ data: text }) });
+    setTimeout(() => {
+      sock.send('{"type":"hello"}');
+      sock.onopen();
+    });
+    return sock;
+  }
+
   function toBase64(int16) {
     const bytes = new Uint8Array(int16.buffer);
     let bin = '';
@@ -472,7 +518,8 @@
 
   function connect() {
     try {
-      const sock = new WebSocket(`ws://127.0.0.1:38765/?t=${encodeURIComponent(TOKEN)}`);
+      const port = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.blowout;
+      const sock = port ? connectNative(port) : new WebSocket(`ws://127.0.0.1:38765/?t=${encodeURIComponent(TOKEN)}`);
       ws = sock;
       sock.onopen = () => {
         if (location.href && location.href !== 'about:blank') send({ type: 'nav', url: location.href });

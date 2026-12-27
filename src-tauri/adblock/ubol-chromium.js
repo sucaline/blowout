@@ -1,0 +1,5567 @@
+/*******************************************************************************
+
+    uBlock Origin Lite - a comprehensive, MV3-compliant content blocker
+    Copyright (C) 2014-present Raymond Hill
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see {http://www.gnu.org/licenses/}.
+
+    Home: https://github.com/gorhill/uBlock
+
+*/
+
+// Important!
+// Isolate from global scope
+
+// Start of local scope
+(function uBOL_scriptletFrameworkBegin($SECRET_ID$) {
+
+/******************************************************************************/
+
+const scriptletGlobals = self[$SECRET_ID$] = {};
+
+if ( typeof $SCRIPTLET_GLOBALS$ !== 'undefined' && self.$SCRIPTLET_GLOBALS$ === undefined ) {
+    Object.assign(scriptletGlobals, $SCRIPTLET_GLOBALS$); // eslint-disable-line
+}
+
+/******************************************************************************/
+
+class ArglistParser {
+    constructor(separatorChar = ',', mustQuote = false) {
+        this.separatorChar = this.actualSeparatorChar = separatorChar;
+        this.separatorCode = this.actualSeparatorCode = separatorChar.charCodeAt(0);
+        this.mustQuote = mustQuote;
+        this.quoteBeg = 0; this.quoteEnd = 0;
+        this.argBeg = 0; this.argEnd = 0;
+        this.separatorBeg = 0; this.separatorEnd = 0;
+        this.transform = false;
+        this.failed = false;
+        this.reWhitespaceStart = /^\s+/;
+        this.reWhitespaceEnd = /(?:^|\S)(\s+)$/;
+        this.reOddTrailingEscape = /(?:^|[^\\])(?:\\\\)*\\$/;
+        this.reTrailingEscapeChars = /\\+$/;
+    }
+    nextArg(pattern, beg = 0) {
+        const len = pattern.length;
+        this.quoteBeg = beg + this.leftWhitespaceCount(pattern.slice(beg));
+        this.failed = false;
+        const qc = pattern.charCodeAt(this.quoteBeg);
+        if ( qc === 0x22 /* " */ || qc === 0x27 /* ' */ || qc === 0x60 /* ` */ ) {
+            this.indexOfNextArgSeparator(pattern, qc);
+            if ( this.argEnd !== len ) {
+                this.quoteEnd = this.argEnd + 1;
+                this.separatorBeg = this.separatorEnd = this.quoteEnd;
+                this.separatorEnd += this.leftWhitespaceCount(pattern.slice(this.quoteEnd));
+                if ( this.separatorEnd === len ) { return this; }
+                if ( pattern.charCodeAt(this.separatorEnd) === this.separatorCode ) {
+                    this.separatorEnd += 1;
+                    return this;
+                }
+            }
+        }
+        this.indexOfNextArgSeparator(pattern, this.separatorCode);
+        this.separatorBeg = this.separatorEnd = this.argEnd;
+        if ( this.separatorBeg < len ) {
+            this.separatorEnd += 1;
+        }
+        this.argEnd -= this.rightWhitespaceCount(pattern.slice(0, this.separatorBeg));
+        this.quoteEnd = this.argEnd;
+        if ( this.mustQuote ) {
+            this.failed = true;
+        }
+        return this;
+    }
+    normalizeArg(s, char = '') {
+        if ( char === '' ) { char = this.actualSeparatorChar; }
+        let out = '';
+        let pos = 0;
+        while ( (pos = s.lastIndexOf(char)) !== -1 ) {
+            out = s.slice(pos) + out;
+            s = s.slice(0, pos);
+            const match = this.reTrailingEscapeChars.exec(s);
+            if ( match === null ) { continue; }
+            const tail = (match[0].length & 1) !== 0
+                ? match[0].slice(0, -1)
+                : match[0];
+            out = tail + out;
+            s = s.slice(0, -match[0].length);
+        }
+        if ( out === '' ) { return s; }
+        return s + out;
+    }
+    leftWhitespaceCount(s) {
+        const match = this.reWhitespaceStart.exec(s);
+        return match === null ? 0 : match[0].length;
+    }
+    rightWhitespaceCount(s) {
+        const match = this.reWhitespaceEnd.exec(s);
+        return match === null ? 0 : match[1].length;
+    }
+    indexOfNextArgSeparator(pattern, separatorCode) {
+        this.argBeg = this.argEnd = separatorCode !== this.separatorCode
+            ? this.quoteBeg + 1
+            : this.quoteBeg;
+        this.transform = false;
+        if ( separatorCode !== this.actualSeparatorCode ) {
+            this.actualSeparatorCode = separatorCode;
+            this.actualSeparatorChar = String.fromCharCode(separatorCode);
+        }
+        while ( this.argEnd < pattern.length ) {
+            const pos = pattern.indexOf(this.actualSeparatorChar, this.argEnd);
+            if ( pos === -1 ) {
+                return (this.argEnd = pattern.length);
+            }
+            if ( this.reOddTrailingEscape.test(pattern.slice(0, pos)) === false ) {
+                return (this.argEnd = pos);
+            }
+            this.transform = true;
+            this.argEnd = pos + 1;
+        }
+    }
+}
+
+class JSONPath {
+    static create(query) {
+        const jsonp = new JSONPath();
+        jsonp.compile(query);
+        return jsonp;
+    }
+    static toJSON(obj, stringifier, ...args) {
+        return (stringifier || JSON.stringify)(obj, ...args)
+            .replace(/\//g, '\\/');
+    }
+    static keys = Object.keys;
+    static entries = Object.entries;
+    static hasOwn = Object.hasOwn;
+    static Regex = RegExp;
+    get value() {
+        return this.#compiled && this.#compiled.rval;
+    }
+    set value(v) {
+        if ( this.#compiled === undefined ) { return; }
+        this.#compiled.rval = v;
+    }
+    get valid() {
+        return this.#compiled !== undefined;
+    }
+    compile(query) {
+        this.#compiled = undefined;
+        this.v2 = query.startsWith('v2:');
+        if ( this.v2 ) { query = query.slice(3); }
+        const r = this.#compile(query, 0);
+        if ( r === undefined ) { return; }
+        if ( r.i !== query.length ) {
+            let val;
+            if ( query.startsWith('=', r.i) ) {
+                const match = this.#reRval.exec(query.slice(r.i));
+                if ( match ) {
+                    r.modify = match[1];
+                    val = match[2];
+                } else {
+                    val = query.slice(r.i+1);
+                }
+            } else if ( query.startsWith('+=', r.i) ) {
+                r.modify = '+';
+                val = query.slice(r.i+2);
+            }
+            try { r.rval = JSON.parse(val); }
+            catch { return; }
+        }
+        r.v2 = this.v2;
+        this.#compiled = r;
+    }
+    evaluate(root) {
+        if ( this.valid === false ) { return []; }
+        this.#root = { '$': root };
+        const paths = this.#evaluate(this.#compiled.steps, []);
+        this.#root = null;
+        return paths;
+    }
+    apply(root) {
+        if ( this.valid === false ) { return; }
+        const { rval } = this.#compiled;
+        this.#root = { '$': root };
+        const paths = this.#evaluate(this.#compiled.steps, []);
+        let i = paths.length
+        if ( i === 0 ) { this.#root = null; return; }
+        while ( i-- ) {
+            const { obj, key } = this.#resolvePath(paths[i]);
+            if ( obj === undefined ) { continue; }
+            if ( rval !== undefined ) {
+                this.#modifyVal(obj, key);
+            } else if ( Array.isArray(obj) && typeof key === 'number' ) {
+                obj.splice(key, 1);
+            } else {
+                delete obj[key];
+            }
+        }
+        const result = this.#root['$'] ?? null;
+        this.#root = null;
+        return result;
+    }
+    dump() {
+        return JSON.stringify(this.#compiled);
+    }
+    toJSON(obj, ...args) {
+        return JSONPath.toJSON(obj, null, ...args)
+    }
+    get [Symbol.toStringTag]() {
+        return 'JSONPath';
+    }
+    #UNDEFINED = 0;
+    #ROOT = 1;
+    #CURRENT = 2;
+    #CHILDREN = 3;
+    #DESCENDANTS = 4;
+    #QUANTIFIER = 5;
+    #reUnquotedIdentifier = /^[A-Za-z_][\w]*|^\*/;
+    #reExpr = /^\s*([!=^$*]=|[<>]=?)\s*(.+?)\]/;
+    #reIndice = /^-?\d+/;
+    #reRval = /^=([a-z]+)\((.+)\)$/;
+    #reQuantifier = /^\{(\d+|\d+,\d+|\d+,|,\d+)\};\$/;
+    #root;
+    #compiled;
+    #compile(query, i) {
+        if ( query.length === 0 ) { return; }
+        const steps = [];
+        let c = query.charCodeAt(i);
+        if ( c === 0x24 /* $ */ ) {
+            steps.push({ mv: this.#ROOT });
+            i += 1;
+        } else if ( c === 0x40 /* @ */ ) {
+            steps.push({ mv: this.#CURRENT });
+            i += 1;
+        } else {
+            steps.push({ mv: i === 0 ? this.#ROOT : this.#CURRENT });
+        }
+        let mv = this.#UNDEFINED;
+        for (;;) {
+            if ( i === query.length ) { break; }
+            c = query.charCodeAt(i);
+            if ( c === 0x20 /* whitespace */ ) {
+                i += 1;
+                continue;
+            }
+            // Dot accessor syntax
+            if ( c === 0x2E /* . */ ) {
+                if ( mv !== this.#UNDEFINED ) { return; }
+                if ( query.startsWith('..', i) ) {
+                    mv = this.#DESCENDANTS;
+                    i += 2;
+                } else {
+                    mv = this.#CHILDREN;
+                    i += 1;
+                }
+                continue;
+            }
+            if ( c === 0x3B /* ; */ ) {
+                if ( query.startsWith(';$', i) === false ) { return; }
+                steps.push(
+                    { mv: this.#QUANTIFIER, min: 1, max: 1e6 },
+                    { mv: this.#ROOT }
+                );
+                i += 2;
+                mv = this.#UNDEFINED;
+                continue;
+            }
+            if ( c === 0x7B /* { */ ) {
+                const match = this.#reQuantifier.exec(query.slice(i));
+                if ( match === null ) { return; }
+                const comma = match[1].indexOf(',');
+                let min, max;
+                if ( comma === -1 ) {
+                    min = max = parseInt(match[1]);
+                } else {
+                    min = parseInt(match[1].slice(0, comma)) || 0;
+                    max = parseInt(match[1].slice(comma+1)) || 1e6;
+                }
+                steps.push(
+                    { mv: this.#QUANTIFIER, min, max },
+                    { mv: this.#ROOT }
+                );
+                i += match[0].length;
+                mv = this.#UNDEFINED;
+                continue;
+            }
+            if ( c !== 0x5B /* [ */ ) {
+                if ( mv === this.#UNDEFINED ) {
+                    const step = steps.at(-1);
+                    if ( step === undefined ) { return; }
+                    const j = this.#compileExpr(query, step, i);
+                    if ( j ) { i = j; }
+                    break;
+                }
+                const r = this.#consumeUnquotedIdentifier(query, i);
+                if  ( r === undefined ) { return; }
+                steps.push({ mv, k: r.s });
+                i = r.i;
+                mv = this.#UNDEFINED;
+                continue;
+            }
+            // Bracket accessor syntax
+            if ( mv === this.#CHILDREN ) { return; }
+            if ( query.startsWith('[?', i) ) {
+                const not = query.charCodeAt(i+2) === 0x21 /* ! */ ? 1 : 0;
+                const j = i + 2 + not;
+                const r = this.#compile(query, j);
+                if ( r === undefined ) { return; }
+                if ( query.startsWith(']', r.i) === false ) { return; }
+                if ( not ) { r.steps.at(-1).not = true; }
+                steps.push({ mv: mv || this.#CHILDREN, steps: r.steps });
+                i = r.i + 1;
+                mv = this.#UNDEFINED;
+                continue;
+            }
+            if ( query.startsWith('[*]', i) ) {
+                mv ||= this.#CHILDREN;
+                steps.push({ mv, k: '*' });
+                i += 3;
+                mv = this.#UNDEFINED;
+                continue;
+            }
+            const r = this.#consumeIdentifier(query, i+1);
+            if ( r === undefined ) { return; }
+            mv ||= this.#CHILDREN;
+            steps.push({ mv, k: r.s });
+            i = r.i + 1;
+            mv = this.#UNDEFINED;
+        }
+        if ( steps.length === 0 ) { return; }
+        if ( mv !== this.#UNDEFINED ) { return; }
+        return { steps, i };
+    }
+    #evaluate(steps, pathin) {
+        let resultset = [];
+        if ( Array.isArray(steps) === false ) { return resultset; }
+        for ( const step of steps ) {
+            switch ( step.mv ) {
+            case this.#ROOT:
+                resultset = [ [ '$' ] ];
+                break;
+            case this.#CURRENT:
+                if ( step.op ) {
+                    const { obj, key } = this.#resolvePath(pathin);
+                    if ( obj === undefined ) { return []; }
+                    const outcome = this.#evaluateExpr(step, obj, key);
+                    if ( outcome !== true ) { break; }
+                }
+                resultset = [ pathin ];
+                break;
+            case this.#CHILDREN:
+            case this.#DESCENDANTS: {
+                if ( resultset.length === 0 ) { break; }
+                resultset = this.#getMatches(resultset, step);
+                break;
+            }
+            case this.#QUANTIFIER: {
+                const { length } = resultset;
+                if ( length < step.min || length > step.max ) { return []; }
+                resultset = [];
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        return resultset;
+    }
+    #getMatches(listin, step) {
+        const listout = [];
+        for ( const pathin of listin ) {
+            const { value: owner } = this.#resolvePath(pathin);
+            if ( owner === undefined ) { continue; }
+            if ( step.steps ) {
+                this.#getMatchesFromExpr(pathin, step, owner, listout);
+                continue;
+            }
+            const iter = this.#expandKey(owner, step.k);
+            if ( iter ) {
+                for ( const k of iter ) {
+                    const outcome = this.#evaluateExpr(step, owner, k);
+                    if ( outcome !== true ) { continue; }
+                    listout.push([ ...pathin, k ]);
+                }
+            }
+            if ( step.mv !== this.#DESCENDANTS ) { continue; }
+            for ( const { obj, key, path } of this.#getDescendants(owner, true) ) {
+                const iter = this.#expandKey(obj[key], step.k);
+                if ( iter === undefined ) { continue; }
+                for ( const k of iter ) {
+                    const outcome = this.#evaluateExpr(step, obj[key], k);
+                    if ( outcome !== true ) { continue; }
+                    listout.push([ ...pathin, ...path, k ]);
+                }
+            }
+        }
+        return listout;
+    }
+    #expandKey(owner, k) {
+        if ( typeof owner !== 'object' || owner === null ) { return; }
+        if ( Array.isArray(k) ) {
+            const out = [];
+            for ( const a of k ) {
+                const iter = this.#expandKey(owner, a);
+                if ( iter === undefined ) { continue; }
+                out.push(...iter);
+            }
+            return out;
+        }
+        if ( typeof k === 'number' ) {
+            if ( Array.isArray(owner) === false ) { return; }
+            return [ k >= 0 ? k : owner.length + k ];
+        }
+        if ( k === '*' ) {
+            if ( Array.isArray(owner) ) { return owner.keys(); }
+            return JSONPath.keys(owner);
+        }
+        if ( k instanceof JSONPath.Regex ) {
+            const out = [];
+            for ( const key of JSONPath.keys(owner) ) {
+                if ( k.test(key) === false ) { continue; }
+                out.push(key);
+            }
+            return out;
+        }
+        return [ k ];
+    }
+    #getMatchesFromExpr(pathin, step, owner, out) {
+        const recursive = step.mv === this.#DESCENDANTS;
+        const v2 = this.#compiled.v2 || recursive || Array.isArray(owner);
+        for ( const { path } of this.#getDescendants(owner, recursive) ) {
+            const q = v2 ? [ ...pathin, ...path ] : pathin;
+            const r = this.#evaluate(step.steps, q);
+            if ( Boolean(r?.length) === false ) { continue; }
+            out.push(q);
+            if ( v2 === false ) { break; }
+        }
+    }
+    #getDescendants(v, recursive) {
+        const iterator = {
+            next() {
+                const n = this.stack.length;
+                if ( n === 0 ) {
+                    this.value = undefined;
+                    this.done = true;
+                    return this;
+                }
+                const details = this.stack[n-1];
+                const entry = details.keys.next();
+                if ( entry.done ) {
+                    this.stack.pop();
+                    this.path.pop();
+                    return this.next();
+                }
+                this.path[n-1] = entry.value;
+                this.value = {
+                    obj: details.obj,
+                    key: entry.value,
+                    path: this.path.slice(),
+                };
+                const v = this.value.obj[this.value.key];
+                if ( recursive && typeof v === 'object' && v !== null && this.seen.has(v) === false ) {
+                    if ( Array.isArray(v) ) {
+                        this.stack.push({ obj: v, keys: v.keys() });
+                    } else {
+                        this.stack.push({ obj: v, keys: JSONPath.keys(v).values() });
+                    }
+                    this.seen.add(v);
+                }
+                return this;
+            },
+            path: [],
+            value: undefined,
+            done: false,
+            stack: [],
+            seen: new WeakSet(),
+            [Symbol.iterator]() { return this; },
+        };
+        if ( Array.isArray(v) ) {
+            iterator.stack.push({ obj: v, keys: v.keys() });
+        } else if ( typeof v === 'object' && v !== null ) {
+            iterator.stack.push({ obj: v, keys: JSONPath.keys(v).values() });
+        }
+        return iterator;
+    }
+    #consumeIdentifier(query, i) {
+        const keys = [];
+        let needIdentifier = true;
+        while ( i < query.length ) {
+            const c0 = query.charCodeAt(i);
+            if ( c0 === 0x5D /* ] */ ) { break; }
+            if ( c0 === 0x20 /* SPACE */ ) {
+                i += 1;
+                continue;
+            }
+            if ( c0 === 0x2C /* , */ ) {
+                if ( needIdentifier ) { return; }
+                i += 1;
+                needIdentifier = true;
+                continue;
+            }
+            if ( c0 === 0x22 /* " */ || c0 === 0x27 /* ' */ ) {
+                const r = this.#untilChar(query, c0, i+1);
+                if ( r === undefined ) { return; }
+                keys.push(r.s);
+                i = r.i;
+                needIdentifier = false;
+                continue;
+            }
+            if ( c0 === 0x2D /* - */ || c0 >= 0x30 && c0 <= 0x39 ) {
+                const match = this.#reIndice.exec(query.slice(i));
+                if ( match === null ) { return; }
+                const indice = parseInt(query.slice(i), 10);
+                keys.push(indice);
+                i += match[0].length;
+                needIdentifier = false;
+                continue;
+            }
+            if ( this.v2 ) { return; }
+            const r = this.#consumeUnquotedIdentifier(query, i);
+            if ( r === undefined ) { return; }
+            keys.push(r.s);
+            i = r.i;
+        }
+        if ( needIdentifier ) { return; }
+        return { s: keys.length === 1 ? keys[0] : keys, i };
+    }
+    #consumeUnquotedIdentifier(query, i) {
+        if ( query.charCodeAt(i) === 0x2F /* / */ ) {
+            const r = this.#untilChar(query, 0x2F, i+1);
+            if ( r === undefined ) { return; }
+            let re;
+            try { re = new JSONPath.Regex(r.s); } catch { return; }
+            return { s: re, i: r.i };
+        }
+        const match = this.#reUnquotedIdentifier.exec(query.slice(i));
+        if ( match === null ) { return; }
+        return { s: match[0], i: i + match[0].length };
+    }
+    #untilChar(query, targetCharCode, i) {
+        const len = query.length;
+        const parts = [];
+        let beg = i, end = i;
+        for (;;) {
+            if ( end === len ) { return; }
+            const c = query.charCodeAt(end);
+            if ( c === targetCharCode ) {
+                parts.push(query.slice(beg, end));
+                end += 1;
+                break;
+            }
+            if ( c === 0x5C /* \ */ && (end+1) < len ) {
+                const d = query.charCodeAt(end+1);
+                if ( d === targetCharCode ) {
+                    parts.push(query.slice(beg, end));
+                    end += 1;
+                    beg = end;
+                }
+            }
+            end += 1;
+        }
+        return { s: parts.join(''), i: end };
+    }
+    #compileExpr(query, step, i) {
+        if ( query.startsWith('=/', i) ) {
+            const r = this.#untilChar(query, 0x2F /* / */, i+2);
+            if ( r === undefined ) { return i; }
+            const match = /^[i]/.exec(query.slice(r.i));
+            try {
+                step.rval = new JSONPath.Regex(r.s, match && match[0] || undefined);
+            } catch { return; }
+            step.op = 're';
+            if ( match ) { r.i += match[0].length; }
+            return r.i;
+        }
+        const match = this.#reExpr.exec(query.slice(i));
+        if ( match === null ) { return; }
+        const op = match[1], rval = match[2];
+        if ( rval.charCodeAt(0) === 0x27 /* ' */ ) {
+            const r = this.#untilChar(rval, 0x27, 1);
+            if ( r === undefined ) { return; }
+            step.rval = r.s;
+            step.op = op;
+        } else {
+            try {
+                step.rval = JSON.parse(rval);
+                step.op = op;
+            } catch { return; }
+        }
+        return i + match[0].length - 1;
+    }
+    #resolvePath(path) {
+        if ( path.length === 0 ) { return { value: this.#root }; }
+        const key = path.at(-1);
+        let obj = this.#root
+        for ( let i = 0, n = path.length-1; i < n; i++ ) {
+            obj = obj[path[i]];
+            if ( obj instanceof Object === false ) { return {}; }
+        }
+        return { obj, key, value: obj[key] };
+    }
+    #evaluateExpr(step, owner, k) {
+        if ( owner === undefined || owner === null ) { return; }
+        const hasOwn = owner[k] !== undefined || JSONPath.hasOwn(owner, k);
+        if ( step.op !== undefined && hasOwn === false ) { return; }
+        const target = step.not !== true;
+        const v = owner[k];
+        switch ( step.op ) {
+        case '==': return (v === step.rval) === target;
+        case '!=': return (v !== step.rval) === target;
+        case  '<': return (v < step.rval) === target;
+        case '<=': return (v <= step.rval) === target;
+        case  '>': return (v > step.rval) === target;
+        case '>=': return (v >= step.rval) === target;
+        case '^=': return `${v}`.startsWith(step.rval) === target;
+        case '$=': return `${v}`.endsWith(step.rval) === target;
+        case '*=': return `${v}`.includes(step.rval) === target;
+        case 're': return step.rval.test(`${v}`);
+        default: break;
+        }
+        return hasOwn === target;
+    }
+    #modifyVal(obj, key) {
+        let { modify, rval } = this.#compiled;
+        if ( typeof rval === 'string' ) {
+            rval = rval.replace('${now}', `${Date.now()}`);
+        }
+        switch ( modify ) {
+        case undefined:
+            obj[key] = rval;
+            break;
+        case '+': {
+            if ( rval instanceof Object === false ) { return; }
+            const lval = obj[key];
+            if ( lval instanceof Object === false ) { return; }
+            if ( Array.isArray(lval) ) {
+                if ( Array.isArray(rval) ) {
+                    lval.push(...rval); break;
+                }
+                lval.push(rval); break;
+            }
+            for ( const [ k, v ] of JSONPath.entries(rval) ) {
+                lval[k] = v;
+            }
+            break;
+        }
+        case 'call': {
+            const entries = rval.slice();
+            if ( entries.length < 2 ) { break; }
+            entries.forEach((a, i, aa) => {
+                if ( a === '${obj}' ) { aa[i] = obj; }
+                else if ( a === '${key}' ) { aa[i] = key; }
+                else if ( a === '${val}' ) { aa[i] = obj[key]; }
+            });
+            const instance = entries[0] ?? self;
+            instance[entries[1]](...entries.slice(2));
+            break;
+        }
+        case 'repl': {
+            const lval = obj[key];
+            if ( typeof lval !== 'string' ) { return; }
+            if ( this.#compiled.re === undefined ) {
+                this.#compiled.re = null;
+                try {
+                    this.#compiled.re = rval.regex !== undefined
+                        ? new JSONPath.Regex(rval.regex, rval.flags)
+                        : new JSONPath.Regex(rval.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+                } catch { }
+            }
+            if ( this.#compiled.re === null ) { return; }
+            obj[key] = lval.replace(this.#compiled.re, rval.replacement);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+class RangeParser {
+    constructor(s) {
+        this.not = s.charAt(0) === '!';
+        if ( this.not ) { s = s.slice(1); }
+        if ( s === '' ) { return; }
+        const pos = s.indexOf('-');
+        if ( pos !== 0 ) {
+            this.min = this.max = parseInt(s, 10) || 0;
+        }
+        if ( pos !== -1 ) {
+            this.max = parseInt(s.slice(pos + 1), 10) || Number.MAX_SAFE_INTEGER;
+        }
+    }
+    unbound() {
+        return this.min === undefined && this.max === undefined;
+    }
+    test(v) {
+        const n = Math.min(Math.max(Number(v) || 0, 0), Number.MAX_SAFE_INTEGER);
+        if ( this.min === this.max ) {
+            return (this.min === undefined || n === this.min) !== this.not;
+        }
+        if ( this.min === undefined ) {
+            return (n <= this.max) !== this.not;
+        }
+        if ( this.max === undefined ) {
+            return (n >= this.min) !== this.not;
+        }
+        return (n >= this.min && n <= this.max) !== this.not;
+    }
+}
+
+function abortCurrentScript(...args) {
+    runAtHtmlElementFn(( ) => {
+        abortCurrentScriptFn(...args);
+    });
+}
+
+function abortCurrentScriptFn(
+    target = '',
+    needle = '',
+    context = ''
+) {
+    if ( typeof target !== 'string' ) { return; }
+    if ( target === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('abort-current-script', target, needle, context);
+    const reNeedle = safe.patternToRegex(needle);
+    const reContext = safe.patternToRegex(context);
+    const thisScript = document.currentScript;
+    const exceptionToken = getExceptionTokenFn();
+    const scriptTexts = new WeakMap();
+    const textContentGetter = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get;
+    const getScriptText = elem => {
+        let text = textContentGetter.call(elem);
+        if ( text.trim() !== '' ) { return text; }
+        if ( scriptTexts.has(elem) ) { return scriptTexts.get(elem); }
+        const [ , mime, content ] = /^data:([^,]*),(.+)$/.exec(elem.src.trim()) ||
+            [ '', '', '' ];
+        try {
+            switch ( true ) {
+            case mime.endsWith(';base64'):
+                text = self.atob(content);
+                break;
+            default:
+                text = self.decodeURIComponent(content);
+                break;
+            }
+        } catch {
+        }
+        scriptTexts.set(elem, text);
+        return text;
+    };
+    const validate = ( ) => {
+        const e = document.currentScript;
+        if ( e instanceof HTMLScriptElement === false ) { return; }
+        if ( e === thisScript ) { return; }
+        if ( context !== '' && reContext.test(e.src) === false ) { return; }
+        if ( safe.logLevel > 1 && context !== '' ) {
+            safe.uboLog(logPrefix, `Matched src\n${e.src}`);
+        }
+        const scriptText = getScriptText(e);
+        if ( reNeedle.test(scriptText) === false ) { return; }
+        if ( safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, `Matched text\n${scriptText}`);
+        }
+        safe.uboLog(logPrefix, 'Aborted');
+        throw new ReferenceError(exceptionToken);
+    };
+    let currentValue = trapPropertyFn(target, {
+        get: function() {
+            validate();
+            return currentValue;
+        },
+        set: function(a) {
+            validate();
+            currentValue = a;
+        }
+    }, { canThrow: true });
+}
+
+function abortOnPropertyRead(
+    chain = ''
+) {
+    if ( typeof chain !== 'string' ) { return; }
+    if ( chain === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('abort-on-property-read', chain);
+    const exceptionToken = getExceptionTokenFn();
+    const abort = function() {
+        safe.uboLog(logPrefix, 'Aborted');
+        throw new ReferenceError(exceptionToken);
+    };
+    const makeProxy = function(owner, chain) {
+        const pos = chain.indexOf('.');
+        if ( pos === -1 ) {
+            const desc = Object.getOwnPropertyDescriptor(owner, chain);
+            if ( !desc || desc.get !== abort ) {
+                Object.defineProperty(owner, chain, {
+                    get: abort,
+                    set: function(){}
+                });
+            }
+            return;
+        }
+        const prop = chain.slice(0, pos);
+        let v = owner[prop];
+        chain = chain.slice(pos + 1);
+        if ( v ) {
+            makeProxy(v, chain);
+            return;
+        }
+        const desc = Object.getOwnPropertyDescriptor(owner, prop);
+        if ( desc && desc.set !== undefined ) { return; }
+        Object.defineProperty(owner, prop, {
+            get: function() { return v; },
+            set: function(a) {
+                v = a;
+                if ( a instanceof Object ) {
+                    makeProxy(a, chain);
+                }
+            }
+        });
+    };
+    const owner = window;
+    makeProxy(owner, chain);
+}
+
+function abortOnPropertyWrite(
+    prop = ''
+) {
+    if ( typeof prop !== 'string' ) { return; }
+    if ( prop === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('abort-on-property-write', prop);
+    const exceptionToken = getExceptionTokenFn();
+    let owner = window;
+    for (;;) {
+        const pos = prop.indexOf('.');
+        if ( pos === -1 ) { break; }
+        owner = owner[prop.slice(0, pos)];
+        if ( owner instanceof Object === false ) { return; }
+        prop = prop.slice(pos + 1);
+    }
+    delete owner[prop];
+    Object.defineProperty(owner, prop, {
+        set: function() {
+            safe.uboLog(logPrefix, 'Aborted');
+            throw new ReferenceError(exceptionToken);
+        }
+    });
+}
+
+function abortOnStackTrace(
+    chain = '',
+    needle = '',
+    ...varargs
+) {
+    if ( typeof chain !== 'string' ) { return; }
+    const safe = safeSelf();
+    const needleDetails = safe.initPattern(needle, { canNegate: true });
+    const extraArgs = safe.parseVarargs(varargs);
+    if ( needle === '' ) { extraArgs.log = 'all'; }
+    const makeProxy = function(owner, chain) {
+        const pos = chain.indexOf('.');
+        if ( pos === -1 ) {
+            let v = owner[chain];
+            Object.defineProperty(owner, chain, {
+                get: function() {
+                    const log = safe.logLevel > 1 ? 'all' : 'match';
+                    if ( matchesStackTraceFn(needleDetails, log) ) {
+                        throw new ReferenceError(getExceptionTokenFn());
+                    }
+                    return v;
+                },
+                set: function(a) {
+                    const log = safe.logLevel > 1 ? 'all' : 'match';
+                    if ( matchesStackTraceFn(needleDetails, log) ) {
+                        throw new ReferenceError(getExceptionTokenFn());
+                    }
+                    v = a;
+                },
+            });
+            return;
+        }
+        const prop = chain.slice(0, pos);
+        let v = owner[prop];
+        chain = chain.slice(pos + 1);
+        if ( v ) {
+            makeProxy(v, chain);
+            return;
+        }
+        const desc = Object.getOwnPropertyDescriptor(owner, prop);
+        if ( desc && desc.set !== undefined ) { return; }
+        Object.defineProperty(owner, prop, {
+            get: function() { return v; },
+            set: function(a) {
+                v = a;
+                if ( a instanceof Object ) {
+                    makeProxy(a, chain);
+                }
+            }
+        });
+    };
+    const owner = window;
+    makeProxy(owner, chain);
+}
+
+function adjustSetInterval(
+    needleArg = '',
+    delayArg = '',
+    boostArg = ''
+) {
+    if ( typeof needleArg !== 'string' ) { return; }
+    const safe = safeSelf();
+    const reNeedle = safe.patternToRegex(needleArg);
+    let delay = delayArg !== '*' ? parseInt(delayArg, 10) : -1;
+    if ( isNaN(delay) || isFinite(delay) === false ) { delay = 1000; }
+    let boost = parseFloat(boostArg);
+    boost = isNaN(boost) === false && isFinite(boost)
+        ? Math.min(Math.max(boost, 0.001), 50)
+        : 0.05;
+    self.setInterval = new Proxy(self.setInterval, {
+        apply: function(target, thisArg, args) {
+            const [ a, b ] = args;
+            if (
+                (delay === -1 || b === delay) &&
+                reNeedle.test(a.toString())
+            ) {
+                args[1] = b * boost;
+            }
+            return target.apply(thisArg, args);
+        }
+    });
+}
+
+function adjustSetTimeout(
+    needleArg = '',
+    delayArg = '',
+    boostArg = ''
+) {
+    if ( typeof needleArg !== 'string' ) { return; }
+    const safe = safeSelf();
+    const reNeedle = safe.patternToRegex(needleArg);
+    let delay = delayArg !== '*' ? parseInt(delayArg, 10) : -1;
+    if ( isNaN(delay) || isFinite(delay) === false ) { delay = 1000; }
+    let boost = parseFloat(boostArg);
+    boost = isNaN(boost) === false && isFinite(boost)
+        ? Math.min(Math.max(boost, 0.001), 50)
+        : 0.05;
+    self.setTimeout = new Proxy(self.setTimeout, {
+        apply: function(target, thisArg, args) {
+            const [ a, b ] = args;
+            if (
+                (delay === -1 || b === delay) &&
+                reNeedle.test(a.toString())
+            ) {
+                args[1] = b * boost;
+            }
+            return target.apply(thisArg, args);
+        }
+    });
+}
+
+function alertBuster() {
+    window.alert = new Proxy(window.alert, {
+        apply: function(a) {
+            console.info(a);
+        },
+        get(target, prop) {
+            if ( prop === 'toString' ) {
+                return target.toString.bind(target);
+            }
+            return Reflect.get(target, prop);
+        },
+    });
+}
+
+function collateFetchArgumentsFn(resource, options) {
+    const safe = safeSelf();
+    const props = [
+        'body', 'cache', 'credentials', 'duplex', 'headers',
+        'integrity', 'keepalive', 'method', 'mode', 'priority',
+        'redirect', 'referrer', 'referrerPolicy', 'url'
+    ];
+    const out = {};
+    if ( collateFetchArgumentsFn.collateKnownProps === undefined ) {
+        collateFetchArgumentsFn.collateKnownProps = (src, out) => {
+            for ( const prop of props ) {
+                if ( src[prop] === undefined ) { continue; }
+                out[prop] = src[prop];
+            }
+        };
+    }
+    if (
+        typeof resource !== 'object' ||
+        safe.Object_toString.call(resource) !== '[object Request]'
+    ) {
+        out.url = `${resource}`;
+    } else {
+        let clone;
+        try {
+            clone = safe.Request_clone.call(resource);
+        } catch {
+        }
+        collateFetchArgumentsFn.collateKnownProps(clone || resource, out);
+    }
+    if ( typeof options === 'object' && options !== null ) {
+        collateFetchArgumentsFn.collateKnownProps(options, out);
+    }
+    return out;
+}
+
+function disableNewtabLinks() {
+    document.addEventListener('click', ev => {
+        let target = ev.target;
+        while ( target !== null ) {
+            if ( target.localName === 'a' && target.hasAttribute('target') ) {
+                ev.stopPropagation();
+                ev.preventDefault();
+                break;
+            }
+            target = target.parentNode;
+        }
+    }, { capture: true });
+}
+
+function editInboundObjectFn(
+    trusted = false,
+    propChain = '',
+    argPosRaw = '',
+    jsonq = '',
+) {
+    if ( propChain === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}edit-inbound-object`,
+        propChain,
+        jsonq
+    );
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const argPos = parseInt(argPosRaw, 10);
+    if ( isNaN(argPos) ) { return; }
+    const getArgPos = args => {
+        if ( Array.isArray(args) === false ) { return; }
+        if ( argPos >= 0 ) {
+            if ( args.length <= argPos ) { return; }
+            return argPos;
+        }
+        if ( args.length < -argPos ) { return; }
+        return args.length + argPos;
+    };
+    const editObj = obj => {
+        let clone;
+        try {
+            clone = safe.structuredClone(obj);
+        } catch {
+        }
+        if ( typeof clone !== 'object' || clone === null ) { return; }
+        const objAfter = jsonp.apply(clone);
+        if ( objAfter === undefined ) { return; }
+        safe.uboLog(logPrefix, 'Edited');
+        if ( safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, `After edit:\n${safe.JSON_stringify(objAfter, null, 2)}`);
+        }
+        return objAfter;
+    };
+    proxyApplyFn(propChain, function(context) {
+        const i = getArgPos(context.callArgs);
+        if ( i !== undefined ) {
+            const objBefore = context.callArgs[i];
+            if ( typeof objBefore === 'object' ) {
+                const objAfter = editObj(objBefore);
+                if ( objAfter ) {
+                    context.callArgs[i] = objAfter;
+                }
+            }
+        }
+        return context.reflect();
+    });
+}
+
+function editObjectOnSetter(...args) {
+    editObjectOnSetterFn(false, ...args);
+}
+
+function editObjectOnSetterFn(
+    trusted = false,
+    propChain = '',
+    jsonq = '',
+) {
+    if ( propChain === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}edit-object-on-setter`,
+        propChain,
+        jsonq
+    );
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const editObj = objBefore => {
+        const objAfter = jsonp.apply(objBefore);
+        if ( objAfter === undefined ) { return; }
+        safe.uboLog(logPrefix, 'Edited');
+        if ( safe.logLevel <= 1 ) { return; }
+        safe.uboLog(logPrefix, `After edit:\n${safe.JSON_stringify(objAfter, null, 2)}`);
+    };
+    let currentValue = trapPropertyFn(propChain, {
+        get: function() {
+            return currentValue;
+        },
+        set: function(a) {
+            currentValue = a;
+            if ( currentValue instanceof Object ) {
+                editObj(currentValue);
+            }
+        }
+    });
+    if ( currentValue instanceof Object ) {
+        editObj(currentValue);
+    }
+}
+
+function evaldataPrune(
+    rawPrunePaths = '',
+    rawNeedlePaths = ''
+) {
+    proxyApplyFn('eval', function(context) {
+        const before = context.reflect();
+        if ( typeof before !== 'object' ) { return before; }
+        if ( before === null ) { return null; }
+        const after = objectPruneFn(before, rawPrunePaths, rawNeedlePaths);
+        return after || before;
+    });
+}
+
+function freezeElementProperty(
+    property = '',
+    selector = '',
+    pattern = ''
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('freeze-element-property', property, selector, pattern);
+    const matcher = safe.initPattern(pattern, { canNegate: true });
+    const owner = (( ) => {
+        if ( Object.hasOwn(HTMLScriptElement.prototype, property) ) {
+            return HTMLScriptElement.prototype;
+        }
+        if ( Object.hasOwn(HTMLElement.prototype, property) ) {
+            return HTMLElement.prototype;
+        }
+        if ( Object.hasOwn(Element.prototype, property) ) {
+            return Element.prototype;
+        }
+        if ( Object.hasOwn(Node.prototype, property) ) {
+            return Node.prototype;
+        }
+        return null;
+    })();
+    if ( owner === null ) { return; }
+    const current = safe.Object_getOwnPropertyDescriptor(owner, property);
+    if ( current === undefined ) { return; }
+    const shouldPreventSet = (elem, a) => {
+        if ( selector !== '' ) {
+            if ( typeof elem.matches !== 'function' ) { return false; }
+            if ( elem.matches(selector) === false ) { return false; }
+        }
+        return safe.testPattern(matcher, `${a}`);
+    };
+    Object.defineProperty(owner, property, {
+        get: function() {
+            return current.get
+                ? current.get.call(this)
+                : current.value;
+        },
+        set: function(a) {
+            if ( shouldPreventSet(this, a) ) {
+                safe.uboLog(logPrefix, 'Assignment prevented');
+            } else if ( current.set ) {
+                current.set.call(this, a);
+            }
+            if ( safe.logLevel > 1 ) {
+                safe.uboLog(logPrefix, `Assigned:\n${a}`);
+            }
+            current.value = a;
+        },
+    });
+}
+
+function generateContentFn(trusted, directive) {
+    const safe = safeSelf();
+    const randomize = len => {
+        const chunks = [];
+        let textSize = 0;
+        do {
+            const s = safe.Math_random().toString(36).slice(2);
+            chunks.push(s);
+            textSize += s.length;
+        }
+        while ( textSize < len );
+        return chunks.join(' ').slice(0, len);
+    };
+    if ( directive === 'true' ) {
+        return randomize(10);
+    }
+    if ( directive === 'emptyObj' ) {
+        return '{}';
+    }
+    if ( directive === 'emptyArr' ) {
+        return '[]';
+    }
+    if ( directive === 'emptyStr' ) {
+        return '';
+    }
+    if ( directive.startsWith('length:') ) {
+        const match = /^length:(\d+)(?:-(\d+))?$/.exec(directive);
+        if ( match === null ) { return ''; }
+        const min = parseInt(match[1], 10);
+        const extent = safe.Math_max(parseInt(match[2], 10) || 0, min) - min;
+        const len = safe.Math_min(min + extent * safe.Math_random(), 500000);
+        return randomize(len | 0);
+    }
+    if ( directive.startsWith('war:') ) {
+        // TODO: resources should be fetched by messaging ISOLATED world
+        return '';
+    }
+    if ( directive.startsWith('join:') ) {
+        const parts = directive.slice(7)
+                .split(directive.slice(5, 7))
+                .map(a => generateContentFn(trusted, a));
+        return parts.some(a => a instanceof Promise)
+            ? Promise.all(parts).then(parts => parts.join(''))
+            : parts.join('');
+    }
+    if ( trusted ) {
+        return directive;
+    }
+    return '';
+}
+
+function getExceptionTokenFn() {
+    const token = getRandomTokenFn();
+    const oe = self.onerror;
+    self.onerror = function(msg, ...args) {
+        if ( typeof msg === 'string' && msg.includes(token) ) { return true; }
+        if ( oe instanceof Function ) {
+            return oe.call(this, msg, ...args);
+        }
+    }.bind();
+    return token;
+}
+
+function getRandomTokenFn() {
+    const safe = safeSelf();
+    return safe.String_fromCharCode(Date.now() % 26 + 97) +
+        safe.Math_floor(safe.Math_random() * 982451653 + 982451653).toString(36);
+}
+
+function jsonEdit(jsonq = '', ...varargs) {
+    jsonEditFn(false, jsonq, ...varargs);
+}
+
+function jsonEditFetchRequest(jsonq = '', ...args) {
+    jsonEditFetchRequestFn(false, jsonq, ...args);
+}
+
+function jsonEditFetchRequestFn(trusted, jsonq = '', ...varargs) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}json-edit-fetch-request`,
+        jsonq
+    );
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(extraArgs.propsToMatch, 'url');
+    const filterBody = body => {
+        if ( typeof body !== 'string' ) { return; }
+        let data;
+        try { data = safe.JSON_parse(body); }
+        catch { }
+        if ( data instanceof Object === false ) { return; }
+        const objAfter = jsonp.apply(data);
+        if ( objAfter === undefined ) { return; }
+        return safe.JSON_stringify(objAfter);
+    }
+    const proxyHandler = context => {
+        const args = context.callArgs;
+        const [ resource, options ] = args;
+        const bodyBefore = options?.body;
+        if ( Boolean(bodyBefore) === false ) { return context.reflect(); }
+        const bodyAfter = filterBody(bodyBefore);
+        if ( bodyAfter === undefined || bodyAfter === bodyBefore ) {
+            return context.reflect();
+        }
+        if ( propNeedles.size !== 0 ) {
+            const props = collateFetchArgumentsFn(resource, options);
+            const matched = matchObjectPropertiesFn(propNeedles, props);
+            if ( matched === undefined ) { return context.reflect(); }
+            if ( safe.logLevel > 1 ) {
+                safe.uboLog(logPrefix, `Matched "propsToMatch":\n\t${matched.join('\n\t')}`);
+            }
+        }
+        safe.uboLog(logPrefix, 'Edited');
+        if ( safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, `After edit:\n${bodyAfter}`);
+        }
+        options.body = bodyAfter;
+        return context.reflect();
+    };
+    proxyApplyFn('fetch', proxyHandler);
+    proxyApplyFn('Request', proxyHandler);
+}
+
+function jsonEditFetchResponse(jsonq = '', ...args) {
+    jsonEditFetchResponseFn(false, jsonq, ...args);
+}
+
+function jsonEditFetchResponseFn(trusted, jsonq = '', ...varargs) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}json-edit-fetch-response`,
+        jsonq
+    );
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(extraArgs.propsToMatch, 'url');
+    proxyApplyFn('fetch', function(context) {
+        const args = context.callArgs;
+        const fetchPromise = context.reflect();
+        if ( propNeedles.size !== 0 ) {
+            const props = collateFetchArgumentsFn(...args);
+            const matched = matchObjectPropertiesFn(propNeedles, props);
+            if ( matched === undefined ) { return fetchPromise; }
+            if ( safe.logLevel > 1 ) {
+                safe.uboLog(logPrefix, `Matched "propsToMatch":\n\t${matched.join('\n\t')}`);
+            }
+        }
+        return fetchPromise.then(responseBefore => {
+            const response = responseBefore.clone();
+            return response.json().then(obj => {
+                if ( typeof obj !== 'object' ) { return responseBefore; }
+                const objAfter = jsonp.apply(obj);
+                if ( objAfter === undefined ) { return responseBefore; }
+                safe.uboLog(logPrefix, 'Edited');
+                const responseAfter = Response.json(objAfter, {
+                    status: responseBefore.status,
+                    statusText: responseBefore.statusText,
+                    headers: responseBefore.headers,
+                });
+                Object.defineProperties(responseAfter, {
+                    ok: { value: responseBefore.ok },
+                    redirected: { value: responseBefore.redirected },
+                    type: { value: responseBefore.type },
+                    url: { value: responseBefore.url },
+                });
+                return responseAfter;
+            }).catch(reason => {
+                safe.uboErr(logPrefix, 'Error:', reason);
+                return responseBefore;
+            });
+        }).catch(reason => {
+            safe.uboErr(logPrefix, 'Error:', reason);
+            return fetchPromise;
+        });
+    });
+}
+
+function jsonEditFn(trusted = false, jsonq = '', ...varargs) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}json-edit`,
+        jsonq,
+        ...varargs
+    );
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const extraArgs = safe.parseVarargs(varargs);
+    const pattern = extraArgs.matches && safe.initPattern(extraArgs.matches);
+    proxyApplyFn('JSON.parse', function(context) {
+        const json = context.callArgs[0];
+        const obj = context.reflect();
+        if ( pattern && typeof json === 'string' ) {
+            if ( safe.testPattern(pattern, json) === false ) { return obj; }
+        }
+        const objAfter = jsonp.apply(obj);
+        if ( objAfter === undefined ) { return obj; }
+        safe.uboLog(logPrefix, 'Edited');
+        if ( safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, `After edit:\n${safe.JSON_stringify(objAfter, null, 2)}`);
+        }
+        return objAfter;
+    });
+}
+
+function jsonEditXhrResponse(jsonq = '', ...args) {
+    jsonEditXhrResponseFn(false, jsonq, ...args);
+}
+
+function jsonEditXhrResponseFn(trusted, jsonq = '', ...varargs) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}json-edit-xhr-response`,
+        jsonq
+    );
+    const xhrInstances = new WeakMap();
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(extraArgs.propsToMatch, 'url');
+    self.XMLHttpRequest = class extends self.XMLHttpRequest {
+        open(method, url, ...args) {
+            const xhrDetails = { method, url };
+            const matched = propNeedles.size === 0 ||
+                matchObjectPropertiesFn(propNeedles, xhrDetails);
+            if ( matched ) {
+                if ( safe.logLevel > 1 && Array.isArray(matched) ) {
+                    safe.uboLog(logPrefix, `Matched "propsToMatch":\n\t${matched.join('\n\t')}`);
+                }
+                xhrInstances.set(this, xhrDetails);
+            }
+            return super.open(method, url, ...args);
+        }
+        get response() {
+            const innerResponse = super.response;
+            const xhrDetails = xhrInstances.get(this);
+            if ( xhrDetails === undefined ) { return innerResponse; }
+            const responseLength = typeof innerResponse === 'string'
+                ? innerResponse.length
+                : undefined;
+            if ( xhrDetails.lastResponseLength !== responseLength ) {
+                xhrDetails.response = undefined;
+                xhrDetails.lastResponseLength = responseLength;
+            }
+            if ( xhrDetails.response !== undefined ) {
+                return xhrDetails.response;
+            }
+            let obj;
+            if ( typeof innerResponse === 'object' ) {
+                obj = innerResponse;
+            } else if ( typeof innerResponse === 'string' ) {
+                try { obj = safe.JSON_parse(innerResponse); } catch { }
+            }
+            if ( typeof obj !== 'object' || obj === null ) {
+                return (xhrDetails.response = innerResponse);
+            }
+            const objAfter = jsonp.apply(obj);
+            if ( objAfter === undefined ) {
+                return (xhrDetails.response = innerResponse);
+            }
+            safe.uboLog(logPrefix, 'Edited');
+            const outerResponse = typeof innerResponse === 'string'
+                ? JSONPath.toJSON(objAfter, safe.JSON_stringify)
+                : objAfter;
+            return (xhrDetails.response = outerResponse);
+        }
+        get responseText() {
+            const response = this.response;
+            return typeof response !== 'string'
+                ? super.responseText
+                : response;
+        }
+    };
+}
+
+function jsonlEditFetchResponse(jsonq = '', ...args) {
+    jsonlEditFetchResponseFn(false, jsonq, ...args);
+}
+
+function jsonlEditFetchResponseFn(trusted, jsonq = '', ...varargs) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}jsonl-edit-fetch-response`,
+        jsonq
+    );
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(extraArgs.propsToMatch, 'url');
+    const jsonExtract = extraArgs.jsonExtract
+        ? new RegExp(extraArgs.jsonExtract)
+        : /^(.*)$/;
+    const logall = jsonq === '';
+    proxyApplyFn('fetch', function(context) {
+        const args = context.callArgs;
+        const fetchPromise = context.reflect();
+        if ( propNeedles.size !== 0 ) {
+            const props = collateFetchArgumentsFn(...args);
+            const matched = matchObjectPropertiesFn(propNeedles, props);
+            if ( matched === undefined ) { return fetchPromise; }
+            if ( safe.logLevel > 1 ) {
+                safe.uboLog(logPrefix, `Matched "propsToMatch":\n\t${matched.join('\n\t')}`);
+            }
+        }
+        return fetchPromise.then(responseBefore => {
+            const response = responseBefore.clone();
+            return response.text().then(textBefore => {
+                if ( typeof textBefore !== 'string' ) { return textBefore; }
+                if ( logall ) {
+                    safe.uboLog(logPrefix, textBefore);
+                    return responseBefore;
+                }
+                const textAfter = jsonlEditFn(jsonp, textBefore, jsonExtract);
+                if ( textAfter === textBefore ) { return responseBefore; }
+                safe.uboLog(logPrefix, 'Pruned');
+                const responseAfter = new Response(textAfter, {
+                    status: responseBefore.status,
+                    statusText: responseBefore.statusText,
+                    headers: responseBefore.headers,
+                });
+                Object.defineProperties(responseAfter, {
+                    ok: { value: responseBefore.ok },
+                    redirected: { value: responseBefore.redirected },
+                    type: { value: responseBefore.type },
+                    url: { value: responseBefore.url },
+                });
+                return responseAfter;
+            }).catch(reason => {
+                safe.uboErr(logPrefix, 'Error:', reason);
+                return responseBefore;
+            });
+        }).catch(reason => {
+            safe.uboErr(logPrefix, 'Error:', reason);
+            return fetchPromise;
+        });
+    });
+}
+
+function jsonlEditFn(jsonp, text = '', jsonExtract) {
+    const safe = safeSelf();
+    const lineSeparator = /\r?\n/.exec(text)?.[0] || '\n';
+    const linesBefore = text.split('\n');
+    const linesAfter = [];
+    for ( const lineBefore of linesBefore ) {
+        const match = jsonExtract.exec(lineBefore);
+        if ( match === null ) {
+            linesAfter.push(lineBefore);
+            continue;
+        }
+        const jsonBefore = match[1];
+        let obj;
+        try { obj = safe.JSON_parse(jsonBefore); } catch { }
+        if ( typeof obj !== 'object' || obj === null ) {
+            linesAfter.push(lineBefore);
+            continue;
+        }
+        const objAfter = jsonp.apply(obj);
+        if ( objAfter === undefined ) {
+            linesAfter.push(lineBefore);
+            continue;
+        }
+        const jsonAfter = safe.JSON_stringify(objAfter);
+        const lineAfter = [
+            lineBefore.slice(0, match.index),
+            jsonAfter,
+            lineBefore.slice(match.index + jsonBefore.length),
+        ].join('');
+        linesAfter.push(lineAfter);
+    }
+    return linesAfter.join(lineSeparator);
+}
+
+function jsonlEditXhrResponse(jsonq = '', ...args) {
+    jsonlEditXhrResponseFn(false, jsonq, ...args);
+}
+
+function jsonlEditXhrResponseFn(trusted, jsonq = '', ...varargs) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix(
+        `${trusted ? 'trusted-' : ''}jsonl-edit-xhr-response`,
+        jsonq
+    );
+    const xhrInstances = new WeakMap();
+    const jsonp = JSONPath.create(jsonq);
+    if ( jsonp.valid === false || jsonp.value !== undefined && trusted !== true ) {
+        return safe.uboLog(logPrefix, 'Bad JSONPath query');
+    }
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(extraArgs.propsToMatch, 'url');
+    const jsonExtract = extraArgs.jsonExtract
+        ? new RegExp(extraArgs.jsonExtract)
+        : /^(.*)$/;
+    self.XMLHttpRequest = class extends self.XMLHttpRequest {
+        open(method, url, ...args) {
+            const xhrDetails = { method, url };
+            const matched = propNeedles.size === 0 ||
+                matchObjectPropertiesFn(propNeedles, xhrDetails);
+            if ( matched ) {
+                if ( safe.logLevel > 1 && Array.isArray(matched) ) {
+                    safe.uboLog(logPrefix, `Matched "propsToMatch":\n\t${matched.join('\n\t')}`);
+                }
+                xhrInstances.set(this, xhrDetails);
+            }
+            return super.open(method, url, ...args);
+        }
+        get response() {
+            const innerResponse = super.response;
+            const xhrDetails = xhrInstances.get(this);
+            if ( xhrDetails === undefined ) {
+                return innerResponse;
+            }
+            const responseLength = typeof innerResponse === 'string'
+                ? innerResponse.length
+                : undefined;
+            if ( xhrDetails.lastResponseLength !== responseLength ) {
+                xhrDetails.response = undefined;
+                xhrDetails.lastResponseLength = responseLength;
+            }
+            if ( xhrDetails.response !== undefined ) {
+                return xhrDetails.response;
+            }
+            if ( typeof innerResponse !== 'string' ) {
+                return (xhrDetails.response = innerResponse);
+            }
+            const outerResponse = jsonlEditFn(jsonp, innerResponse, jsonExtract);
+            if ( outerResponse !== innerResponse ) {
+                safe.uboLog(logPrefix, 'Pruned');
+            }
+            return (xhrDetails.response = outerResponse);
+        }
+        get responseText() {
+            const response = this.response;
+            return typeof response !== 'string'
+                ? super.responseText
+                : response;
+        }
+    };
+}
+
+function jsonPrune(
+    rawPrunePaths = '',
+    rawNeedlePaths = '',
+    stackNeedle = '',
+    ...varargs
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('json-prune', rawPrunePaths, rawNeedlePaths, stackNeedle);
+    const stackNeedleDetails = safe.initPattern(stackNeedle, { canNegate: true });
+    const extraArgs = safe.parseVarargs(varargs);
+    proxyApplyFn('JSON.parse', function(context) {
+        const objBefore = context.reflect();
+        if ( rawPrunePaths === '' ) {
+            safe.uboLog(logPrefix, safe.JSON_stringify(objBefore, null, 2));
+        }
+        const objAfter = objectPruneFn(
+            objBefore,
+            rawPrunePaths,
+            rawNeedlePaths,
+            stackNeedleDetails,
+            extraArgs
+        );
+        if ( objAfter === undefined ) { return objBefore; }
+        safe.uboLog(logPrefix, 'Pruned');
+        if ( safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, `After pruning:\n${safe.JSON_stringify(objAfter, null, 2)}`);
+        }
+        return objAfter;
+    });
+}
+
+function jsonPruneFetchResponse(
+    rawPrunePaths = '',
+    rawNeedlePaths = '',
+    ...varargs
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('json-prune-fetch-response', rawPrunePaths, rawNeedlePaths);
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(extraArgs.propsToMatch, 'url');
+    const stackNeedle = safe.initPattern(extraArgs.stackToMatch || '', { canNegate: true });
+    const logall = rawPrunePaths === '';
+    const applyHandler = function(target, thisArg, args) {
+        const fetchPromise = Reflect.apply(target, thisArg, args);
+        if ( propNeedles.size !== 0 ) {
+            const props = collateFetchArgumentsFn(...args);
+            const matched = matchObjectPropertiesFn(propNeedles, props);
+            if ( matched === undefined ) { return fetchPromise; }
+            if ( safe.logLevel > 1 ) {
+                safe.uboLog(logPrefix, `Matched "propsToMatch":\n\t${matched.join('\n\t')}`);
+            }
+        }
+        return fetchPromise.then(responseBefore => {
+            const response = responseBefore.clone();
+            return response.json().then(objBefore => {
+                if ( typeof objBefore !== 'object' ) { return responseBefore; }
+                if ( logall ) {
+                    safe.uboLog(logPrefix, safe.JSON_stringify(objBefore, null, 2));
+                    return responseBefore;
+                }
+                const objAfter = objectPruneFn(
+                    objBefore,
+                    rawPrunePaths,
+                    rawNeedlePaths,
+                    stackNeedle,
+                    extraArgs
+                );
+                if ( typeof objAfter !== 'object' ) { return responseBefore; }
+                safe.uboLog(logPrefix, 'Pruned');
+                const responseAfter = Response.json(objAfter, {
+                    status: responseBefore.status,
+                    statusText: responseBefore.statusText,
+                    headers: responseBefore.headers,
+                });
+                Object.defineProperties(responseAfter, {
+                    ok: { value: responseBefore.ok },
+                    redirected: { value: responseBefore.redirected },
+                    type: { value: responseBefore.type },
+                    url: { value: responseBefore.url },
+                });
+                return responseAfter;
+            }).catch(reason => {
+                safe.uboErr(logPrefix, 'Error:', reason);
+                return responseBefore;
+            });
+        }).catch(reason => {
+            safe.uboErr(logPrefix, 'Error:', reason);
+            return fetchPromise;
+        });
+    };
+    self.fetch = new Proxy(self.fetch, {
+        apply: applyHandler
+    });
+}
+
+function jsonPruneXhrResponse(
+    rawPrunePaths = '',
+    rawNeedlePaths = '',
+    ...varargs
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('json-prune-xhr-response', rawPrunePaths, rawNeedlePaths);
+    const xhrInstances = new WeakMap();
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(extraArgs.propsToMatch, 'url');
+    const stackNeedle = safe.initPattern(extraArgs.stackToMatch || '', { canNegate: true });
+    self.XMLHttpRequest = class extends self.XMLHttpRequest {
+        open(method, url, ...args) {
+            const xhrDetails = { method, url };
+            let outcome = 'match';
+            if ( propNeedles.size !== 0 ) {
+                if ( matchObjectPropertiesFn(propNeedles, xhrDetails) === undefined ) {
+                    outcome = 'nomatch';
+                }
+            }
+            if ( outcome === 'match' ) {
+                if ( safe.logLevel > 1 ) {
+                    safe.uboLog(logPrefix, `Matched optional "propsToMatch", "${extraArgs.propsToMatch}"`);
+                }
+                xhrInstances.set(this, xhrDetails);
+            }
+            return super.open(method, url, ...args);
+        }
+        get response() {
+            const innerResponse = super.response;
+            const xhrDetails = xhrInstances.get(this);
+            if ( xhrDetails === undefined ) {
+                return innerResponse;
+            }
+            const responseLength = typeof innerResponse === 'string'
+                ? innerResponse.length
+                : undefined;
+            if ( xhrDetails.lastResponseLength !== responseLength ) {
+                xhrDetails.response = undefined;
+                xhrDetails.lastResponseLength = responseLength;
+            }
+            if ( xhrDetails.response !== undefined ) {
+                return xhrDetails.response;
+            }
+            let objBefore;
+            if ( typeof innerResponse === 'object' ) {
+                objBefore = innerResponse;
+            } else if ( typeof innerResponse === 'string' ) {
+                try {
+                    objBefore = safe.JSON_parse(innerResponse);
+                } catch {
+                }
+            }
+            if ( typeof objBefore !== 'object' ) {
+                return (xhrDetails.response = innerResponse);
+            }
+            const objAfter = objectPruneFn(
+                objBefore,
+                rawPrunePaths,
+                rawNeedlePaths,
+                stackNeedle,
+                extraArgs
+            );
+            let outerResponse;
+            if ( typeof objAfter === 'object' ) {
+                outerResponse = typeof innerResponse === 'string'
+                    ? safe.JSON_stringify(objAfter)
+                    : objAfter;
+                safe.uboLog(logPrefix, 'Pruned');
+            } else {
+                outerResponse = innerResponse;
+            }
+            return (xhrDetails.response = outerResponse);
+        }
+        get responseText() {
+            const response = this.response;
+            return typeof response !== 'string'
+                ? super.responseText
+                : response;
+        }
+    };
+}
+
+function m3uPrune(
+    m3uPattern = '',
+    urlPattern = ''
+) {
+    if ( typeof m3uPattern !== 'string' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('m3u-prune', m3uPattern, urlPattern);
+    const toLog = [];
+    const regexFromArg = arg => {
+        if ( arg === '' ) { return /^/; }
+        const match = /^\/(.+)\/([gms]*)$/.exec(arg);
+        if ( match !== null ) {
+            let flags = match[2] || '';
+            if ( flags.includes('m') ) { flags += 's'; }
+            return new RegExp(match[1], flags);
+        }
+        return new RegExp(
+            arg.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*?')
+        );
+    };
+    const reM3u = regexFromArg(m3uPattern);
+    const reUrl = regexFromArg(urlPattern);
+    const pruneSpliceoutBlock = (lines, i) => {
+        if ( lines[i].startsWith('#EXT-X-CUE:TYPE="SpliceOut"') === false ) {
+            return false;
+        }
+        toLog.push(`\t${lines[i]}`);
+        lines[i] = undefined; i += 1;
+        if ( lines[i].startsWith('#EXT-X-ASSET:CAID') ) {
+            toLog.push(`\t${lines[i]}`);
+            lines[i] = undefined; i += 1;
+        }
+        if ( lines[i].startsWith('#EXT-X-SCTE35:') ) {
+            toLog.push(`\t${lines[i]}`);
+            lines[i] = undefined; i += 1;
+        }
+        if ( lines[i].startsWith('#EXT-X-CUE-IN') ) {
+            toLog.push(`\t${lines[i]}`);
+            lines[i] = undefined; i += 1;
+        }
+        if ( lines[i].startsWith('#EXT-X-SCTE35:') ) {
+            toLog.push(`\t${lines[i]}`);
+            lines[i] = undefined; i += 1;
+        }
+        return true;
+    };
+    const pruneInfBlock = (lines, i) => {
+        if ( lines[i].startsWith('#EXTINF') === false ) { return false; }
+        if ( reM3u.test(lines[i+1]) === false ) { return false; }
+        toLog.push('Discarding', `\t${lines[i]}, \t${lines[i+1]}`);
+        lines[i] = lines[i+1] = undefined; i += 2;
+        if ( lines[i].startsWith('#EXT-X-DISCONTINUITY') ) {
+            toLog.push(`\t${lines[i]}`);
+            lines[i] = undefined; i += 1;
+        }
+        return true;
+    };
+    const pruner = text => {
+        if ( (/^\s*#EXTM3U/.test(text)) === false ) { return text; }
+        if ( m3uPattern === '' ) {
+            safe.uboLog(` Content:\n${text}`);
+            return text;
+        }
+        if ( reM3u.multiline ) {
+            reM3u.lastIndex = 0;
+            for (;;) {
+                const match = reM3u.exec(text);
+                if ( match === null ) { break; }
+                let discard = match[0];
+                let before = text.slice(0, match.index);
+                if (
+                    /^[\n\r]+/.test(discard) === false &&
+                    /[\n\r]+$/.test(before) === false
+                ) {
+                    const startOfLine = /[^\n\r]+$/.exec(before);
+                    if ( startOfLine !== null ) {
+                        before = before.slice(0, startOfLine.index);
+                        discard = startOfLine[0] + discard;
+                    }
+                }
+                let after = text.slice(match.index + match[0].length);
+                if (
+                    /[\n\r]+$/.test(discard) === false &&
+                    /^[\n\r]+/.test(after) === false
+                ) {
+                    const endOfLine = /^[^\n\r]+/.exec(after);
+                    if ( endOfLine !== null ) {
+                        after = after.slice(endOfLine.index);
+                        discard += discard + endOfLine[0];
+                    }
+                }
+                text = before.trim() + '\n' + after.trim();
+                reM3u.lastIndex = before.length + 1;
+                toLog.push('Discarding', ...safe.String_split.call(discard, /\n+/).map(s => `\t${s}`));
+                if ( reM3u.global === false ) { break; }
+            }
+            return text;
+        }
+        const lines = safe.String_split.call(text, /\n\r|\n|\r/);
+        for ( let i = 0; i < lines.length; i++ ) {
+            if ( lines[i] === undefined ) { continue; }
+            if ( pruneSpliceoutBlock(lines, i) ) { continue; }
+            if ( pruneInfBlock(lines, i) ) { continue; }
+        }
+        return lines.filter(l => l !== undefined).join('\n');
+    };
+    const urlFromArg = arg => {
+        if ( typeof arg === 'string' ) { return arg; }
+        if ( arg instanceof Request ) { return arg.url; }
+        return String(arg);
+    };
+    proxyApplyFn('fetch', async function fetch(context) {
+        const args = context.callArgs;
+        const fetchPromise = context.reflect();
+        if ( reUrl.test(urlFromArg(args[0])) === false ) { return fetchPromise; }
+        const responseBefore = await fetchPromise;
+        const responseClone = responseBefore.clone();
+        const textBefore = await responseClone.text();
+        const textAfter = pruner(textBefore);
+        if ( textAfter === textBefore ) { return responseBefore; }
+        const responseAfter = new Response(textAfter, {
+            status: responseBefore.status,
+            statusText: responseBefore.statusText,
+            headers: responseBefore.headers,
+        });
+        Object.defineProperties(responseAfter, {
+            url: { value: responseBefore.url },
+            type: { value: responseBefore.type },
+        });
+        if ( toLog.length !== 0 ) {
+            toLog.unshift(logPrefix);
+            safe.uboLog(toLog.join('\n'));
+        }
+        return responseAfter;
+    });
+    self.XMLHttpRequest.prototype.open = new Proxy(self.XMLHttpRequest.prototype.open, {
+        apply: async (target, thisArg, args) => {
+            if ( reUrl.test(urlFromArg(args[1])) === false ) {
+                return Reflect.apply(target, thisArg, args);
+            }
+            thisArg.addEventListener('readystatechange', function() {
+                if ( thisArg.readyState !== 4 ) { return; }
+                const type = thisArg.responseType;
+                if ( type !== '' && type !== 'text' ) { return; }
+                const textin = thisArg.responseText;
+                const textout = pruner(textin);
+                if ( textout === textin ) { return; }
+                Object.defineProperty(thisArg, 'response', { value: textout });
+                Object.defineProperty(thisArg, 'responseText', { value: textout });
+                if ( toLog.length !== 0 ) {
+                    toLog.unshift(logPrefix);
+                    safe.uboLog(toLog.join('\n'));
+                }
+            });
+            return Reflect.apply(target, thisArg, args);
+        }
+    });
+}
+
+function matchesStackTraceFn(
+    needleDetails,
+    logLevel = ''
+) {
+    const safe = safeSelf();
+    const exceptionToken = getExceptionTokenFn();
+    const error = new safe.Error(exceptionToken);
+    const docURL = new URL(self.location.href);
+    docURL.hash = '';
+    // Normalize stack trace
+    const reLine = /(.*?@)?(\S+)(:\d+):\d+\)?$/;
+    const lines = [];
+    for ( let line of safe.String_split.call(error.stack, /[\n\r]+/) ) {
+        if ( line.includes(exceptionToken) ) { continue; }
+        line = line.trim();
+        const match = safe.RegExp_exec.call(reLine, line);
+        if ( match === null ) { continue; }
+        let url = match[2];
+        if ( url.startsWith('(') ) { url = url.slice(1); }
+        if ( url === docURL.href ) {
+            url = 'inlineScript';
+        } else if ( url.startsWith('<anonymous>') ) {
+            url = 'injectedScript';
+        }
+        let fn = match[1] !== undefined
+            ? match[1].slice(0, -1)
+            : line.slice(0, match.index).trim();
+        if ( fn.startsWith('at') ) { fn = fn.slice(2).trim(); }
+        let rowcol = match[3];
+        lines.push(' ' + `${fn} ${url}${rowcol}:1`.trim());
+    }
+    lines[0] = `stackDepth:${lines.length-1}`;
+    const stack = lines.join('\t');
+    const r = needleDetails.matchAll !== true &&
+        safe.testPattern(needleDetails, stack);
+    if (
+        logLevel === 'all' ||
+        logLevel === 'match' && r ||
+        logLevel === 'nomatch' && !r
+    ) {
+        safe.uboLog(stack.replace(/\t/g, '\n'));
+    }
+    return r;
+}
+
+function matchObjectPropertiesFn(propNeedles, ...objs) {
+    const safe = safeSelf();
+    const matched = [];
+    for ( const obj of objs ) {
+        if ( obj instanceof Object === false ) { continue; }
+        for ( const [ prop, details ] of propNeedles ) {
+            let value = obj[prop];
+            if ( value === undefined ) { continue; }
+            if ( typeof value !== 'string' ) {
+                try { value = safe.JSON_stringify(value); }
+                catch { }
+                if ( typeof value !== 'string' ) { continue; }
+            }
+            if ( safe.testPattern(details, value) === false ) { return; }
+            matched.push(`${prop}: ${value}`);
+        }
+    }
+    return matched;
+}
+
+function modifyXhrResponseFn(
+    propsToMatch = '',
+    modifierFn = ''
+) {
+    if ( typeof propsToMatch !== 'string' ) { return; }
+    const safe = safeSelf();
+    if ( modifyXhrResponseFn.xhrInstances === undefined ) {
+        modifyXhrResponseFn.xhrInstances = new WeakMap();
+    }
+    const propNeedles = parsePropertiesToMatchFn(propsToMatch, 'url');
+    const NativeXMLHttpRequest = self.XMLHttpRequest;
+    const TrappedXMLHttpRequest = class XMLHttpRequest extends NativeXMLHttpRequest {
+        open(method, url, ...args) {
+            const haystack = { method, url };
+            if ( propsToMatch === '' ) {
+                safe.uboLog(`modifyXhrResponseFn() / Called: ${safe.JSON_stringify(haystack, null, 2)}`);
+            } else if ( matchObjectPropertiesFn(propNeedles, haystack) ) {
+                modifyXhrResponseFn.xhrInstances.set(this, modifierFn);
+            }
+            return super.open(method, url, ...args);
+        }
+        get response() {
+            const modifierFn = modifyXhrResponseFn.xhrInstances.get(this);
+            return modifierFn
+                ? modifierFn(this, super.response)
+                : super.response;
+        }
+        get responseText() {
+            const modifierFn = modifyXhrResponseFn.xhrInstances.get(this);
+            return modifierFn
+                ? modifierFn(this, super.responseText)
+                : super.responseText;
+        }
+        get responseXML() {
+            const modifierFn = modifyXhrResponseFn.xhrInstances.get(this);
+            return modifierFn
+                ? modifierFn(this, super.responseXML)
+                : super.responseXML;
+        }
+    };
+    proxyToStringFn(TrappedXMLHttpRequest.prototype.open, NativeXMLHttpRequest.prototype.open);
+    proxyToStringFn(TrappedXMLHttpRequest, NativeXMLHttpRequest);
+    self.XMLHttpRequest = TrappedXMLHttpRequest;
+}
+
+function mpegdashPrune(
+    selector = '',
+    propsToMatch = ''
+) {
+    if ( typeof selector !== 'string' ) { return; }
+    if ( selector === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('mpegdash-prune', selector, propsToMatch);
+    const queryAll = (xmlDoc, selector) => {
+        if ( selector.startsWith('xpath:') === false ) {
+            return Array.from(xmlDoc.querySelectorAll(selector));
+        }
+        const xpr = xmlDoc.evaluate(
+            selector.slice(6),
+            xmlDoc,
+            null,
+            XPathResult.UNORDERED_NODE_SNAPSHOT_TYPE,
+            null
+        );
+        const out = [];
+        for ( let i = 0; i < xpr.snapshotLength; i++ ) {
+            const node = xpr.snapshotItem(i);
+            out.push(node);
+        }
+        return out;
+    };
+    const rePTparse = /^PT(\d+D)?(\d+H)?(\d+M)?([\d.]+S)?$/;
+    const secondsPerDay = 24 * 60 * 60;
+    const secondsPerHour = 60 * 60;
+    const secondsPerMinute = 60;
+    const secondsFromPT = pt => {
+        const match = rePTparse.exec(pt);
+        if ( match === null ) { return; }
+        let seconds = 0;
+        if ( match[1] ) {
+            const d = parseFloat(match[1].slice(0, -1));
+            if ( isNaN(d) ) { return; }
+            seconds += d * secondsPerDay;
+        }
+        if ( match[2] ) {
+            const h = parseFloat(match[2].slice(0, -1));
+            if ( isNaN(h) ) { return; }
+            seconds += h * secondsPerHour;
+        }
+        if ( match[3] ) {
+            const m = parseFloat(match[3].slice(0, -1));
+            if ( isNaN(m) ) { return; }
+            seconds += m * secondsPerMinute;
+        }
+        if ( match[4] ) {
+            const s = parseFloat(match[4].slice(0, -1));
+            if ( isNaN(s) ) { return; }
+            seconds += s;
+        }
+        return seconds;
+    };
+    const ptFromSeconds = seconds => {
+        const parts = [ 'PT' ];
+        const d = Math.floor(seconds / secondsPerDay);
+        if ( d ) {
+            parts.push(`${d}D`);
+            seconds -= d * secondsPerDay;
+        }
+        const h = Math.floor(seconds / secondsPerHour);
+        if ( h ) {
+            parts.push(`${h}H`);
+            seconds -= h * secondsPerHour;
+        }
+        const m = Math.floor(seconds / secondsPerMinute);
+        if ( m ) {
+            parts.push(`${m}M`);
+            seconds -= m * secondsPerMinute;
+        }
+        parts.push(`${seconds}S`);
+        return parts.join('');
+    };
+    const fixTimeAttributes = xmlDoc => {
+        try {
+            const periods = queryAll(xmlDoc, 'MPD > Period');
+            if ( periods.length === 0 ) { return; }
+            let seconds = 0;
+            for ( const period of periods ) {
+                const startAttrBefore = period.getAttribute('start');
+                const durAttr = period.getAttribute('duration');
+                if ( startAttrBefore === null || durAttr === null ) { continue; }
+                const startAttrAfter = ptFromSeconds(seconds);
+                period.setAttribute('start', startAttrAfter);
+                if ( period.hasAttribute('id') ) {
+                    const idAttr = period.getAttribute('id');
+                    period.setAttribute('id', idAttr.replace(startAttrBefore, startAttrAfter));
+                }
+                seconds += secondsFromPT(durAttr);
+            }
+            const mpds = queryAll(xmlDoc, 'MPD[mediaPresentationDuration]');
+            if ( mpds.length !== 1 ) { return; }
+            mpds[0].setAttribute('mediaPresentationDuration', ptFromSeconds(seconds));
+        } catch {
+        }
+    };
+    const pruneFromDoc = xmlDoc => {
+        try {
+            if ( selector === '' ) {
+                const serializer = new XMLSerializer();
+                safe.uboLog(logPrefix, `Document is\n\t${serializer.serializeToString(xmlDoc)}`);
+            }
+            const items = queryAll(xmlDoc, selector);
+            if ( items.length === 0 ) { return xmlDoc; }
+            safe.uboLog(logPrefix, `Patching ${items.length} items`);
+            for ( const item of items ) {
+                if ( item.nodeType !== 1 ) { continue; }
+                item.setAttribute('duration', 'PT0S');
+            }
+            fixTimeAttributes(xmlDoc);
+        } catch(ex) {
+            safe.uboErr(logPrefix, `Error: ${ex}`);
+        }
+        return xmlDoc;
+    };
+    const pruneFromText = text => {
+        if ( (/^\s*</.test(text) && />\s*$/.test(text)) === false ) {
+            return text;
+        }
+        try {
+            const xmlParser = new DOMParser();
+            const xmlDoc = xmlParser.parseFromString(text, 'text/xml');
+            pruneFromDoc(xmlDoc);
+            const serializer = new XMLSerializer();
+            text = serializer.serializeToString(xmlDoc);
+        } catch {
+        }
+        return text;
+    };
+    modifyXhrResponseFn(propsToMatch, (xhr, before) => {
+        if ( before instanceof XMLDocument ) {
+            return pruneFromDoc(before);
+        }
+        if ( typeof before === 'string' ) {
+            return pruneFromText(before);
+        }
+        return before;
+    });
+}
+
+function noEvalIf(
+    needle = ''
+) {
+    if ( typeof needle !== 'string' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('noeval-if', needle);
+    const reNeedle = safe.patternToRegex(needle);
+    proxyApplyFn('eval', function(context) {
+        const { callArgs } = context;
+        const a = String(callArgs[0]);
+        if ( needle !== '' && reNeedle.test(a) ) {
+            safe.uboLog(logPrefix, 'Prevented:\n', a);
+            return;
+        }
+        if ( needle === '' || safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, 'Not prevented:\n', a);
+        }
+        return context.reflect();
+    });
+}
+
+function noWebrtc() {
+    var rtcName = window.RTCPeerConnection ? 'RTCPeerConnection' : (
+        window.webkitRTCPeerConnection ? 'webkitRTCPeerConnection' : ''
+    );
+    if ( rtcName === '' ) { return; }
+    var log = console.log.bind(console);
+    var pc = function(cfg) {
+        log('Document tried to create an RTCPeerConnection: %o', cfg);
+    };
+    const noop = function() {
+    };
+    pc.prototype = {
+        close: noop,
+        createDataChannel: noop,
+        createOffer: noop,
+        setRemoteDescription: noop,
+        toString: function() {
+            return '[object RTCPeerConnection]';
+        }
+    };
+    var z = window[rtcName];
+    window[rtcName] = pc.bind(window);
+    if ( z.prototype ) {
+        z.prototype.createDataChannel = function() {
+            return {
+                close: function() {},
+                send: function() {}
+            };
+        }.bind(null);
+    }
+}
+
+function noWindowOpenIf(
+    pattern = '',
+    delay = '',
+    decoy = ''
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('no-window-open-if', pattern, delay, decoy);
+    const targetMatchResult = pattern.startsWith('!') === false;
+    if ( targetMatchResult === false ) {
+        pattern = pattern.slice(1);
+    }
+    const rePattern = safe.patternToRegex(pattern);
+    const autoRemoveAfter = (parseFloat(delay) || 0) * 1000;
+    const setTimeout = self.setTimeout;
+    const createDecoy = function(tag, urlProp, url) {
+        const decoyElem = document.createElement(tag);
+        decoyElem[urlProp] = url;
+        decoyElem.style.setProperty('height','1px', 'important');
+        decoyElem.style.setProperty('position','fixed', 'important');
+        decoyElem.style.setProperty('top','-1px', 'important');
+        decoyElem.style.setProperty('width','1px', 'important');
+        document.body.appendChild(decoyElem);
+        setTimeout(( ) => { decoyElem.remove(); }, autoRemoveAfter);
+        return decoyElem;
+    };
+    const noopFunc = function(){};
+    proxyApplyFn('open', function open(context) {
+        if ( pattern === 'debug' && safe.logLevel !== 0 ) {
+            debugger; // eslint-disable-line no-debugger
+            return context.reflect();
+        }
+        const { callArgs } = context;
+        const haystack = callArgs.join(' ');
+        if ( rePattern.test(haystack) !== targetMatchResult ) {
+            if ( safe.logLevel > 1 ) {
+                safe.uboLog(logPrefix, `Allowed (${callArgs.join(', ')})`);
+            }
+            return context.reflect();
+        }
+        safe.uboLog(logPrefix, `Prevented (${callArgs.join(', ')})`);
+        if ( delay === '' ) { return null; }
+        if ( decoy === 'blank' ) {
+            callArgs[0] = 'about:blank';
+            const r = context.reflect();
+            setTimeout(( ) => { r.close(); }, autoRemoveAfter);
+            return r;
+        }
+        const decoyElem = decoy === 'obj'
+            ? createDecoy('object', 'data', ...callArgs)
+            : createDecoy('iframe', 'src', ...callArgs);
+        let popup = decoyElem.contentWindow;
+        if ( typeof popup === 'object' && popup !== null ) {
+            Object.defineProperty(popup, 'closed', { value: false });
+        } else {
+            popup = new Proxy(self, {
+                get: function(target, prop, ...args) {
+                    if ( prop === 'closed' ) { return false; }
+                    const r = Reflect.get(target, prop, ...args);
+                    if ( typeof r === 'function' ) { return noopFunc; }
+                    return r;
+                },
+                set: function(...args) {
+                    return Reflect.set(...args);
+                },
+            });
+        }
+        if ( safe.logLevel !== 0 ) {
+            popup = new Proxy(popup, {
+                get: function(target, prop, ...args) {
+                    const r = Reflect.get(target, prop, ...args);
+                    safe.uboLog(logPrefix, `popup / get ${prop} === ${r}`);
+                    if ( typeof r === 'function' ) {
+                        return (...args) => { return r.call(target, ...args); };
+                    }
+                    return r;
+                },
+                set: function(target, prop, value, ...args) {
+                    safe.uboLog(logPrefix, `popup / set ${prop} = ${value}`);
+                    return Reflect.set(target, prop, value, ...args);
+                },
+            });
+        }
+        return popup;
+    });
+}
+
+function objectFindOwnerFn(
+    root,
+    path,
+    prune = false
+) {
+    const safe = safeSelf();
+    let owner = root;
+    let chain = path;
+    for (;;) {
+        if ( typeof owner !== 'object' || owner === null  ) { return false; }
+        const pos = chain.indexOf('.');
+        if ( pos === -1 ) {
+            if ( prune === false ) {
+                return safe.Object_hasOwn(owner, chain);
+            }
+            let modified = false;
+            if ( chain === '*' ) {
+                for ( const key in owner ) {
+                    if ( safe.Object_hasOwn(owner, key) === false ) { continue; }
+                    delete owner[key];
+                    modified = true;
+                }
+            } else if ( safe.Object_hasOwn(owner, chain) ) {
+                delete owner[chain];
+                modified = true;
+            }
+            return modified;
+        }
+        const prop = chain.slice(0, pos);
+        const next = chain.slice(pos + 1);
+        let found = false;
+        if ( prop === '[-]' && Array.isArray(owner) ) {
+            let i = owner.length;
+            while ( i-- ) {
+                if ( objectFindOwnerFn(owner[i], next) === false ) { continue; }
+                owner.splice(i, 1);
+                found = true;
+            }
+            return found;
+        }
+        if ( prop === '{-}' && owner instanceof Object ) {
+            for ( const key of Object.keys(owner) ) {
+                if ( objectFindOwnerFn(owner[key], next) === false ) { continue; }
+                delete owner[key];
+                found = true;
+            }
+            return found;
+        }
+        if (
+            prop === '[]' && Array.isArray(owner) ||
+            prop === '{}' && owner instanceof Object ||
+            prop === '*' && owner instanceof Object
+        ) {
+            for ( const key of Object.keys(owner) ) {
+                if (objectFindOwnerFn(owner[key], next, prune) === false ) { continue; }
+                found = true;
+            }
+            return found;
+        }
+        if ( safe.Object_hasOwn(owner, prop) === false ) { return false; }
+        owner = owner[prop];
+        chain = chain.slice(pos + 1);
+    }
+}
+
+function objectPruneFn(
+    obj,
+    rawPrunePaths,
+    rawNeedlePaths,
+    stackNeedleDetails = { matchAll: true },
+    extraArgs = {}
+) {
+    if ( typeof rawPrunePaths !== 'string' ) { return; }
+    const safe = safeSelf();
+    const prunePaths = rawPrunePaths !== ''
+        ? safe.String_split.call(rawPrunePaths, / +/)
+        : [];
+    const needlePaths = prunePaths.length !== 0 && rawNeedlePaths !== ''
+        ? safe.String_split.call(rawNeedlePaths, / +/)
+        : [];
+    if ( stackNeedleDetails.matchAll !== true ) {
+        if ( matchesStackTraceFn(stackNeedleDetails, extraArgs.logstack) === false ) {
+            return;
+        }
+    }
+    if ( objectPruneFn.mustProcess === undefined ) {
+        objectPruneFn.mustProcess = (root, needlePaths) => {
+            for ( const needlePath of needlePaths ) {
+                if ( objectFindOwnerFn(root, needlePath) === false ) {
+                    return false;
+                }
+            }
+            return true;
+        };
+    }
+    if ( prunePaths.length === 0 ) { return; }
+    let outcome = 'nomatch';
+    if ( objectPruneFn.mustProcess(obj, needlePaths) ) {
+        for ( const path of prunePaths ) {
+            if ( objectFindOwnerFn(obj, path, true) ) {
+                outcome = 'match';
+            }
+        }
+    }
+    if ( outcome === 'match' ) { return obj; }
+}
+
+function offIdleFn(id) {
+    if ( self.requestIdleCallback ) {
+        return self.cancelIdleCallback(id);
+    }
+    return self.cancelAnimationFrame(id);
+}
+
+function onIdleFn(fn, options) {
+    if ( self.requestIdleCallback ) {
+        return self.requestIdleCallback(fn, options);
+    }
+    return self.requestAnimationFrame(fn);
+}
+
+function parsePropertiesToMatchFn(propsToMatch, implicit = '') {
+    const safe = safeSelf();
+    const needles = new Map();
+    if ( propsToMatch === undefined || propsToMatch === '' ) { return needles; }
+    const options = { canNegate: true };
+    for ( const needle of safe.String_split.call(propsToMatch, /\s+/) ) {
+        let [ prop, pattern ] = safe.String_split.call(needle, ':');
+        if ( prop === '' ) { continue; }
+        if ( pattern !== undefined && /[^$\w -]/.test(prop) ) {
+            prop = `${prop}:${pattern}`;
+            pattern = undefined;
+        }
+        if ( pattern !== undefined ) {
+            needles.set(prop, safe.initPattern(pattern, options));
+        } else if ( implicit !== '' ) {
+            needles.set(implicit, safe.initPattern(prop, options));
+        }
+    }
+    return needles;
+}
+
+function parseReplaceFn(s) {
+    if ( s.charCodeAt(0) !== 0x2F /* / */ ) { return; }
+    const parser = new ArglistParser('/');
+    parser.nextArg(s, 1);
+    let pattern = s.slice(parser.argBeg, parser.argEnd);
+    if ( parser.transform ) {
+        pattern = parser.normalizeArg(pattern);
+    }
+    if ( pattern === '' ) { return; }
+    parser.nextArg(s, parser.separatorEnd);
+    let replacement = s.slice(parser.argBeg, parser.argEnd);
+    if ( parser.separatorEnd === parser.separatorBeg ) { return; }
+    if ( parser.transform ) {
+        replacement = parser.normalizeArg(replacement);
+    }
+    const flags = s.slice(parser.separatorEnd);
+    try {
+        return { re: new RegExp(pattern, flags), replacement };
+    } catch {
+    }
+}
+
+function preventAddEventListener(
+    type = '',
+    pattern = '',
+    ...varargs
+) {
+    const safe = safeSelf();
+    const extraArgs = safe.parseVarargs(varargs);
+    const logPrefix = safe.makeLogPrefix('prevent-addEventListener', type, pattern);
+    const reType = safe.patternToRegex(type, undefined, true);
+    const rePattern = safe.patternToRegex(pattern);
+    const targetSelector = extraArgs.elements || undefined;
+    const elementMatches = elem => {
+        if ( targetSelector === 'window' ) { return elem === window; }
+        if ( targetSelector === 'document' ) { return elem === document; }
+        if ( elem && elem.matches && elem.matches(targetSelector) ) { return true; }
+        const elems = Array.from(document.querySelectorAll(targetSelector));
+        return elems.includes(elem);
+    };
+    const elementDetails = elem => {
+        if ( elem instanceof Window ) { return 'window'; }
+        if ( elem instanceof Document ) { return 'document'; }
+        if ( elem instanceof Element === false ) { return '?'; }
+        const parts = [];
+        // https://github.com/uBlockOrigin/uAssets/discussions/17907#discussioncomment-9871079
+        const id = String(elem.id);
+        if ( id !== '' ) { parts.push(`#${CSS.escape(id)}`); }
+        for ( let i = 0; i < elem.classList.length; i++ ) {
+            parts.push(`.${CSS.escape(elem.classList.item(i))}`);
+        }
+        for ( let i = 0; i < elem.attributes.length; i++ ) {
+            const attr = elem.attributes.item(i);
+            if ( attr.name === 'id' ) { continue; }
+            if ( attr.name === 'class' ) { continue; }
+            parts.push(`[${CSS.escape(attr.name)}="${attr.value}"]`);
+        }
+        return parts.join('');
+    };
+    const shouldPrevent = (thisArg, type, handler) => {
+        const matchesType = safe.RegExp_test(reType, type);
+        const matchesHandler = safe.RegExp_test(rePattern, handler);
+        const matchesEither = matchesType || matchesHandler;
+        const matchesBoth = matchesType && matchesHandler;
+        if ( safe.logLevel > 1 && matchesEither ) {
+            debugger; // eslint-disable-line no-debugger
+        }
+        if ( matchesBoth && targetSelector !== undefined ) {
+            if ( elementMatches(thisArg) === false ) { return false; }
+        }
+        return matchesBoth;
+    };
+    const proxyFn = function(context) {
+        const { callArgs, thisArg } = context;
+        let t, h;
+        try {
+            t = String(callArgs[0]);
+            if ( typeof callArgs[1] === 'function' ) {
+                h = String(safe.Function_toString(callArgs[1]));
+            } else if ( typeof callArgs[1] === 'object' && callArgs[1] !== null ) {
+                if ( typeof callArgs[1].handleEvent === 'function' ) {
+                    h = String(safe.Function_toString(callArgs[1].handleEvent));
+                }
+            } else {
+                h = String(callArgs[1]);
+            }
+        } catch {
+        }
+        if ( type === '' && pattern === '' ) {
+            safe.uboLog(logPrefix, `Called: ${t}\n${h}\n${elementDetails(thisArg)}`);
+        } else if ( shouldPrevent(thisArg, t, h) ) {
+            return safe.uboLog(logPrefix, `Prevented: ${t}\n${h}\n${elementDetails(thisArg)}`);
+        }
+        return context.reflect();
+    };
+    const protect = owner => {
+        const { addEventListener } = owner;
+        Object.defineProperty(owner, 'addEventListener', {
+            set() { },
+            get() { return addEventListener; }
+        });
+    };
+    runAt(( ) => {
+        proxyApplyFn('EventTarget.prototype.addEventListener', proxyFn);
+        if ( extraArgs.protect ) { protect(EventTarget.prototype); }
+        if ( Object.hasOwn(document, 'addEventListener') ) {
+            proxyApplyFn('document.addEventListener', proxyFn);
+            if ( extraArgs.protect ) { protect(document); }
+        }
+        if ( Object.hasOwn(window, 'addEventListener') ) {
+            proxyApplyFn('window.addEventListener', proxyFn);
+            if ( extraArgs.protect ) { protect(window); }
+        }
+    }, extraArgs.runAt);
+}
+
+function preventBab() {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('prevent-bab');
+    const signatures = [
+        [ 'blockadblock' ],
+        [ 'babasbm' ],
+        [ /getItem\('babn'\)/ ],
+        [
+            'getElementById',
+            'String.fromCharCode',
+            'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
+            'charAt',
+            'DOMContentLoaded',
+            'AdBlock',
+            'addEventListener',
+            'doScroll',
+            'fromCharCode',
+            '<<2|r>>4',
+            'sessionStorage',
+            'clientWidth',
+            'localStorage',
+            'Math',
+            'random',
+        ],
+    ];
+    const check = function(s) {
+        if ( typeof s !== 'string' ) { return false; }
+        for ( const tokens of signatures ) {
+            let match = 0;
+            for ( const token of tokens ) {
+                const hit = token instanceof RegExp
+                    ? token.test(s)
+                    : s.includes(token);
+                if ( hit ) { match += 1; }
+            }
+            if ( (match / tokens.length) >= 0.8 ) { return true; }
+        }
+        return false;
+    };
+    proxyApplyFn('eval', function(context) {
+        const a = context.callArgs[0];
+        if ( !check(a) ) {
+            return context.reflect();
+        }
+        safe.uboLog(logPrefix, 'Prevented');
+        if ( document.body ) {
+            document.body.style.removeProperty('visibility');
+        }
+        const el = document.getElementById('babasbmsgx');
+        if ( el ) {
+            el.parentNode.removeChild(el);
+        }
+    });
+    proxyApplyFn('setTimeout', function(context) {
+        const { callArgs } = context;
+        const a = callArgs[0];
+        if ( typeof a === 'string'  && /\.bab_elementid.$/.test(a) ) {
+            callArgs[0] = ( ) => { };
+            safe.uboLog(logPrefix, 'Prevented');
+        }
+        return context.reflect();
+    });
+}
+
+function preventCanvas(
+    contextType = ''
+) {
+    const safe = safeSelf();
+    const pattern = safe.initPattern(contextType, { canNegate: true });
+    const proto = globalThis.HTMLCanvasElement.prototype;
+    proto.getContext = new Proxy(proto.getContext, {
+        apply(target, thisArg, args) {
+            if ( safe.testPattern(pattern, args[0]) ) { return null; }
+            return Reflect.apply(target, thisArg, args);
+        }
+    });
+}
+
+function preventClipboardWrite(matches = '', ...varargs) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('prevent-clipboard-write');
+    const pattern = safe.initPattern(matches);
+    const extraArgs = safe.parseVarargs(varargs);
+    const excludePattern = extraArgs.excludeMatches &&
+        safe.initPattern(extraArgs.excludeMatches);
+    const htmlTemplate = [
+        '<div style="background-color:beige;color:black;border:1px solid black;color-scheme:light;display:flex;font-family:sans-serif;font-size:medium;margin:0;position:fixed;top:0;white-space:pre-wrap;width:100%;z-index:2147483647">',
+            '<span style="flex-grow:1;padding:0.5em 0 0.5em 0.5em;">${warning}</span>\n',
+            '<button style="background-color:#8880;border:0;font-size:24px;padding:0.5em;">×</button>',
+        '</div>',
+    ].join('');
+    const domAlert = clipboardText => {
+        const doc = document;
+        const domAlert = extraArgs.domAlert.replace(/\\n/g, '\n');
+        let html;
+        if ( domAlert.includes('${text}') ) {
+            const code = doc.createElement('code');
+            const styles = [
+                'background-color: #ddc',
+                'color: inherit',
+                'display: inline-block',
+                'font-family: monospace',
+                'font-size: 100%',
+                'max-height: 8em',
+                'overflow: auto',
+                'padding: 0.25em',
+                'user-select: all',
+                'width: 100%;',
+                'word-break: break-all'
+            ];
+            if ( Boolean(extraArgs.selectable ?? true) === false ) {
+                styles.push('user-select: none');
+            }
+            code.style = styles.join(';');
+            code.textContent = clipboardText;
+            html = htmlTemplate.replace('${warning}',
+                domAlert.replace('${text}', code.outerHTML)
+            );
+        } else {
+            html = htmlTemplate.replace('${warning}', domAlert);
+        }
+        if ( currentAlert ) { currentAlert.remove(); }
+        const domParser = new DOMParser();
+        const fragment = domParser.parseFromString(html, 'text/html');
+        currentAlert = fragment.querySelector('div');
+        const button = currentAlert.querySelector('button');
+        button.addEventListener('click', ( ) => {
+            if ( currentAlert === null ) { return; }
+            currentAlert.remove();
+            currentAlert = null;
+        });
+        currentAlert.setAttribute('popover', 'manual');
+        doc.documentElement.append(currentAlert);
+        if ( typeof currentAlert.showPopover === 'function' ) {
+            currentAlert.showPopover();
+        }
+    };
+    let currentAlert = null;
+    const prevent = text => {
+        if ( typeof text !== 'string' ) { return; }
+        text = text.trim();
+        if ( safe.testPattern(pattern, text) !== true ) { return; }
+        if ( extraArgs.excludeMatches ) {
+            if ( safe.testPattern(excludePattern, text) ) { return; }
+        }
+        if ( extraArgs.domAlert ) {
+            domAlert(text);
+        }
+        safe.uboLog(logPrefix, 'Prevented:\n\t', text);
+        return true;
+    };
+    const installTraps = ( ) => {
+        proxyApplyFn('navigator.clipboard.writeText', async function(context) {
+            const text = `${context.callArgs[0]}`;
+            if ( prevent(text) ) { return; }
+            return context.reflect();
+        }, { skipToString: true });
+        proxyApplyFn('document.execCommand', function(context) {
+            const { callArgs } = context;
+            if ( callArgs[0] === 'copy' || callArgs[0] === 'cut' ) {
+                const text = document.getSelection()?.toString();
+                if ( prevent(text) ) { return true; }
+            }
+            return context.reflect();
+        }, { skipToString: true });
+    };
+    runAt(( ) => {
+        self.document.addEventListener('mousemove', installTraps, {
+            once: true,
+            capture: true,
+        });
+    }, 'interactive')
+}
+
+function preventFetch(...args) {
+    preventFetchFn(false, ...args);
+}
+
+function preventFetchFn(
+    trusted = false,
+    propsToMatch = '',
+    responseBody = '',
+    responseType = '',
+    ...varargs
+) {
+    const safe = safeSelf();
+    const setTimeout = self.setTimeout;
+    const scriptletName = `${trusted ? 'trusted-' : ''}prevent-fetch`;
+    const logPrefix = safe.makeLogPrefix(
+        scriptletName,
+        propsToMatch,
+        responseBody,
+        responseType
+    );
+    const extraArgs = safe.parseVarargs(varargs);
+    const propNeedles = parsePropertiesToMatchFn(propsToMatch, 'url');
+    const validResponseProps = {
+        ok: [ false, true ],
+        status: [ 403 ],
+        statusText: [ '', 'Not Found' ],
+        type: [ 'basic', 'cors', 'default', 'error', 'opaque' ],
+    };
+    const responseProps = {
+        statusText: { value: 'OK' },
+    };
+    const responseHeaders = {};
+    if ( /^\{.*\}$/.test(responseType) ) {
+        try {
+            Object.entries(JSON.parse(responseType)).forEach(([ p, v ]) => {
+                if ( p === 'headers' && trusted ) {
+                    Object.assign(responseHeaders, v);
+                    return;
+                }
+                if ( validResponseProps[p] === undefined ) { return; }
+                if ( validResponseProps[p].includes(v) === false ) { return; }
+                responseProps[p] = { value: v };
+            });
+        }
+        catch { }
+    } else if ( responseType !== '' ) {
+        if ( validResponseProps.type.includes(responseType) ) {
+            responseProps.type = { value: responseType };
+        }
+    }
+    proxyApplyFn('fetch', function fetch(context) {
+        const { callArgs } = context;
+        const details = collateFetchArgumentsFn(...callArgs);
+        if ( safe.logLevel > 1 || propsToMatch === '' && responseBody === '' ) {
+            const out = Array.from(Object.entries(details)).map(a => `${a[0]}:${a[1]}`);
+            safe.uboLog(logPrefix, `Called: ${out.join('\n')}`);
+        }
+        if ( propsToMatch === '' && responseBody === '' ) {
+            return context.reflect();
+        }
+        const matched = matchObjectPropertiesFn(propNeedles, details);
+        if ( matched === undefined || matched.length === 0 ) {
+            return context.reflect();
+        }
+        return Promise.resolve(generateContentFn(trusted, responseBody)).then(text => {
+            safe.uboLog(logPrefix, `Prevented with response "${text}"`);
+            const headers = Object.assign({}, responseHeaders);
+            if ( headers['content-length'] === undefined ) {
+                headers['content-length'] = text.length;
+            }
+            const response = new Response(text, { headers });
+            const props = Object.assign(
+                { url: { value: details.url } },
+                responseProps
+            );
+            safe.Object_defineProperties(response, props);
+            if ( extraArgs.throttle ) {
+                return new Promise(resolve => {
+                    setTimeout(( ) => { resolve(response); }, extraArgs.throttle);
+                });
+            }
+            return response;
+        });
+    });
+}
+
+function preventInnerHTML(
+    selector = '',
+    pattern = ''
+) {
+    freezeElementProperty('innerHTML', selector, pattern);
+}
+
+function preventRequestAnimationFrame(
+    needleRaw = ''
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('prevent-requestAnimationFrame', needleRaw);
+    const needleNot = needleRaw.charAt(0) === '!';
+    const reNeedle = safe.patternToRegex(needleNot ? needleRaw.slice(1) : needleRaw);
+    proxyApplyFn('requestAnimationFrame', function(context) {
+        const { callArgs } = context;
+        const a = callArgs[0] instanceof Function
+            ? safe.String(safe.Function_toString(callArgs[0]))
+            : safe.String(callArgs[0]);
+        if ( needleRaw === '' ) {
+            safe.uboLog(logPrefix, `Called:\n${a}`);
+        } else if ( reNeedle.test(a) !== needleNot ) {
+            callArgs[0] = function(){};
+            safe.uboLog(logPrefix, `Prevented:\n${a}`);
+        }
+        return context.reflect();
+    });
+}
+
+function preventSetInterval(
+    needleRaw = '',
+    delayRaw = ''
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('prevent-setInterval', needleRaw, delayRaw);
+    const needleNot = needleRaw.charAt(0) === '!';
+    const reNeedle = safe.patternToRegex(needleNot ? needleRaw.slice(1) : needleRaw);
+    const range = new RangeParser(delayRaw);
+    proxyApplyFn('setInterval', function(context) {
+        const { callArgs } = context;
+        const a = callArgs[0] instanceof Function
+            ? safe.String(safe.Function_toString(callArgs[0]))
+            : safe.String(callArgs[0]);
+        const b = callArgs[1];
+        if ( needleRaw === '' && range.unbound() ) {
+            safe.uboLog(logPrefix, `Called:\n${a}\n${b}`);
+            return context.reflect();
+        }
+        if ( reNeedle.test(a) !== needleNot && range.test(b) ) {
+            callArgs[0] = function(){};
+            safe.uboLog(logPrefix, `Prevented:\n${a}\n${b}`);
+        }
+        return context.reflect();
+    });
+}
+
+function preventSetTimeout(
+    needleRaw = '',
+    delayRaw = ''
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('prevent-setTimeout', needleRaw, delayRaw);
+    const needleNot = needleRaw.charAt(0) === '!';
+    const reNeedle = safe.patternToRegex(needleNot ? needleRaw.slice(1) : needleRaw);
+    const range = new RangeParser(delayRaw);
+    proxyApplyFn('setTimeout', function(context) {
+        const { callArgs } = context;
+        const a = callArgs[0] instanceof Function
+            ? safe.String(safe.Function_toString(callArgs[0]))
+            : safe.String(callArgs[0]);
+        const b = callArgs[1];
+        if ( needleRaw === '' && range.unbound() ) {
+            safe.uboLog(logPrefix, `Called:\n${a}\n${b}`);
+            return context.reflect();
+        }
+        if ( reNeedle.test(a) !== needleNot && range.test(b) ) {
+            callArgs[0] = function(){};
+            safe.uboLog(logPrefix, `Prevented:\n${a}\n${b}`);
+        }
+        return context.reflect();
+    });
+}
+
+function preventXhr(...args) {
+    preventXhrFn(false, ...args);
+}
+
+function preventXhrFn(
+    trusted = false,
+    propsToMatch = '',
+    directive = ''
+) {
+    if ( typeof propsToMatch !== 'string' ) { return; }
+    const safe = safeSelf();
+    const scriptletName = trusted ? 'trusted-prevent-xhr' : 'prevent-xhr';
+    const logPrefix = safe.makeLogPrefix(scriptletName, propsToMatch, directive);
+    const xhrInstances = new WeakMap();
+    const propNeedles = parsePropertiesToMatchFn(propsToMatch, 'url');
+    const warOrigin = scriptletGlobals.warOrigin;
+    const safeDispatchEvent = (xhr, type) => {
+        try {
+            xhr.dispatchEvent(new Event(type));
+        } catch {
+        }
+    };
+    proxyApplyFn('XMLHttpRequest.prototype.open', function(context) {
+        const { thisArg, callArgs } = context;
+        xhrInstances.delete(thisArg);
+        const [ method, url, ...args ] = callArgs;
+        if ( warOrigin !== undefined && url.startsWith(warOrigin) ) {
+            return context.reflect();
+        }
+        const haystack = { method, url };
+        if ( propsToMatch === '' && directive === '' ) {
+            safe.uboLog(logPrefix, `Called: ${safe.JSON_stringify(haystack, null, 2)}`);
+            return context.reflect();
+        }
+        if ( matchObjectPropertiesFn(propNeedles, haystack) ) {
+            const xhrDetails = Object.assign(haystack, {
+                xhr: thisArg,
+                defer: args.length === 0 || !!args[0],
+                directive,
+                headers: {
+                    'date': '',
+                    'content-type': '',
+                    'content-length': '',
+                },
+                url: haystack.url,
+                props: {
+                    response: { value: '' },
+                    responseText: { value: '' },
+                    responseXML: { value: null },
+                },
+            });
+            xhrInstances.set(thisArg, xhrDetails);
+        }
+        return context.reflect();
+    });
+    proxyApplyFn('XMLHttpRequest.prototype.send', function(context) {
+        const { thisArg } = context;
+        const xhrDetails = xhrInstances.get(thisArg);
+        if ( xhrDetails === undefined ) {
+            return context.reflect();
+        }
+        xhrDetails.headers['date'] = (new Date()).toUTCString();
+        let xhrText = '';
+        switch ( thisArg.responseType ) {
+        case 'arraybuffer':
+            xhrDetails.props.response.value = new ArrayBuffer(0);
+            xhrDetails.headers['content-type'] = 'application/octet-stream';
+            break;
+        case 'blob':
+            xhrDetails.props.response.value = new Blob([]);
+            xhrDetails.headers['content-type'] = 'application/octet-stream';
+            break;
+        case 'document': {
+            const parser = new DOMParser();
+            const doc = parser.parseFromString('', 'text/html');
+            xhrDetails.props.response.value = doc;
+            xhrDetails.props.responseXML.value = doc;
+            xhrDetails.headers['content-type'] = 'text/html';
+            break;
+        }
+        case 'json':
+            xhrDetails.props.response.value = {};
+            xhrDetails.props.responseText.value = '{}';
+            xhrDetails.headers['content-type'] = 'application/json';
+            break;
+        default: {
+            if ( directive === '' ) { break; }
+            xhrText = generateContentFn(trusted, xhrDetails.directive);
+            if ( xhrText instanceof Promise ) {
+                xhrText = xhrText.then(text => {
+                    xhrDetails.props.response.value = text;
+                    xhrDetails.props.responseText.value = text;
+                });
+            } else {
+                xhrDetails.props.response.value = xhrText;
+                xhrDetails.props.responseText.value = xhrText;
+            }
+            xhrDetails.headers['content-type'] = 'text/plain';
+            break;
+        }
+        }
+        if ( xhrDetails.defer === false ) {
+            xhrDetails.headers['content-length'] = `${xhrDetails.props.response.value}`.length;
+            Object.defineProperties(xhrDetails.xhr, {
+                readyState: { value: 4 },
+                responseURL: { value: xhrDetails.url },
+                status: { value: 200 },
+                statusText: { value: 'OK' },
+            });
+            Object.defineProperties(xhrDetails.xhr, xhrDetails.props);
+            return;
+        }
+        Promise.resolve(xhrText).then(( ) => xhrDetails).then(details => {
+            Object.defineProperties(details.xhr, {
+                readyState: { value: 1, configurable: true },
+                responseURL: { value: xhrDetails.url },
+            });
+            safeDispatchEvent(details.xhr, 'readystatechange');
+            return details;
+        }).then(details => {
+            xhrDetails.headers['content-length'] = `${details.props.response.value}`.length;
+            Object.defineProperties(details.xhr, {
+                readyState: { value: 2, configurable: true },
+                status: { value: 200 },
+                statusText: { value: 'OK' },
+            });
+            safeDispatchEvent(details.xhr, 'readystatechange');
+            return details;
+        }).then(details => {
+            Object.defineProperties(details.xhr, {
+                readyState: { value: 3, configurable: true },
+            });
+            Object.defineProperties(details.xhr, details.props);
+            safeDispatchEvent(details.xhr, 'readystatechange');
+            return details;
+        }).then(details => {
+            Object.defineProperties(details.xhr, {
+                readyState: { value: 4 },
+            });
+            safeDispatchEvent(details.xhr, 'readystatechange');
+            safeDispatchEvent(details.xhr, 'load');
+            safeDispatchEvent(details.xhr, 'loadend');
+            safe.uboLog(logPrefix, `Prevented with response:\n${details.xhr.response}`);
+        });
+    });
+    proxyApplyFn('XMLHttpRequest.prototype.getResponseHeader', function(context) {
+        const { thisArg } = context;
+        const xhrDetails = xhrInstances.get(thisArg);
+        if ( xhrDetails === undefined || thisArg.readyState < thisArg.HEADERS_RECEIVED ) {
+            return context.reflect();
+        }
+        const headerName = `${context.callArgs[0]}`;
+        const value = xhrDetails.headers[headerName.toLowerCase()];
+        if ( value !== undefined && value !== '' ) { return value; }
+        return null;
+    });
+    proxyApplyFn('XMLHttpRequest.prototype.getAllResponseHeaders', function(context) {
+        const { thisArg } = context;
+        const xhrDetails = xhrInstances.get(thisArg);
+        if ( xhrDetails === undefined || thisArg.readyState < thisArg.HEADERS_RECEIVED ) {
+            return context.reflect();
+        }
+        const out = [];
+        for ( const [ name, value ] of Object.entries(xhrDetails.headers) ) {
+            if ( !value ) { continue; }
+            out.push(`${name}: ${value}`);
+        }
+        if ( out.length !== 0 ) { out.push(''); }
+        return out.join('\r\n');
+    });
+}
+
+function proxyApplyConfig(config = '') {
+    try {
+        if ( typeof proxyApplyFn !== 'function' ) { return; }
+        config = JSON.parse(config);
+        if ( typeof config !== 'object' ) { return; }
+        Object.assign(proxyApplyFn, config);
+    } catch {
+    }
+}
+
+function proxyApplyFn(
+    target = '',
+    handler = '',
+    options = {}
+) {
+    let context = globalThis;
+    let prop = target;
+    for (;;) {
+        const pos = prop.indexOf('.');
+        if ( pos === -1 ) { break; }
+        context = context[prop.slice(0, pos)];
+        if ( context instanceof Object === false ) { return; }
+        prop = prop.slice(pos+1);
+    }
+    const fn = context[prop];
+    if ( typeof fn !== 'function' ) { return; }
+    if ( proxyApplyFn.CtorContext === undefined ) {
+        proxyApplyFn.ctorContexts = [];
+        proxyApplyFn.CtorContext = class {
+            constructor(...args) {
+                this.init(...args);
+            }
+            init(callFn, callArgs) {
+                this.callFn = callFn;
+                this.callArgs = callArgs;
+                return this;
+            }
+            reflect() {
+                const r = Reflect.construct(this.callFn, this.callArgs);
+                this.callFn = this.callArgs = this.private = undefined;
+                proxyApplyFn.ctorContexts.push(this);
+                return r;
+            }
+            static factory(...args) {
+                return proxyApplyFn.ctorContexts.length !== 0
+                    ? proxyApplyFn.ctorContexts.pop().init(...args)
+                    : new proxyApplyFn.CtorContext(...args);
+            }
+        };
+        proxyApplyFn.applyContexts = [];
+        proxyApplyFn.ApplyContext = class {
+            constructor(...args) {
+                this.init(...args);
+            }
+            init(callFn, thisArg, callArgs) {
+                this.callFn = callFn;
+                this.thisArg = thisArg;
+                this.callArgs = callArgs;
+                return this;
+            }
+            reflect() {
+                const r = Reflect.apply(this.callFn, this.thisArg, this.callArgs);
+                this.callFn = this.thisArg = this.callArgs = this.private = undefined;
+                proxyApplyFn.applyContexts.push(this);
+                return r;
+            }
+            static factory(...args) {
+                return proxyApplyFn.applyContexts.length !== 0
+                    ? proxyApplyFn.applyContexts.pop().init(...args)
+                    : new proxyApplyFn.ApplyContext(...args);
+            }
+        };
+        proxyApplyFn.isCtor = new Map();
+        proxyApplyFn.proxies = new WeakMap();
+        if ( (options.skipToString || proxyApplyFn.skipToString) !== true ) {
+            proxyApplyFn.nativeToString = Function.prototype.toString;
+            const proxiedToString = new Proxy(Function.prototype.toString, {
+                apply(target, thisArg) {
+                    let proxied = thisArg;
+                    for(;;) {
+                        const fn = proxyApplyFn.proxies.get(proxied);
+                        if ( fn === undefined ) { break; }
+                        proxied = fn;
+                    }
+                    return proxyApplyFn.nativeToString.call(proxied);
+                }
+            });
+            proxyApplyFn.proxies.set(proxiedToString, proxyApplyFn.nativeToString);
+            Function.prototype.toString = proxiedToString;
+        }
+    }
+    if ( proxyApplyFn.isCtor.has(target) === false ) {
+        proxyApplyFn.isCtor.set(target, fn.prototype?.constructor === fn);
+    }
+    const proxyDetails = {
+        apply(target, thisArg, args) {
+            return handler(proxyApplyFn.ApplyContext.factory(target, thisArg, args));
+        }
+    };
+    if ( proxyApplyFn.isCtor.get(target) ) {
+        proxyDetails.construct = function(target, args) {
+            return handler(proxyApplyFn.CtorContext.factory(target, args));
+        };
+    }
+    const proxiedTarget = new Proxy(fn, proxyDetails);
+    proxyApplyFn.proxies.set(proxiedTarget, fn);
+    context[prop] = proxiedTarget;
+}
+
+function proxyToStringFn(proxiedFn, nativeFn) {
+    if ( proxyToStringFn.proxies === undefined ) {
+        proxyToStringFn.proxies = new WeakMap();
+        proxyToStringFn.nativeToString = Function.prototype.toString;
+        const proxiedToString = new Proxy(Function.prototype.toString, {
+            apply(target, thisArg) {
+                let proxied = thisArg;
+                for(;;) {
+                    const fn = proxyToStringFn.proxies.get(proxied);
+                    if ( fn === undefined ) { break; }
+                    proxied = fn;
+                }
+                return proxyToStringFn.nativeToString.call(proxied);
+            }
+        });
+        proxyToStringFn.proxies.set(proxiedToString, proxyToStringFn.nativeToString);
+        Function.prototype.toString = proxiedToString;
+    }
+    proxyToStringFn.proxies.set(proxiedFn, nativeFn);
+}
+
+function removeAttr(
+    rawToken = '',
+    rawSelector = '',
+    behavior = '',
+    ...varargs
+) {
+    if ( typeof rawToken !== 'string' ) { return; }
+    if ( rawToken === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('remove-attr',
+        rawToken, rawSelector, behavior, ...varargs
+    );
+    const tokens = safe.String_split.call(rawToken, /\s*\|\s*/);
+    const selector = tokens.map(a => {
+        const b = CSS.escape(a);
+        return rawSelector.includes(`[${b}]`) ? rawSelector : `${rawSelector}[${b}]`;
+    }).join(',');
+    const lazily = /\basap\b/.test(behavior) === false;
+    const options = safe.parseVarargs(varargs);
+    if ( safe.logLevel > 1 ) {
+        safe.uboLog(logPrefix, `Target selector:\n\t${selector}`);
+    }
+    const rmattrFromNode = node => {
+        for ( const attr of tokens ) {
+            if ( node.hasAttribute(attr) === false ) { continue; }
+            node.removeAttribute(attr);
+            safe.uboLog(logPrefix, `Removed attribute '${attr}'`);
+        }
+    };
+    const rmattr = nodes => {
+        for ( const node of nodes ?? document.querySelectorAll(selector) ) {
+            rmattrFromNode(node);
+        }
+    };
+    const rmAttrLazily = ( ) => {
+        if ( rmAttrLazily.timer !== undefined ) { return; }
+        rmAttrLazily.timer = onIdleFn(( ) => {
+            rmAttrLazily.timer = undefined;
+            rmattr();
+        }, { timeout: 17 });
+    };
+    const mutationHandler = mutations => {
+        for ( const { addedNodes, removedNodes } of mutations ) {
+            for ( const node of addedNodes ) {
+                if ( node.nodeType !== 1 ) { continue; }
+                if ( lazily ) { return rmAttrLazily(); }
+                if ( node.matches(selector) ) {
+                    rmattrFromNode(node);
+                }
+                if ( node.childElementCount ) {
+                    rmattr(node.querySelectorAll(selector));
+                }
+            }
+            if ( lazily ) { return; }
+            for ( const node of removedNodes ) {
+                if ( node.nodeType !== 1 ) { continue; }
+                if ( node.matches(selector) ) {
+                    rmattrFromNode(node);
+                }
+            }
+        }
+    };
+    const stop = ( ) => {
+        if ( start.observer ) {
+            start.observer.disconnect();
+            start.observer = undefined;
+        }
+        if ( rmAttrLazily.timer ) {
+            offIdleFn(rmAttrLazily.timer);
+            rmAttrLazily.timer = undefined;
+        }
+        if ( safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, 'Quitting');
+        }
+    };
+    const start = ( ) => {
+        rmattr();
+        if ( /\bstay\b/.test(behavior) === false ) {
+            if ( options.quitAfter === undefined ) { return; }
+        }
+        start.observer = new MutationObserver(mutationHandler);
+        start.observer.observe(document, {
+            attributes: true,
+            attributeFilter: tokens,
+            childList: true,
+            subtree: true,
+        });
+        if ( options.quitAfter ) {
+            runAt(( ) => {
+                self.setTimeout(stop, options.quitAfter * 1000);
+            }, 'load');
+        }
+    };
+    runAt(( ) => { start(); }, safe.String_split.call(behavior, /\s+/));
+}
+
+function replaceFetchResponseFn(
+    trusted = false,
+    pattern = '',
+    replacement = '',
+    propsToMatch = '',
+    ...varargs
+) {
+    if ( trusted !== true ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('replace-fetch-response', pattern, replacement, propsToMatch);
+    if ( pattern === '*' ) { pattern = '.*'; }
+    const rePattern = safe.patternToRegex(pattern);
+    const propNeedles = parsePropertiesToMatchFn(propsToMatch, 'url');
+    const extraArgs = safe.parseVarargs(varargs);
+    const reIncludes = extraArgs.includes ? safe.patternToRegex(extraArgs.includes) : null;
+    self.fetch = new Proxy(self.fetch, {
+        apply: function(target, thisArg, args) {
+            const fetchPromise = Reflect.apply(target, thisArg, args);
+            if ( pattern === '' ) { return fetchPromise; }
+            if ( propNeedles.size !== 0 ) {
+                const props = collateFetchArgumentsFn(...args);
+                const matched = matchObjectPropertiesFn(propNeedles, props);
+                if ( matched === undefined ) { return fetchPromise; }
+                if ( safe.logLevel > 1 ) {
+                    safe.uboLog(logPrefix, `Matched "propsToMatch":\n\t${matched.join('\n\t')}`);
+                }
+            }
+            return fetchPromise.then(responseBefore => {
+                const response = responseBefore.clone();
+                return response.text().then(textBefore => {
+                    if ( reIncludes && reIncludes.test(textBefore) === false ) {
+                        return responseBefore;
+                    }
+                    const textAfter = textBefore.replace(rePattern, replacement);
+                    if ( textAfter === textBefore ) { return responseBefore; }
+                    safe.uboLog(logPrefix, 'Replaced');
+                    const responseAfter = new Response(textAfter, {
+                        status: responseBefore.status,
+                        statusText: responseBefore.statusText,
+                        headers: responseBefore.headers,
+                    });
+                    Object.defineProperties(responseAfter, {
+                        ok: { value: responseBefore.ok },
+                        redirected: { value: responseBefore.redirected },
+                        type: { value: responseBefore.type },
+                        url: { value: responseBefore.url },
+                    });
+                    return responseAfter;
+                }).catch(reason => {
+                    safe.uboErr(logPrefix, reason);
+                    return responseBefore;
+                });
+            }).catch(reason => {
+                safe.uboErr(logPrefix, reason);
+                return fetchPromise;
+            });
+        }
+    });
+}
+
+function runAt(fn, when) {
+    const intFromReadyState = state => {
+        const targets = {
+            'loading': 1, 'asap': 1,
+            'interactive': 2, 'end': 2, '2': 2,
+            'complete': 3, 'idle': 3, '3': 3,
+        };
+        const tokens = Array.isArray(state) ? state : [ state ];
+        for ( const token of tokens ) {
+            const prop = `${token}`;
+            if ( Object.hasOwn(targets, prop) === false ) { continue; }
+            return targets[prop];
+        }
+        return 0;
+    };
+    const runAt = intFromReadyState(when);
+    if ( intFromReadyState(document.readyState) >= runAt ) {
+        fn(); return;
+    }
+    const onStateChange = ( ) => {
+        if ( intFromReadyState(document.readyState) < runAt ) { return; }
+        fn();
+        safe.removeEventListener.apply(document, args);
+    };
+    const safe = safeSelf();
+    const args = [ 'readystatechange', onStateChange, { capture: true } ];
+    safe.addEventListener.apply(document, args);
+}
+
+function runAtHtmlElementFn(fn) {
+    if ( document.documentElement ) {
+        fn();
+        return;
+    }
+    const observer = new MutationObserver(( ) => {
+        observer.disconnect();
+        fn();
+    });
+    observer.observe(document, { childList: true });
+}
+
+function safeSelf() {
+    if ( safeSelf.safe ) {
+        return safeSelf.safe;
+    }
+    const self = globalThis;
+    const safe = {
+        'Array_from': Array.from,
+        'Error': self.Error,
+        'Function_toString': Function.prototype.call.bind(self.Function.prototype.toString),
+        'Math_floor': Math.floor,
+        'Math_max': Math.max,
+        'Math_min': Math.min,
+        'Math_random': Math.random,
+        'Object': Object,
+        'Object_defineProperty': Object.defineProperty.bind(Object),
+        'Object_defineProperties': Object.defineProperties.bind(Object),
+        'Object_fromEntries': Object.fromEntries.bind(Object),
+        'Object_getOwnPropertyDescriptor': Object.getOwnPropertyDescriptor.bind(Object),
+        'Object_hasOwn': Object.hasOwn.bind(Object),
+        'Object_toString': Object.prototype.toString,
+        'RegExp': self.RegExp,
+        'RegExp_test': Function.prototype.call.bind(self.RegExp.prototype.test),
+        'RegExp_exec': self.RegExp.prototype.exec,
+        'Request_clone': self.Request.prototype.clone,
+        'String': self.String,
+        'String_fromCharCode': String.fromCharCode,
+        'String_includes': String.prototype.includes,
+        'String_split': String.prototype.split,
+        'XMLHttpRequest': self.XMLHttpRequest,
+        'XMLHttpRequest_open': Function.prototype.call.bind(self.XMLHttpRequest.prototype.open),
+        'XMLHttpRequest_send': Function.prototype.call.bind(self.XMLHttpRequest.prototype.send),
+        'addEventListener': self.EventTarget.prototype.addEventListener,
+        'removeEventListener': self.EventTarget.prototype.removeEventListener,
+        'fetch': self.fetch,
+        'JSON': self.JSON,
+        'JSON_parse': Function.prototype.call.bind(self.JSON.parse, self.JSON),
+        'JSON_stringify': Function.prototype.call.bind(self.JSON.stringify, self.JSON),
+        'structuredClone': Function.prototype.call.bind(self.structuredClone, self),
+        'log': console.log.bind(console),
+        // Properties
+        logLevel: 0,
+        // Methods
+        makeLogPrefix(...args) {
+            return this.sendToLogger && `[${args.join(' \u205D ')}]` || '';
+        },
+        uboLog(...args) {
+            if ( this.sendToLogger === undefined ) { return; }
+            if ( args === undefined || args[0] === '' ) { return; }
+            return this.sendToLogger('info', ...args);
+            
+        },
+        uboErr(...args) {
+            if ( this.sendToLogger === undefined ) { return; }
+            if ( args === undefined || args[0] === '' ) { return; }
+            return this.sendToLogger('error', ...args);
+        },
+        escapeRegexChars(s) {
+            return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        },
+        initPattern(pattern, options = {}) {
+            if ( pattern === '' ) {
+                return { matchAll: true, expect: true };
+            }
+            const expect = (options.canNegate !== true || pattern.startsWith('!') === false);
+            if ( expect === false ) {
+                pattern = pattern.slice(1);
+            }
+            const match = /^\/(.+)\/([gimsu]*)$/.exec(pattern);
+            if ( match !== null ) {
+                return {
+                    re: new this.RegExp(
+                        match[1],
+                        match[2] || options.flags
+                    ),
+                    expect,
+                };
+            }
+            if ( options.flags !== undefined ) {
+                return {
+                    re: new this.RegExp(this.escapeRegexChars(pattern),
+                        options.flags
+                    ),
+                    expect,
+                };
+            }
+            return { pattern, expect };
+        },
+        testPattern(details, haystack) {
+            if ( details.matchAll ) { return true; }
+            if ( details.re ) {
+                return this.RegExp_test(details.re, haystack) === details.expect;
+            }
+            return this.String_includes.call(`${haystack}`, details.pattern) === details.expect;
+        },
+        patternToRegex(pattern, flags = undefined, verbatim = false) {
+            if ( pattern === '' ) { return /^/; }
+            const match = /^\/(.+)\/([gimsu]*)$/.exec(pattern);
+            if ( match === null ) {
+                const reStr = this.escapeRegexChars(pattern);
+                return new RegExp(verbatim ? `^${reStr}$` : reStr, flags);
+            }
+            try {
+                return new RegExp(match[1], match[2] || undefined);
+            }
+            catch {
+            }
+            return /^/;
+        },
+        parseVarargs(varargs) {
+            const entries = varargs.reduce((out, v, i, a) => {
+                if ( i & 1 ) { return out; }
+                const rawValue = a[i+1];
+                const value = /^\d+$/.test(rawValue)
+                    ? parseInt(rawValue, 10)
+                    : rawValue;
+                out.push([ a[i], value ]);
+                return out;
+            }, []);
+            return this.Object_fromEntries(entries);
+        },
+    };
+    safeSelf.safe = safe;
+    if ( scriptletGlobals.bcSecret === undefined ) { return safe; }
+    // This is executed only when the logger is opened
+    safe.logLevel = scriptletGlobals.logLevel || 1;
+    let lastLogType = '';
+    let lastLogText = '';
+    let lastLogTime = 0;
+    safe.toLogText = (type, ...args) => {
+        if ( args.length === 0 ) { return; }
+        const strs = args.map(a => {
+            if ( typeof a === 'object' ) {
+                try { return safe.JSON_stringify(a); } catch { }
+            }
+            return `${a}`;
+        });
+        const text = `[${document.location.hostname || document.location.href}]${strs.join(' ')}`;
+        if ( text === lastLogText && type === lastLogType ) {
+            if ( (Date.now() - lastLogTime) < 5000 ) { return; }
+        }
+        lastLogType = type;
+        lastLogText = text;
+        lastLogTime = Date.now();
+        return text;
+    };
+    try {
+        const bc = new self.BroadcastChannel(scriptletGlobals.bcSecret);
+        const postMessage = self.BroadcastChannel.prototype.postMessage.bind(bc);
+        let bcBuffer = [];
+        safe.sendToLogger = (type, ...args) => {
+            const text = safe.toLogText(type, ...args);
+            if ( text === undefined ) { return; }
+            if ( bcBuffer === undefined ) {
+                return postMessage({ what: 'messageToLogger', type, text });
+            }
+            bcBuffer.push({ type, text });
+        };
+        bc.onmessage = ev => {
+            const msg = ev.data;
+            switch ( msg ) {
+            case 'iamready!':
+                if ( bcBuffer === undefined ) { break; }
+                bcBuffer.forEach(({ type, text }) =>
+                    postMessage({ what: 'messageToLogger', type, text })
+                );
+                bcBuffer = undefined;
+                break;
+            case 'setScriptletLogLevelToOne':
+                safe.logLevel = 1;
+                break;
+            case 'setScriptletLogLevelToTwo':
+                safe.logLevel = 2;
+                break;
+            }
+        };
+        postMessage('areyouready?');
+    } catch {
+        safe.sendToLogger = (type, ...args) => {
+            const text = safe.toLogText(type, ...args);
+            if ( text === undefined ) { return; }
+            safe.log(`uBO ${text}`);
+        };
+    }
+    return safe;
+}
+
+function setConstant(
+    ...args
+) {
+    setConstantFn(false, ...args);
+}
+
+function setConstantFn(
+    trusted = false,
+    chain = '',
+    rawValue = '',
+    ...varargs
+) {
+    if ( chain === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('set-constant', chain, rawValue);
+    const extraArgs = safe.parseVarargs(varargs);
+    function setConstant(chain, rawValue) {
+        const trappedProp = (( ) => {
+            const pos = chain.lastIndexOf('.');
+            if ( pos === -1 ) { return chain; }
+            return chain.slice(pos+1);
+        })();
+        const cloakFunc = fn => {
+            safe.Object_defineProperty(fn, 'name', { value: trappedProp });
+            return new Proxy(fn, {
+                defineProperty(target, prop) {
+                    if ( prop !== 'toString' ) {
+                        return Reflect.defineProperty(...arguments);
+                    }
+                    return true;
+                },
+                deleteProperty(target, prop) {
+                    if ( prop !== 'toString' ) {
+                        return Reflect.deleteProperty(...arguments);
+                    }
+                    return true;
+                },
+                get(target, prop) {
+                    if ( prop === 'toString' ) {
+                        return function() {
+                            return `function ${trappedProp}() { [native code] }`;
+                        }.bind(null);
+                    }
+                    return Reflect.get(...arguments);
+                },
+            });
+        };
+        if ( trappedProp === '' ) { return; }
+        const thisScript = document.currentScript;
+        let normalValue = validateConstantFn(trusted, rawValue, extraArgs);
+        if ( rawValue === 'noopFunc' || rawValue === 'trueFunc' || rawValue === 'falseFunc' ) {
+            normalValue = cloakFunc(normalValue);
+        }
+        let aborted = false;
+        const mustAbort = function(v) {
+            if ( trusted ) { return false; }
+            if ( aborted ) { return true; }
+            aborted =
+                (v !== undefined && v !== null) &&
+                (normalValue !== undefined && normalValue !== null) &&
+                (typeof v !== typeof normalValue);
+            if ( aborted ) {
+                safe.uboLog(logPrefix, `Aborted because value set to ${v}`);
+            }
+            return aborted;
+        };
+        // https://github.com/uBlockOrigin/uBlock-issues/issues/156
+        //   Support multiple trappers for the same property.
+        const trapProp = function(owner, prop, configurable, handler) {
+            if ( handler.init(configurable ? owner[prop] : normalValue) === false ) { return; }
+            const odesc = safe.Object_getOwnPropertyDescriptor(owner, prop);
+            let prevGetter, prevSetter;
+            if ( odesc instanceof safe.Object ) {
+                owner[prop] = normalValue;
+                if ( odesc.get instanceof Function ) {
+                    prevGetter = odesc.get;
+                }
+                if ( odesc.set instanceof Function ) {
+                    prevSetter = odesc.set;
+                }
+            }
+            try {
+                safe.Object_defineProperty(owner, prop, {
+                    configurable,
+                    get() {
+                        if ( prevGetter !== undefined ) {
+                            prevGetter();
+                        }
+                        return handler.getter();
+                    },
+                    set(a) {
+                        if ( prevSetter !== undefined ) {
+                            prevSetter(a);
+                        }
+                        handler.setter(a);
+                    }
+                });
+                safe.uboLog(logPrefix, 'Trap installed');
+            } catch(ex) {
+                safe.uboErr(logPrefix, ex);
+            }
+        };
+        const trapChain = function(owner, chain) {
+            const pos = chain.indexOf('.');
+            if ( pos === -1 ) {
+                trapProp(owner, chain, false, {
+                    v: undefined,
+                    init: function(v) {
+                        if ( mustAbort(v) ) { return false; }
+                        this.v = v;
+                        return true;
+                    },
+                    getter: function() {
+                        if ( document.currentScript === thisScript ) {
+                            return this.v;
+                        }
+                        safe.uboLog(logPrefix, 'Property read');
+                        return normalValue;
+                    },
+                    setter: function(a) {
+                        if ( mustAbort(a) === false ) { return; }
+                        normalValue = a;
+                    }
+                });
+                return;
+            }
+            const prop = chain.slice(0, pos);
+            const v = owner[prop];
+            chain = chain.slice(pos + 1);
+            if ( v instanceof safe.Object || typeof v === 'object' && v !== null ) {
+                trapChain(v, chain);
+                return;
+            }
+            trapProp(owner, prop, true, {
+                v: undefined,
+                init: function(v) {
+                    this.v = v;
+                    return true;
+                },
+                getter: function() {
+                    return this.v;
+                },
+                setter: function(a) {
+                    this.v = a;
+                    if ( a instanceof safe.Object ) {
+                        trapChain(a, chain);
+                    }
+                }
+            });
+        };
+        trapChain(window, chain);
+    }
+    runAt(( ) => {
+        setConstant(chain, rawValue);
+    }, extraArgs.runAt);
+}
+
+function spoofCSS(
+    selector,
+    ...args
+) {
+    if ( typeof selector !== 'string' ) { return; }
+    if ( selector === '' ) { return; }
+    const toCamelCase = s => s.replace(/-[a-z]/g, s => s.charAt(1).toUpperCase());
+    const propToValueMap = new Map();
+    const privatePropToValueMap = new Map();
+    for ( let i = 0; i < args.length; i += 2 ) {
+        const prop = toCamelCase(args[i+0]);
+        if ( prop === '' ) { break; }
+        const value = args[i+1];
+        if ( typeof value !== 'string' ) { break; }
+        if ( prop.charCodeAt(0) === 0x5F /* _ */ ) {
+            privatePropToValueMap.set(prop, value);
+        } else {
+            propToValueMap.set(prop, value);
+        }
+    }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('spoof-css', selector, ...args);
+    const instanceProperties = [ 'cssText', 'length', 'parentRule' ];
+    const spoofStyle = (prop, real) => {
+        const normalProp = toCamelCase(prop);
+        const shouldSpoof = propToValueMap.has(normalProp);
+        const value = shouldSpoof ? propToValueMap.get(normalProp) : real;
+        if ( shouldSpoof ) {
+            safe.uboLog(logPrefix, `Spoofing ${prop} to ${value}`);
+        }
+        return value;
+    };
+    const cloackFunc = (fn, thisArg, name) => {
+        const trap = fn.bind(thisArg);
+        Object.defineProperty(trap, 'name', { value: name });
+        Object.defineProperty(trap, 'toString', {
+            value: ( ) => `function ${name}() { [native code] }`
+        });
+        return trap;
+    };
+    self.getComputedStyle = new Proxy(self.getComputedStyle, {
+        apply: function(target, thisArg, args) {
+            // eslint-disable-next-line no-debugger
+            if ( privatePropToValueMap.has('_debug') ) { debugger; }
+            const style = Reflect.apply(target, thisArg, args);
+            const targetElements = new WeakSet(document.querySelectorAll(selector));
+            if ( targetElements.has(args[0]) === false ) { return style; }
+            const proxiedStyle = new Proxy(style, {
+                get(target, prop) {
+                    if ( typeof target[prop] === 'function' ) {
+                        if ( prop === 'getPropertyValue' ) {
+                            return cloackFunc(function getPropertyValue(prop) {
+                                return spoofStyle(prop, target[prop]);
+                            }, target, 'getPropertyValue');
+                        }
+                        return cloackFunc(target[prop], target, prop);
+                    }
+                    if ( instanceProperties.includes(prop) ) {
+                        return Reflect.get(target, prop);
+                    }
+                    return spoofStyle(prop, Reflect.get(target, prop));
+                },
+                getOwnPropertyDescriptor(target, prop) {
+                    if ( propToValueMap.has(prop) ) {
+                        return {
+                            configurable: true,
+                            enumerable: true,
+                            value: propToValueMap.get(prop),
+                            writable: true,
+                        };
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            return proxiedStyle;
+        },
+        get(target, prop) {
+            if ( prop === 'toString' ) {
+                return target.toString.bind(target);
+            }
+            return Reflect.get(target, prop);
+        },
+    });
+    Element.prototype.getBoundingClientRect = new Proxy(Element.prototype.getBoundingClientRect, {
+        apply: function(target, thisArg, args) {
+            // eslint-disable-next-line no-debugger
+            if ( privatePropToValueMap.has('_debug') ) { debugger; }
+            const rect = Reflect.apply(target, thisArg, args);
+            const targetElements = new WeakSet(document.querySelectorAll(selector));
+            if ( targetElements.has(thisArg) === false ) { return rect; }
+            let { x, y, height, width } = rect;
+            if ( privatePropToValueMap.has('_rectx') ) {
+                x = parseFloat(privatePropToValueMap.get('_rectx'));
+            }
+            if ( privatePropToValueMap.has('_recty') ) {
+                y = parseFloat(privatePropToValueMap.get('_recty'));
+            }
+            if ( privatePropToValueMap.has('_rectw') ) {
+                width = parseFloat(privatePropToValueMap.get('_rectw'));
+            } else if ( propToValueMap.has('width') ) {
+                width = parseFloat(propToValueMap.get('width'));
+            }
+            if ( privatePropToValueMap.has('_recth') ) {
+                height = parseFloat(privatePropToValueMap.get('_recth'));
+            } else if ( propToValueMap.has('height') ) {
+                height = parseFloat(propToValueMap.get('height'));
+            }
+            return new self.DOMRect(x, y, width, height);
+        },
+        get(target, prop) {
+            if ( prop === 'toString' ) {
+                return target.toString.bind(target);
+            }
+            return Reflect.get(target, prop);
+        },
+    });
+}
+
+function trapPropertyFn(propChain, handler, options = {}) {
+    if ( propChain === '' ) { return; }
+    let owner = self;
+    let prop = propChain;
+    for (;;) {
+        const pos = prop.indexOf('.');
+        if ( pos === -1 ) { break; }
+        owner = owner[prop.slice(0, pos)];
+        if ( owner instanceof Object === false ) { return; }
+        prop = prop.slice(pos + 1);
+    }
+    const safe = safeSelf();
+    if ( trapPropertyFn.db === undefined ) {
+        trapPropertyFn.db = new WeakMap();
+        trapPropertyFn.entryFromContext = (owner, prop) => {
+            const handlers = trapPropertyFn.db.get(owner);
+            return handlers?.get(prop);
+        };
+        trapPropertyFn.getter = (owner, prop) => {
+            const entry = trapPropertyFn.entryFromContext(owner, prop);
+            if ( entry === undefined ) { return; }
+            let r = entry.value;
+            for ( const desc of entry.stack ) {
+                try { r = desc.get.call(owner); } catch (e) {
+                    if ( entry.canThrow ) { throw e; }
+                }
+            }
+            return r;
+        };
+        trapPropertyFn.setter = (owner, prop, value) => {
+            const entry = trapPropertyFn.entryFromContext(owner, prop);
+            if ( entry === undefined ) { return; }
+            entry.value = value;
+            for ( const desc of entry.stack ) {
+                try { desc.set.call(owner, value); } catch (e) {
+                    if ( entry.canThrow ) { throw e; }
+                }
+            }
+        };
+    }
+    const { db } = trapPropertyFn;
+    const handlers = db.get(owner) || new Map();
+    if ( handlers.size === 0 ) {
+        db.set(owner, handlers);
+    }
+    const entry = handlers.get(prop) || {
+        value: owner[prop],
+        stack: [],
+    };
+    entry.stack.push(handler);
+    if ( entry.stack.length > 1 ) { return entry.value; }
+    Object.assign(entry, options);
+    handlers.set(prop, entry);
+    const desc = safe.Object_getOwnPropertyDescriptor(owner, prop);
+    if ( desc instanceof safe.Object ) {
+        if ( desc.get || desc.set ) {
+            entry.stack.push(desc);
+        }
+    }
+    try {
+        safe.Object_defineProperty(owner, prop, {
+            get() {
+                return trapPropertyFn.getter(owner, prop);
+            },
+            set(value) {
+                trapPropertyFn.setter(owner, prop, value);
+            }
+        });
+    } catch {
+    }
+    return entry.value;
+}
+
+function trustedEditInboundObject(propChain = '', argPos = '', jsonq = '') {
+    editInboundObjectFn(true, propChain, argPos, jsonq);
+}
+
+function trustedJsonEdit(jsonq = '', ...varargs) {
+    jsonEditFn(true, jsonq, ...varargs);
+}
+
+function trustedJsonEditFetchResponse(jsonq = '', ...args) {
+    jsonEditFetchResponseFn(true, jsonq, ...args);
+}
+
+function trustedJsonEditXhrResponse(jsonq = '', ...args) {
+    jsonEditXhrResponseFn(true, jsonq, ...args);
+}
+
+function trustedOverrideElementMethod(
+    methodPath = '',
+    selector = '',
+    disposition = '',
+    ...varargs
+) {
+    if ( methodPath === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('trusted-override-element-method', methodPath, selector, disposition);
+    const extraArgs = safe.parseVarargs(varargs);
+    proxyApplyFn(methodPath, function(context) {
+        let override = selector === '';
+        if ( override === false ) {
+            const { thisArg } = context;
+            try {
+                override = thisArg.closest(selector) === thisArg;
+            } catch {
+            }
+        }
+        if ( override === false ) {
+            return context.reflect();
+        }
+        safe.uboLog(logPrefix, 'Overridden');
+        if ( disposition === '' ) { return; }
+        if ( disposition === 'debug' && safe.logLevel !== 0 ) {
+            debugger; // eslint-disable-line no-debugger
+        }
+        if ( disposition === 'throw' ) {
+            throw new ReferenceError();
+        }
+        return validateConstantFn(true, disposition, extraArgs);
+    });
+}
+
+function trustedPreventDomBypass(
+    methodPath = '',
+    targetProp = ''
+) {
+    if ( methodPath === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('trusted-prevent-dom-bypass', methodPath, targetProp);
+    const elemQSA = self.Element.prototype.querySelectorAll;
+    const fragQSA = self.DocumentFragment.prototype.querySelectorAll;
+    proxyApplyFn(methodPath, function(context) {
+        // Collect embedded contexts nested in the inserted nodes before the
+        // call, since a DocumentFragment is emptied once inserted.
+        const elems = new Set();
+        for ( const arg of context.callArgs ) {
+            let descendants;
+            if ( arg instanceof HTMLElement ) {
+                elems.add(arg);
+                descendants = elemQSA.call(arg, 'iframe,frame,object');
+            } else if ( arg instanceof DocumentFragment ) {
+                descendants = fragQSA.call(arg, 'iframe,frame,object');
+            }
+            if ( descendants === undefined ) { continue; }
+            for ( const elem of descendants ) { elems.add(elem); }
+        }
+        const r = context.reflect();
+        if ( elems.size === 0 ) { return r; }
+        for ( const elem of elems ) {
+            try {
+                if ( `${elem.contentWindow}` !== '[object Window]' ) { continue; }
+                if ( elem.contentWindow.location.href !== 'about:blank' ) {
+                    if ( elem.contentWindow.location.href !== self.location.href ) {
+                        continue;
+                    }
+                }
+                if ( targetProp !== '' ) {
+                    const chains = targetProp.split(/\s+/);
+                    for ( let chain of chains ) {
+                        let me = self, it = elem.contentWindow;
+                        for (;;) {
+                            const pos = chain.indexOf('.');
+                            if ( pos === -1 ) { break; }
+                            const prop = chain.slice(0, pos);
+                            me = me[prop]; it = it[prop];
+                            chain = chain.slice(pos+1);
+                        }
+                        it[chain] = me[chain];
+                    }
+                } else {
+                    // Hand out the parent context only while the embedded
+                    // context is same-origin (i.e. usable for a bypass); once
+                    // it has navigated cross-origin, give back the real one so
+                    // that legitimate embeds (postMessage etc.) keep working.
+                    const realWin = elem.contentWindow;
+                    Object.defineProperty(elem, 'contentWindow', {
+                        get() {
+                            try { void realWin.location.href; } catch { return realWin; }
+                            return self;
+                        },
+                    });
+                }
+                safe.uboLog(logPrefix, 'Bypass prevented');
+            } catch {
+            }
+        }
+        return r;
+    });
+}
+
+function trustedPreventFetch(...args) {
+    preventFetchFn(true, ...args);
+}
+
+function trustedPreventXhr(...args) {
+    preventXhrFn(true, ...args);
+}
+
+function trustedReplaceArgument(
+    propChain = '',
+    argposRaw = '',
+    argraw = '',
+    ...varargs
+) {
+    if ( propChain === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('trusted-replace-argument', propChain, argposRaw, argraw);
+    const argoffset = parseInt(argposRaw, 10) || 0;
+    const extraArgs = safe.parseVarargs(varargs);
+    let replacer;
+    if ( argraw.startsWith('repl:/') ) {
+        const parsed = parseReplaceFn(argraw.slice(5));
+        if ( parsed === undefined ) { return; }
+        replacer = arg => `${arg}`.replace(replacer.re, replacer.replacement);
+        Object.assign(replacer, parsed);
+    } else if ( argraw.startsWith('add:') ) {
+        const delta = parseFloat(argraw.slice(4));
+        if ( isNaN(delta) ) { return; }
+        replacer = arg => Number(arg) + delta;
+    } else {
+        const value = validateConstantFn(true, argraw, extraArgs);
+        replacer = ( ) => value;
+    }
+    const reCondition = extraArgs.condition
+        ? safe.patternToRegex(`${extraArgs.condition}`)
+        : /^/;
+    const getArg = context => {
+        if ( argposRaw === 'this' ) { return context.thisArg; }
+        const { callArgs } = context;
+        const argpos = argoffset >= 0 ? argoffset : callArgs.length - argoffset;
+        if ( argpos < 0 || argpos >= callArgs.length ) { return; }
+        context.private = { argpos };
+        return callArgs[argpos];
+    };
+    const setArg = (context, value) => {
+        if ( argposRaw === 'this' ) {
+            if ( value !== context.thisArg ) {
+                context.thisArg = value;
+            }
+        } else if ( context.private ) {
+            context.callArgs[context.private.argpos] = value;
+        }
+    };
+    proxyApplyFn(propChain, function(context) {
+        if ( argposRaw === '' ) {
+            safe.uboLog(logPrefix, `Arguments:\n${context.callArgs.join('\n')}`);
+            return context.reflect();
+        }
+        const argBefore = getArg(context);
+        if ( extraArgs.condition !== undefined ) {
+            if ( safe.RegExp_test(reCondition, argBefore) === false ) {
+                return context.reflect();
+            }
+        }
+        const argAfter = replacer(argBefore);
+        if ( argAfter !== argBefore ) {
+            setArg(context, argAfter);
+            safe.uboLog(logPrefix, 'Replaced argument:\nBefore:', argBefore, '\nAfter:', argAfter);
+        }
+        return context.reflect();
+    });
+}
+
+function trustedReplaceFetchResponse(...args) {
+    replaceFetchResponseFn(true, ...args);
+}
+
+function trustedReplaceOutboundText(
+    propChain = '',
+    rawPattern = '',
+    rawReplacement = '',
+    ...varargs
+) {
+    if ( propChain === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('trusted-replace-outbound-text', propChain, rawPattern, rawReplacement, ...varargs);
+    const rePattern = safe.patternToRegex(rawPattern);
+    const replacement = rawReplacement.startsWith('json:')
+        ? safe.JSON_parse(rawReplacement.slice(5))
+        : rawReplacement;
+    const extraArgs = safe.parseVarargs(varargs);
+    const reCondition = safe.patternToRegex(extraArgs.condition || '');
+    proxyApplyFn(propChain, function(context) {
+        const encodedTextBefore = context.reflect();
+        let textBefore = encodedTextBefore;
+        if ( extraArgs.encoding === 'base64' ) {
+            try { textBefore = self.atob(encodedTextBefore); }
+            catch { return encodedTextBefore; }
+        }
+        if ( rawPattern === '' ) {
+            safe.uboLog(logPrefix, 'Decoded outbound text:\n', textBefore);
+            return encodedTextBefore;
+        }
+        reCondition.lastIndex = 0;
+        if ( reCondition.test(textBefore) === false ) { return encodedTextBefore; }
+        const textAfter = textBefore.replace(rePattern, replacement);
+        if ( textAfter === textBefore ) { return encodedTextBefore; }
+        safe.uboLog(logPrefix, 'Matched and replaced');
+        if ( safe.logLevel > 1 ) {
+            safe.uboLog(logPrefix, 'Modified decoded outbound text:\n', textAfter);
+        }
+        let encodedTextAfter = textAfter;
+        if ( extraArgs.encoding === 'base64' ) {
+            encodedTextAfter = self.btoa(textAfter);
+        }
+        return encodedTextAfter;
+    });
+}
+
+function trustedReplaceXhrResponse(
+    pattern = '',
+    replacement = '',
+    propsToMatch = '',
+    ...varargs
+) {
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('trusted-replace-xhr-response', pattern, replacement, propsToMatch);
+    const xhrInstances = new WeakMap();
+    if ( pattern === '*' ) { pattern = '.*'; }
+    const rePattern = safe.patternToRegex(pattern);
+    const propNeedles = parsePropertiesToMatchFn(propsToMatch, 'url');
+    const extraArgs = safe.parseVarargs(varargs);
+    const reIncludes = extraArgs.includes ? safe.patternToRegex(extraArgs.includes) : null;
+    self.XMLHttpRequest = class extends self.XMLHttpRequest {
+        open(method, url, ...args) {
+            const outerXhr = this;
+            const xhrDetails = { method, url };
+            let outcome = 'match';
+            if ( propNeedles.size !== 0 ) {
+                if ( matchObjectPropertiesFn(propNeedles, xhrDetails) === undefined ) {
+                    outcome = 'nomatch';
+                }
+            }
+            if ( outcome === 'match' ) {
+                if ( safe.logLevel > 1 ) {
+                    safe.uboLog(logPrefix, `Matched "propsToMatch"`);
+                }
+                xhrInstances.set(outerXhr, xhrDetails);
+            }
+            return super.open(method, url, ...args);
+        }
+        get response() {
+            const innerResponse = super.response;
+            const xhrDetails = xhrInstances.get(this);
+            if ( xhrDetails === undefined ) {
+                return innerResponse;
+            }
+            const responseLength = typeof innerResponse === 'string'
+                ? innerResponse.length
+                : undefined;
+            if ( xhrDetails.lastResponseLength !== responseLength ) {
+                xhrDetails.response = undefined;
+                xhrDetails.lastResponseLength = responseLength;
+            }
+            if ( xhrDetails.response !== undefined ) {
+                return xhrDetails.response;
+            }
+            if ( typeof innerResponse !== 'string' ) {
+                return (xhrDetails.response = innerResponse);
+            }
+            if ( reIncludes && reIncludes.test(innerResponse) === false ) {
+                return (xhrDetails.response = innerResponse);
+            }
+            const textBefore = innerResponse;
+            const textAfter = textBefore.replace(rePattern, replacement);
+            if ( textAfter !== textBefore ) {
+                safe.uboLog(logPrefix, 'Match');
+            }
+            return (xhrDetails.response = textAfter);
+        }
+        get responseText() {
+            const response = this.response;
+            if ( typeof response !== 'string' ) {
+                return super.responseText;
+            }
+            return response;
+        }
+    };
+}
+
+function trustedSetConstant(
+    ...args
+) {
+    setConstantFn(true, ...args);
+}
+
+function trustedSuppressNativeMethod(
+    methodPath = '',
+    signature = '',
+    how = '',
+    stack = ''
+) {
+    if ( methodPath === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('trusted-suppress-native-method', methodPath, signature, how, stack);
+    const signatureArgs = safe.String_split.call(signature, /\s*\|\s*/).map(v => {
+        if ( /^".*"$/.test(v) ) {
+            return { type: 'pattern', re: safe.patternToRegex(v.slice(1, -1)) };
+        }
+        if ( /^\/.+\/$/.test(v) ) {
+            return { type: 'pattern', re: safe.patternToRegex(v) };
+        }
+        if ( v === 'false' ) {
+            return { type: 'exact', value: false };
+        }
+        if ( v === 'true' ) {
+            return { type: 'exact', value: true };
+        }
+        if ( v === 'null' ) {
+            return { type: 'exact', value: null };
+        }
+        if ( v === 'undefined' ) {
+            return { type: 'exact', value: undefined };
+        }
+    });
+    const stackNeedle = safe.initPattern(stack, { canNegate: true });
+    proxyApplyFn(methodPath, function(context) {
+        const { callArgs } = context;
+        if ( signature === '' ) {
+            safe.uboLog(logPrefix, `Arguments:\n${callArgs.join('\n')}`);
+            return context.reflect();
+        }
+        for ( let i = 0; i < signatureArgs.length; i++ ) {
+            const signatureArg = signatureArgs[i];
+            if ( signatureArg === undefined ) { continue; }
+            const targetArg = i < callArgs.length ? callArgs[i] : undefined;
+            if ( signatureArg.type === 'exact' ) {
+                if ( targetArg !== signatureArg.value ) {
+                    return context.reflect();
+                }
+            }
+            if ( signatureArg.type === 'pattern' ) {
+                if ( safe.RegExp_test(signatureArg.re, targetArg) === false ) {
+                    return context.reflect();
+                }
+            }
+        }
+        if ( stackNeedle.matchAll !== true ) {
+            const logLevel = safe.logLevel > 1 ? 'all' : '';
+            if ( matchesStackTraceFn(stackNeedle, logLevel) === false ) {
+                return context.reflect();
+            }
+        }
+        if ( how === 'debug' ) {
+            debugger; // eslint-disable-line no-debugger
+            return context.reflect();
+        }
+        safe.uboLog(logPrefix, `Suppressed:\n${callArgs.join('\n')}`);
+        if ( how === 'abort' ) {
+            throw new ReferenceError();
+        }
+    });
+}
+
+function validateConstantFn(trusted, raw, extraArgs = {}) {
+    const safe = safeSelf();
+    let value;
+    if ( raw === 'undefined' ) {
+        value = undefined;
+    } else if ( raw === 'false' ) {
+        value = false;
+    } else if ( raw === 'true' ) {
+        value = true;
+    } else if ( raw === 'null' ) {
+        value = null;
+    } else if ( raw === "''" || raw === '' ) {
+        value = '';
+    } else if ( raw === '[]' || raw === 'emptyArr' ) {
+        value = [];
+    } else if ( raw === '{}' || raw === 'emptyObj' ) {
+        value = {};
+    } else if ( raw === 'noopFunc' ) {
+        value = function(){};
+    } else if ( raw === 'trueFunc' ) {
+        value = function(){ return true; };
+    } else if ( raw === 'falseFunc' ) {
+        value = function(){ return false; };
+    } else if ( raw === 'throwFunc' ) {
+        value = function(){ throw ''; };
+    } else if ( /^-?\d+$/.test(raw) ) {
+        value = parseInt(raw);
+        if ( isNaN(raw) ) { return; }
+        if ( Math.abs(raw) > 0x7FFF ) { return; }
+    } else if ( trusted ) {
+        if ( raw.startsWith('json:') ) {
+            try { value = safe.JSON_parse(raw.slice(5)); } catch { return; }
+        } else if ( raw.startsWith('{') && raw.endsWith('}') ) {
+            try { value = safe.JSON_parse(raw).value; } catch { return; }
+        }
+    } else {
+        return;
+    }
+    if ( extraArgs.as !== undefined ) {
+        if ( extraArgs.as === 'function' ) {
+            return ( ) => value;
+        } else if ( extraArgs.as === 'callback' ) {
+            return ( ) => (( ) => value);
+        } else if ( extraArgs.as === 'resolved' ) {
+            return Promise.resolve(value);
+        } else if ( extraArgs.as === 'rejected' ) {
+            return Promise.reject(value);
+        }
+    }
+    return value;
+}
+
+function xmlPrune(
+    selector = '',
+    selectorCheck = '',
+    urlPattern = '',
+    ...varargs
+) {
+    if ( typeof selector !== 'string' ) { return; }
+    if ( selector === '' ) { return; }
+    const safe = safeSelf();
+    const logPrefix = safe.makeLogPrefix('xml-prune', selector, selectorCheck, urlPattern);
+    const reUrl = safe.patternToRegex(urlPattern);
+    const extraArgs = safe.parseVarargs(varargs);
+    const queryAll = (xmlDoc, selector) => {
+        const isXpath = /^xpath\(.+\)$/.test(selector);
+        if ( isXpath === false ) {
+            return Array.from(xmlDoc.querySelectorAll(selector));
+        }
+        const xpr = xmlDoc.evaluate(
+            selector.slice(6, -1),
+            xmlDoc,
+            null,
+            XPathResult.UNORDERED_NODE_SNAPSHOT_TYPE,
+            null
+        );
+        const out = [];
+        for ( let i = 0; i < xpr.snapshotLength; i++ ) {
+            const node = xpr.snapshotItem(i);
+            out.push(node);
+        }
+        return out;
+    };
+    const pruneFromDoc = xmlDoc => {
+        try {
+            if ( selectorCheck !== '' && xmlDoc.querySelector(selectorCheck) === null ) {
+                return xmlDoc;
+            }
+            if ( extraArgs.logdoc ) {
+                const serializer = new XMLSerializer();
+                safe.uboLog(logPrefix, `Document is\n\t${serializer.serializeToString(xmlDoc)}`);
+            }
+            const items = queryAll(xmlDoc, selector);
+            if ( items.length === 0 ) { return xmlDoc; }
+            safe.uboLog(logPrefix, `Removing ${items.length} items`);
+            for ( const item of items ) {
+                if ( item.nodeType === 1 ) {
+                    item.remove();
+                } else if ( item.nodeType === 2 ) {
+                    item.ownerElement.removeAttribute(item.nodeName);
+                }
+                safe.uboLog(logPrefix, `${item.constructor.name}.${item.nodeName} removed`);
+            }
+        } catch(ex) {
+            safe.uboErr(logPrefix, `Error: ${ex}`);
+        }
+        return xmlDoc;
+    };
+    const pruneFromText = text => {
+        if ( (/^\s*</.test(text) && />\s*$/.test(text)) === false ) {
+            return text;
+        }
+        try {
+            const xmlParser = new DOMParser();
+            const xmlDoc = xmlParser.parseFromString(text, 'text/xml');
+            pruneFromDoc(xmlDoc);
+            const serializer = new XMLSerializer();
+            text = serializer.serializeToString(xmlDoc);
+        } catch {
+        }
+        return text;
+    };
+    const urlFromArg = arg => {
+        if ( typeof arg === 'string' ) { return arg; }
+        if ( arg instanceof Request ) { return arg.url; }
+        return String(arg);
+    };
+    self.fetch = new Proxy(self.fetch, {
+        apply: function(target, thisArg, args) {
+            const fetchPromise = Reflect.apply(target, thisArg, args);
+            if ( reUrl.test(urlFromArg(args[0])) === false ) {
+                return fetchPromise;
+            }
+            return fetchPromise.then(responseBefore => {
+                const response = responseBefore.clone();
+                return response.text().then(text => {
+                    const responseAfter = new Response(pruneFromText(text), {
+                        status: responseBefore.status,
+                        statusText: responseBefore.statusText,
+                        headers: responseBefore.headers,
+                    });
+                    Object.defineProperties(responseAfter, {
+                        ok: { value: responseBefore.ok },
+                        redirected: { value: responseBefore.redirected },
+                        type: { value: responseBefore.type },
+                        url: { value: responseBefore.url },
+                    });
+                    return responseAfter;
+                }).catch(( ) =>
+                    responseBefore
+                );
+            });
+        }
+    });
+    modifyXhrResponseFn(urlPattern, (xhr, before) => {
+        if ( before instanceof XMLDocument ) {
+            return pruneFromDoc(before);
+        }
+        if ( typeof before === 'string' ) {
+            return pruneFromText(before);
+        }
+        return before;
+    });
+}
+
+function zeta_1cb5126017a145468104803a6ca754d2() { // fingerprint2.js
+// Reference:
+// https://github.com/fingerprintjs/fingerprintjs/tree/v2
+
+(function() {
+    'use strict';
+    const hex32 = len => {
+        return Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
+            .toString(16)
+            .slice(-len)
+            .padStart(len, '0');
+    };
+    const browserId = `${hex32(8)}${hex32(8)}${hex32(8)}${hex32(8)}`;
+    const fp2 = function(){};
+    fp2.get = function(opts, cb) {
+        if ( !cb  ) { cb = opts; }
+        setTimeout(( ) => { cb([]); }, 1);
+    };
+    fp2.getPromise = function() {
+        return Promise.resolve([]);
+    };
+    fp2.getV18 = function() {
+        return browserId;
+    };
+    fp2.x64hash128 = function() {
+        return browserId;
+    };
+    fp2.prototype = {
+        get: function(opts, cb) {
+            if ( !cb  ) { cb = opts; }
+            setTimeout(( ) => { cb(browserId, []); }, 1);
+        },
+    };
+    self.Fingerprint2 = self.Fingerprint = fp2;
+})();
+}
+
+function zeta_b86df9141f7c4a99a2da7b5eb15b0bbe() { // google-ima.js
+'use strict';
+
+
+
+
+
+if (!window.google || !window.google.ima || !window.google.ima.VERSION) {
+  const VERSION = "3.764.0";
+  const ima = {};
+
+  class AdDisplayContainer {
+    constructor(containerElement) {
+      const divElement = document.createElement("div");
+      divElement.style.setProperty("display", "none", "important");
+      divElement.style.setProperty("visibility", "collapse", "important");
+      containerElement.appendChild(divElement);
+    }
+    destroy() {}
+    initialize() {}
+  }
+
+  class ImaSdkSettings {
+    constructor() {
+      this.c = true;
+      this.f = {};
+      this.i = false;
+      this.l = "";
+      this.p = "";
+      this.r = 0;
+      this.t = "";
+      this.v = "";
+    }
+    getCompanionBackfill() {}
+    getDisableCustomPlaybackForIOS10Plus() {
+      return this.i;
+    }
+    getFeatureFlags() {
+      return this.f;
+    }
+    getLocale() {
+      return this.l;
+    }
+    getNumRedirects() {
+      return this.r;
+    }
+    getPlayerType() {
+      return this.t;
+    }
+    getPlayerVersion() {
+      return this.v;
+    }
+    getPpid() {
+      return this.p;
+    }
+    isCookiesEnabled() {
+      return this.c;
+    }
+    setAutoPlayAdBreaks() {}
+    setCompanionBackfill() {}
+    setCookiesEnabled(c) {
+      this.c = !!c;
+    }
+    setDisableCustomPlaybackForIOS10Plus(i) {
+      this.i = !!i;
+    }
+    setFeatureFlags(f) {
+      this.f = f;
+    }
+    setLocale(l) {
+      this.l = l;
+    }
+    setNumRedirects(r) {
+      this.r = r;
+    }
+    setPlayerType(t) {
+      this.t = t;
+    }
+    setPlayerVersion(v) {
+      this.v = v;
+    }
+    setPpid(p) {
+      this.p = p;
+    }
+    setSessionId() {}
+    setVpaidAllowed() {}
+    setVpaidMode() {}
+
+    // https://github.com/uBlockOrigin/uBlock-issues/issues/2265#issuecomment-1637094149
+    getDisableFlashAds() {
+    }
+    setDisableFlashAds() {
+    }
+  }
+  ImaSdkSettings.CompanionBackfillMode = {
+    ALWAYS: "always",
+    ON_MASTER_AD: "on_master_ad",
+  };
+  ImaSdkSettings.VpaidMode = {
+    DISABLED: 0,
+    ENABLED: 1,
+    INSECURE: 2,
+  };
+
+  class EventHandler {
+    constructor() {
+      this.listeners = new Map();
+    }
+
+    _dispatch(e) {
+      let listeners = this.listeners.get(e.type);
+      listeners = listeners ? Array.from(listeners.values()) : [];
+      for (const listener of listeners) {
+        try {
+          listener(e);
+        } catch (r) {
+          console.error(r);
+        }
+      }
+    }
+
+    addEventListener(types, c, options, context) {
+      if (!Array.isArray(types)) {
+        types = [types];
+      }
+
+      for (const t of types) {
+        if (!this.listeners.has(t)) {
+          this.listeners.set(t, new Map());
+        }
+        this.listeners.get(t).set(c, c.bind(context || this));
+      }
+    }
+
+    removeEventListener(types, c) {
+      if (!Array.isArray(types)) {
+        types = [types];
+      }
+
+      for (const t of types) {
+        const typeSet = this.listeners.get(t);
+        if (typeSet) {
+          typeSet.delete(c);
+        }
+      }
+    }
+  }
+
+  class AdsLoader extends EventHandler {
+    constructor() {
+      super();
+      this.settings = new ImaSdkSettings();
+    }
+    contentComplete() {}
+    destroy() {}
+    getSettings() {
+      return this.settings;
+    }
+    getVersion() {
+      return VERSION;
+    }
+    requestAds(_r, _c) {
+      requestAnimationFrame(() => {
+        const { ADS_MANAGER_LOADED } = AdsManagerLoadedEvent.Type;
+        const event = new ima.AdsManagerLoadedEvent(ADS_MANAGER_LOADED, _r, _c);
+        this._dispatch(event);
+      });
+      const error = new ima.AdError(
+        "adPlayError",
+        1205, 1205,
+        "The browser prevented playback initiated without user interaction.",
+        _r, _c
+      );
+      requestAnimationFrame( () => {
+        this._dispatch(new ima.AdErrorEvent(error));
+      });
+    }
+  }
+
+  class AdsManager extends EventHandler {
+    constructor() {
+      super();
+      this.volume = 1;
+      this._enablePreloading = false;
+    }
+    collapse() {}
+    configureAdsManager() {}
+    destroy() {}
+    discardAdBreak() {}
+    expand() {}
+    focus() {}
+    getAdSkippableState() {
+      return false;
+    }
+    getCuePoints() {
+      return [0];
+    }
+    getCurrentAd() {
+      return currentAd;
+    }
+    getCurrentAdCuePoints() {
+      return [];
+    }
+    getRemainingTime() {
+      return 0;
+    }
+    getVolume() {
+      return this.volume;
+    }
+    init() {
+      if (this._enablePreloading) {
+        this._dispatch(new ima.AdEvent(AdEvent.Type.LOADED));
+      }
+    }
+    isCustomClickTrackingUsed() {
+      return false;
+    }
+    isCustomPlaybackUsed() {
+      return false;
+    }
+    pause() {}
+    requestNextAdBreak() {}
+    resize() {}
+    resume() {}
+    setVolume(v) {
+      this.volume = v;
+    }
+    skip() {}
+    start() {
+      requestAnimationFrame(() => {
+        for (const type of [
+          AdEvent.Type.LOADED,
+          AdEvent.Type.STARTED,
+          AdEvent.Type.CONTENT_PAUSE_REQUESTED,
+          AdEvent.Type.AD_BUFFERING,
+          AdEvent.Type.FIRST_QUARTILE,
+          AdEvent.Type.MIDPOINT,
+          AdEvent.Type.THIRD_QUARTILE,
+          AdEvent.Type.COMPLETE,
+          AdEvent.Type.ALL_ADS_COMPLETED,
+          AdEvent.Type.CONTENT_RESUME_REQUESTED,
+        ]) {
+          try {
+            this._dispatch(new ima.AdEvent(type));
+          } catch (e) {
+            console.error(e);
+          }
+        }
+      });
+    }
+    stop() {}
+    updateAdsRenderingSettings() {}
+  }
+
+  class AdsRenderingSettings {}
+
+  class AdsRequest {
+    setAdWillAutoPlay() {}
+    setAdWillPlayMuted() {}
+    setContinuousPlayback() {}
+  }
+
+  class AdPodInfo {
+    getAdPosition() {
+      return 1;
+    }
+    getIsBumper() {
+      return false;
+    }
+    getMaxDuration() {
+      return -1;
+    }
+    getPodIndex() {
+      return 1;
+    }
+    getTimeOffset() {
+      return 0;
+    }
+    getTotalAds() {
+      return 1;
+    }
+  }
+
+  class Ad {
+    constructor() {
+      this._pi = new AdPodInfo();
+    }
+    getAdId() {
+      return "";
+    }
+    getAdPodInfo() {
+      return this._pi;
+    }
+    getAdSystem() {
+      return "";
+    }
+    getAdvertiserName() {
+      return "";
+    }
+    getApiFramework() {
+      return null;
+    }
+    getCompanionAds() {
+      return [];
+    }
+    getContentType() {
+      return "";
+    }
+    getCreativeAdId() {
+      return "";
+    }
+    getCreativeId() {
+      return "";
+    }
+    getDealId() {
+      return "";
+    }
+    getDescription() {
+      return "";
+    }
+    getDuration() {
+      return 8.5;
+    }
+    getHeight() {
+      return 0;
+    }
+    getMediaUrl() {
+      return null;
+    }
+    getMinSuggestedDuration() {
+      return -2;
+    }
+    getSkipTimeOffset() {
+      return -1;
+    }
+    getSurveyUrl() {
+      return null;
+    }
+    getTitle() {
+      return "";
+    }
+    getTraffickingParameters() {
+      return {};
+    }
+    getTraffickingParametersString() {
+      return "";
+    }
+    getUiElements() {
+      return [""];
+    }
+    getUniversalAdIdRegistry() {
+      return "unknown";
+    }
+    getUniversalAdIds() {
+      return [new UniversalAdIdInfo()];
+    }
+    getUniversalAdIdValue() {
+      return "unknown";
+    }
+    getVastMediaBitrate() {
+      return 0;
+    }
+    getVastMediaHeight() {
+      return 0;
+    }
+    getVastMediaWidth() {
+      return 0;
+    }
+    getWidth() {
+      return 0;
+    }
+    getWrapperAdIds() {
+      return [""];
+    }
+    getWrapperAdSystems() {
+      return [""];
+    }
+    getWrapperCreativeIds() {
+      return [""];
+    }
+    isLinear() {
+      return true;
+    }
+    isSkippable() {
+      return true;
+    }
+  }
+
+  class CompanionAd {
+    getAdSlotId() {
+      return "";
+    }
+    getContent() {
+      return "";
+    }
+    getContentType() {
+      return "";
+    }
+    getHeight() {
+      return 1;
+    }
+    getWidth() {
+      return 1;
+    }
+  }
+
+  class AdError {
+    constructor(type, code, vast, message, request, context) {
+      this.errorCode = code;
+      this.message = message;
+      this.type = type;
+      this.adsRequest = request;
+      this.userRequestContext = context;
+      this.vastErrorCode = vast;
+    }
+    getErrorCode() {
+      return this.errorCode;
+    }
+    getInnerError() {
+        return null;
+    }
+    getMessage() {
+      return this.message;
+    }
+    getType() {
+      return this.type;
+    }
+    getVastErrorCode() {
+      return this.vastErrorCode;
+    }
+    toString() {
+      return `AdError ${this.errorCode}: ${this.message}`;
+    }
+  }
+  AdError.ErrorCode = {};
+  AdError.Type = {};
+
+  const isEngadget = () => {
+    try {
+      for (const ctx of Object.values(window.vidible._getContexts())) {
+        const player = ctx.getPlayer();
+        if (!player) { continue;}
+        const div = player.div;
+        if (!div) { continue; }
+        if (div.innerHTML.includes("www.engadget.com")) {
+          return true;
+        }
+      }
+    } catch {
+    }
+    return false;
+  };
+
+  const currentAd = isEngadget() ? undefined : new Ad();
+
+  class AdEvent {
+    constructor(type) {
+      this.type = type;
+    }
+    getAd() {
+      return currentAd;
+    }
+    getAdData() {
+      return {};
+    }
+  }
+  AdEvent.Type = {
+    AD_BREAK_READY: "adBreakReady",
+    AD_BUFFERING: "adBuffering",
+    AD_CAN_PLAY: "adCanPlay",
+    AD_METADATA: "adMetadata",
+    AD_PROGRESS: "adProgress",
+    ALL_ADS_COMPLETED: "allAdsCompleted",
+    CLICK: "click",
+    COMPLETE: "complete",
+    CONTENT_PAUSE_REQUESTED: "contentPauseRequested",
+    CONTENT_RESUME_REQUESTED: "contentResumeRequested",
+    DURATION_CHANGE: "durationChange",
+    EXPANDED_CHANGED: "expandedChanged",
+    FIRST_QUARTILE: "firstQuartile",
+    IMPRESSION: "impression",
+    INTERACTION: "interaction",
+    LINEAR_CHANGE: "linearChange",
+    LINEAR_CHANGED: "linearChanged",
+    LOADED: "loaded",
+    LOG: "log",
+    MIDPOINT: "midpoint",
+    PAUSED: "pause",
+    RESUMED: "resume",
+    SKIPPABLE_STATE_CHANGED: "skippableStateChanged",
+    SKIPPED: "skip",
+    STARTED: "start",
+    THIRD_QUARTILE: "thirdQuartile",
+    USER_CLOSE: "userClose",
+    VIDEO_CLICKED: "videoClicked",
+    VIDEO_ICON_CLICKED: "videoIconClicked",
+    VIEWABLE_IMPRESSION: "viewable_impression",
+    VOLUME_CHANGED: "volumeChange",
+    VOLUME_MUTED: "mute",
+  };
+
+  class AdErrorEvent {
+    constructor(error) {
+      this.type = "adError";
+      this.error = error;
+    }
+    getError() {
+      return this.error;
+    }
+    getUserRequestContext() {
+      return this.error?.userRequestContext || {};
+    }
+  }
+  AdErrorEvent.Type = {
+    AD_ERROR: "adError",
+  };
+
+  const manager = new AdsManager();
+
+  class AdsManagerLoadedEvent {
+    constructor(type, request, context) {
+      this.type = type;
+      this.adsRequest = request;
+      this.userRequestContext = context;
+    }
+    getAdsManager(c, settings) {
+      if (settings && settings.enablePreloading) {
+        manager._enablePreloading = true;
+      }
+      return manager;
+    }
+    getUserRequestContext() {
+      return this.userRequestContext || {};
+    }
+  }
+  AdsManagerLoadedEvent.Type = {
+    ADS_MANAGER_LOADED: "adsManagerLoaded",
+  };
+
+  class CustomContentLoadedEvent {}
+  CustomContentLoadedEvent.Type = {
+    CUSTOM_CONTENT_LOADED: "deprecated-event",
+  };
+
+  class CompanionAdSelectionSettings {}
+  CompanionAdSelectionSettings.CreativeType = {
+    ALL: "All",
+    FLASH: "Flash",
+    IMAGE: "Image",
+  };
+  CompanionAdSelectionSettings.ResourceType = {
+    ALL: "All",
+    HTML: "Html",
+    IFRAME: "IFrame",
+    STATIC: "Static",
+  };
+  CompanionAdSelectionSettings.SizeCriteria = {
+    IGNORE: "IgnoreSize",
+    SELECT_EXACT_MATCH: "SelectExactMatch",
+    SELECT_NEAR_MATCH: "SelectNearMatch",
+  };
+
+  class AdCuePoints {
+    getCuePoints() {
+      return [];
+    }
+  }
+
+  class AdProgressData {}
+
+  class UniversalAdIdInfo {
+    getAdIdRegistry() {
+      return "";
+    }
+    getAdIdValue() {
+      return "";
+    }
+  }
+
+  Object.assign(ima, {
+    AdCuePoints,
+    AdDisplayContainer,
+    AdError,
+    AdErrorEvent,
+    AdEvent,
+    AdPodInfo,
+    AdProgressData,
+    AdsLoader,
+    AdsManager: manager,
+    AdsManagerLoadedEvent,
+    AdsRenderingSettings,
+    AdsRequest,
+    CompanionAd,
+    CompanionAdSelectionSettings,
+    CustomContentLoadedEvent,
+    gptProxyInstance: {},
+    ImaSdkSettings,
+    OmidAccessMode: {
+      DOMAIN: "domain",
+      FULL: "full",
+      LIMITED: "limited",
+    },
+    OmidVerificationVendor: {
+      1: "OTHER",
+      2: "GOOGLE",
+      GOOGLE: 2,
+      OTHER: 1
+    },
+    settings: new ImaSdkSettings(),
+    UiElements: {
+      AD_ATTRIBUTION: "adAttribution",
+      COUNTDOWN: "countdown",
+    },
+    UniversalAdIdInfo,
+    VERSION,
+    ViewMode: {
+      FULLSCREEN: "fullscreen",
+      NORMAL: "normal",
+    },
+  });
+
+  if (!window.google) {
+    window.google = {};
+  }
+
+  window.google.ima = ima;
+}
+}
+
+function zeta_4e78d2e715b84a10a52ee39e7b607949() { // nobab2.js
+(function() {
+    'use strict';
+    const script = document.currentScript;
+    if ( script === null ) { return; }
+    const src = script.src;
+    if ( typeof src !== 'string' ) { return; }
+    // The scriplet is meant to act ONLY when it's being used as a redirection
+    // for specific domains.
+    const re = new RegExp(
+        '^https?://[\\w-]+\\.(' +
+        [
+            'adclixx\\.net',
+            'adnetasia\\.com',
+            'adtrackers\\.net',
+            'bannertrack\\.net',
+        ].join('|') +
+        ')/.'
+    );
+    if ( re.test(src) === false ) { return; }
+    window.nH7eXzOsG = 858;
+})();
+}
+
+function zeta_7e7c3594f6d0469ca9a617675855820f() { // noeval.js
+(function() {
+    'use strict';
+    const log = console.log.bind(console);
+    window.eval = new Proxy(window.eval, {          // jshint ignore: line
+        apply: function(target, thisArg, args) {
+            log(`Document tried to eval... ${args[0]}\n`);
+        }
+    });
+})();
+}
+
+function zeta_23cae8bacec24bde9ae9b38755354f06() { // nofab.js
+(function() {
+    'use strict';
+    const noopfn = function() {
+    };
+    const Fab = function() {};
+    Fab.prototype.check = noopfn;
+    Fab.prototype.clearEvent = noopfn;
+    Fab.prototype.emitEvent = noopfn;
+    Fab.prototype.on = function(a, b) {
+        if ( !a ) { b(); }
+        return this;
+    };
+    Fab.prototype.onDetected = function() {
+        return this;
+    };
+    Fab.prototype.onNotDetected = function(a) {
+        a();
+        return this;
+    };
+    Fab.prototype.setOption = noopfn;
+    Fab.prototype.options = {
+        set: noopfn,
+        get: noopfn,
+    };
+    const fab = new Fab();
+    const getSetFab = {
+        get: function() { return Fab; },
+        set: function() {}
+    };
+    const getsetfab = {
+        get: function() { return fab; },
+        set: function() {}
+    };
+    if ( window.hasOwnProperty('FuckAdBlock') ) { window.FuckAdBlock = Fab; }
+    else { Object.defineProperty(window, 'FuckAdBlock', getSetFab); }
+    if ( window.hasOwnProperty('BlockAdBlock') ) { window.BlockAdBlock = Fab; }
+    else { Object.defineProperty(window, 'BlockAdBlock', getSetFab); }
+    if ( window.hasOwnProperty('SniffAdBlock') ) { window.SniffAdBlock = Fab; }
+    else { Object.defineProperty(window, 'SniffAdBlock', getSetFab); }
+    if ( window.hasOwnProperty('fuckAdBlock') ) { window.fuckAdBlock = fab; }
+    else { Object.defineProperty(window, 'fuckAdBlock', getsetfab); }
+    if ( window.hasOwnProperty('blockAdBlock') ) { window.blockAdBlock = fab; }
+    else { Object.defineProperty(window, 'blockAdBlock', getsetfab); }
+    if ( window.hasOwnProperty('sniffAdBlock') ) { window.sniffAdBlock = fab; }
+    else { Object.defineProperty(window, 'sniffAdBlock', getsetfab); }
+})();
+}
+
+function zeta_cfcad0c13ce94ce8a15c8acf23124a69() { // popads-dummy.js
+(function() {
+    'use strict';
+    delete window.PopAds;
+    delete window.popns;
+    Object.defineProperties(window, {
+        PopAds: { value: {} },
+        popns: { value: {} }
+    });
+})();
+}
+
+/******************************************************************************/
+
+scriptletGlobals.origins = (( ) => {
+    const docloc = document.location;
+    const origins = [{ origin: docloc.origin, path: docloc.pathname }];
+    if ( docloc.ancestorOrigins?.length ) {
+        const topOrigin = docloc.ancestorOrigins[docloc.ancestorOrigins.length-1];
+        if ( topOrigin !== 'null' ) {
+            origins.push({ origin: topOrigin });
+        } else if ( scriptletGlobals.topOrigin ) {
+            origins.push({ origin: scriptletGlobals.topOrigin });
+        }
+    }
+    const out = [];
+    for ( let i = 0; i < origins.length; i++ ) {
+        const { origin, path } = origins[i];
+        const beg = origin.indexOf('://') + 3;
+        if ( beg === 2 ) { continue; }
+        const end = origin.indexOf(':', beg);
+        const hn = origin.slice(beg, end > 0 ? end : undefined);
+        if ( hn.length === 0 ) { continue; }
+        const hns = [ hn ];
+        for ( let pos = 0; ; ) {
+            pos = hn.indexOf('.', pos) + 1;
+            if ( pos === 0 ) { break; }
+            hns.push(hn.slice(pos));
+        }
+        hns.push('*');
+        const ens = [];
+        for ( let hn of hns ) {
+            for (;;) {
+                const pos = hn.lastIndexOf('.');
+                if ( pos === -1 ) { break; }
+                hn = hn.slice(0, pos);
+                ens.push(`${hn}.*`);
+            }
+        }
+        ens.sort((a, b) => {
+            const d = b.length - a.length;
+            if ( d !== 0 ) { return d; }
+            return a > b ? -1 : 1;
+        });
+        out.push({ hns, ens, path, i });
+    }
+    return out;
+})();
+
+scriptletGlobals.functionRefs = /* 59 */ [trustedEditInboundObject,adjustSetTimeout,jsonPruneFetchResponse,jsonPruneXhrResponse,trustedReplaceXhrResponse,trustedReplaceFetchResponse,trustedPreventDomBypass,jsonPrune,jsonEdit,jsonlEditXhrResponse,noWindowOpenIf,setConstant,abortCurrentScript,preventXhr,preventSetTimeout,preventFetch,trustedReplaceArgument,abortOnPropertyRead,removeAttr,trustedOverrideElementMethod,trustedReplaceOutboundText,trustedSuppressNativeMethod,preventAddEventListener,abortOnStackTrace,abortOnPropertyWrite,trustedPreventFetch,trustedPreventXhr,adjustSetInterval,preventSetInterval,zeta_1cb5126017a145468104803a6ca754d2,trustedSetConstant,jsonEditFetchResponse,zeta_7e7c3594f6d0469ca9a617675855820f,noWebrtc,zeta_23cae8bacec24bde9ae9b38755354f06,zeta_cfcad0c13ce94ce8a15c8acf23124a69,preventRequestAnimationFrame,noEvalIf,preventBab,disableNewtabLinks,trustedJsonEditFetchResponse,preventInnerHTML,editObjectOnSetter,trustedJsonEdit,trustedJsonEditXhrResponse,preventClipboardWrite,jsonEditXhrResponse,xmlPrune,m3uPrune,spoofCSS,zeta_b86df9141f7c4a99a2da7b5eb15b0bbe,alertBuster,preventCanvas,mpegdashPrune,jsonEditFetchRequest,proxyApplyConfig,jsonlEditFetchResponse,evaldataPrune,zeta_4e78d2e715b84a10a52ee39e7b607949];
+
+/******************************************************************************/
+
+// End of local scope
+})("e0f2eae4-d8e3-4584-98d4-c8cbed04882a");
+
+void 0;
+
+/*******************************************************************************
+
+    uBlock Origin Lite - a comprehensive, MV3-compliant content blocker
+    Copyright (C) 2014-present Raymond Hill
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see {http://www.gnu.org/licenses/}.
+
+    Home: https://github.com/gorhill/uBlock
+
+*/
+
+// ruleset: ublock-filters
+
+// Important!
+// Isolate from global scope
+
+// Start of local scope
+(function uBOL_scriptlets($SECRET_ID$) {
+
+/******************************************************************************/
+
+const scriptletGlobals = self[$SECRET_ID$];
+
+if ( scriptletGlobals.origins.length === 0 ) { return; }
+
+/******************************************************************************/
+
+const $hasHostnames$ = true;
+const $hasEntities$ = true;
+const $hasAncestors$ = true;
+const $hasRegexes$ = true;
+
+/******************************************************************************/
+
+const todo = new Set();
+
+if ( $hasHostnames$ ) {
+    const scriptletHostnames = /* 13433 */ ["*","edu","g.pl","j.gs","s.to","3sk.*","asd.*","bc.vc","br.de","bs.to","clk.*","di.fm","fc.lc","fr.de","fzm.*","g3g.*","gmx.*","hqq.*","kat.*","lz.de","m4u.*","mt.de","nn.de","nw.de","o2.pl","ok.ru","op.gg","ouo.*","oxy.*","pnd.*","qmh.*","rp5.*","sh.st","sn.at","th.gl","tpb.*","tu.no","tz.de","ur.ly","vev.*","vz.lt","wa.de","wn.de","wp.de","wp.pl","wr.de","x.com","ytc.*","yts.*","za.gl","ze.tt","00m.in","1hd.to","2ddl.*","33sk.*","4br.me","4j.com","538.nl","9tsu.*","a8ix.*","agf.nl","aii.sh","al.com","as.com","av01.*","bab.la","bbf.lt","bcvc.*","bde4.*","btdb.*","btv.bg","c2g.at","cap3.*","cbc.ca","crn.pl","cum.st","djs.sk","dlhd.*","dna.fr","dnn.de","dodz.*","dood.*","ebay.*","edu.cn","eio.io","epe.es","ettv.*","ew.com","exe.io","eztv.*","fbgo.*","fnp.de","ft.com","geo.de","geo.fr","goo.st","gra.pl","haz.de","hd21.*","hdss.*","hna.de","iir.ai","iiv.pl","imx.to","ioe.vn","jav.re","jav.sb","jav.si","javx.*","kaa.lt","kaa.mx","kat2.*","kio.ac","kkat.*","kmo.to","la7.it","lne.es","lnk.lt","lvz.de","m5g.it","mel.fm","met.bz","mexa.*","mmm.dk","mtv.fi","nj.com","nnn.de","nos.nl","now.gg","now.us","noz.de","npo.nl","nrz.de","nto.pl","ntv.cx","och.to","oii.io","oii.la","ok.xxx","oke.io","oko.sh","ovid.*","pahe.*","pe.com","pnn.de","poop.*","qub.ca","ran.de","rgb.vn","rgl.vn","rtl.de","rtv.de","s.to>>","sab.bz","sfr.fr","shz.de","srt.am","svz.de","t3.com","tek.no","tf1.fr","tfp.is","tgc.li","tii.la","tio.ch","top.gg","tpi.li","tv2.no","tvn.pl","tvtv.*","txxx.*","uii.io","upns.*","vido.*","vip.de","vod.pl","voe.sx","vox.de","vsd.fr","waaw.*","waz.de","wco.tv","web.de","xnxx.*","xup.in","xxnx.*","yts2.*","zoro.*","zovo.*","0xxx.ws","10gb.vn","1337x.*","1377x.*","1ink.cc","24pdd.*","5278.cc","5play.*","7mmtv.*","7xm.xyz","8tm.net","a-ha.io","adn.com","adsh.cc","adsrt.*","adsy.pw","adyou.*","ahri8.*","ak4eg.*","akoam.*","akw.cam","akwam.*","an1.com","an1me.*","app.com","arbsd.*","atdhe.*","atv.com","babla.*","bbc.com","bgr.com","bgsi.gg","bhg.com","bild.de","biqle.*","bol.com","brew.sh","bunkr.*","car.com","cbox.ws","cbr.com","cbs.com","chip.de","cine.to","clik.pw","cnn.com","comix.*","crn.com","csst.at","ctrlv.*","dbna.de","dciuu.*","deco.fr","delo.bg","dict.cc","digi.no","dirp.me","dlhd.sx","dnj.com","docer.*","doods.*","doood.*","duck.ai","elixx.*","enit.in","eska.pl","exe.app","exey.io","f6s.com","fakt.pl","faz.net","ffcv.es","filmy.*","fomo.id","fox.com","fpo.xxx","gala.de","gala.fr","gats.io","gdtot.*","giga.de","gk24.pl","gntai.*","gnula.*","goku.sx","gotxx.*","govid.*","gp24.pl","grid.id","gs24.pl","gsurl.*","haps.pl","hdvid.*","hdzog.*","igram.*","inc.com","inra.bg","itv.com","j5z.xyz","javhd.*","jizz.us","jmty.jp","joyn.at","joyn.ch","joyn.de","jpg2.su","jpg6.su","k1nk.co","k511.me","kaas.ro","kfc.com","khsm.io","kijk.nl","kino.de","kinox.*","kinoz.*","koyso.*","ksl.com","ksta.de","lato.sx","laut.de","leak.sx","link.tl","linkz.*","linx.cc","litv.tv","lnbz.la","lnk2.cc","logi.im","lulu.st","m4uhd.*","mail.de","mdn.lol","mega.nz","mlb.com","mlfbd.*","mlsbd.*","mlwbd.*","moin.de","mopo.de","more.tv","moto.it","moto.pl","movi.pk","mtv.com","myegy.*","n-tv.de","nba.com","nbc.com","netu.ac","news.at","news.bg","news.de","nfl.com","nmac.to","noxx.to","ntvs.cx","nuvid.*","odum.cl","oe24.at","oggi.it","oload.*","omo.dev","onle.co","onvid.*","opvid.*","oxy.edu","oyohd.*","pelix.*","pes6.es","pfps.gg","pngs.gg","pnj.com","pobre.*","prad.de","qmh.sex","rabo.no","rat.xxx","raw18.*","rgj.com","rmcmv.*","ros.org","sat1.de","sbot.cf","seehd.*","send.cm","sextb.*","sflix.*","sixx.de","sms24.*","songs.*","spy.com","stape.*","stfly.*","swfr.tv","szbz.de","tj.news","tlin.me","tr.link","ttks.tw","tuba.pl","tube8.*","tune.pk","tvhay.*","tvply.*","tvtv.ca","tvtv.us","u.co.uk","ujav.me","uns.bio","upi.com","upn.one","upvid.*","vcp.xxx","veev.to","vidd.se","vidhd.*","vidoo.*","vidop.*","vids.st","vidup.*","vipr.im","viu.com","vix.com","viz.com","vkmp3.*","vods.tv","vox.com","vpro.nl","vsrc.su","vudeo.*","waaaw.*","waaw1.*","welt.de","wgod.co","wiwo.de","wwd.com","xtits.*","ydr.com","yiv.com","ymix.to","yomi.to","yout.pw","ytmp3.*","zeit.de","zeiz.me","zien.pl","0deh.com","123mkv.*","15min.lt","18jav.tv","1flix.to","1mov.lol","20min.ch","2embed.*","2ix2.com","2tencb.*","3prn.com","4anime.*","4khd.com","519.best","58n1.com","7mmtv.sx","85po.com","9gag.com","9mod.com","9n8o.com","9xflix.*","a2zapk.*","aalah.me","actvid.*","adbull.*","adeth.cc","adfloz.*","adfoc.us","adsup.lk","aetv.com","afly.pro","agefi.fr","al4a.com","alpin.de","amazon.*","anigo.to","anoboy.*","arcor.de","ariva.de","asd.pics","asiaon.*","atxtv.co","auone.jp","ayo24.id","azsoft.*","babia.to","bbw6.com","bdiptv.*","bdix.app","bif24.pl","bigfm.de","bilan.ch","bing.com","binged.*","bjhub.me","blick.ch","blick.de","bloxd.io","bmovie.*","bombuj.*","booru.eu","brato.bg","brevi.eu","bsky.app","bunkr.la","bunkrr.*","bzzhr.co","bzzhr.to","canna.to","capshd.*","cataz.to","cgaa.org","chd4.com","cima4u.*","cineb.gg","cineb.rs","cinen9.*","citi.com","clk.asia","cnbc.com","cnet.com","comix.li","comix.st","comix.to","comix.ws","crichd.*","crone.es","cuse.com","cwtv.com","cybar.to","cykf.net","danet.vn","dazn.com","dbna.com","deano.me","deno.com","dewimg.*","dfiles.*","dlhd.*>>","doods.to","doodss.*","dooood.*","dosya.co","duden.de","dump.xxx","ecac.org","eee1.lat","egolf.jp","eldia.es","emoji.gg","ervik.as","espn.com","exeo.app","f75s.com","fastt.gg","fembed.*","files.cx","files.fm","files.im","filma1.*","finya.de","fir3.net","firmy.cz","flixhq.*","fmovie.*","focus.de","friv.com","fupa.net","fxmag.pl","fyxxr.to","fzlink.*","g9r6.com","game8.jp","ganool.*","garaz.cz","gaygo.tv","gdflix.*","ggjav.tv","gload.to","glodls.*","gogohd.*","gokutv.*","gol24.pl","golem.de","gtavi.pl","gusto.at","hackr.io","haho.moe","hd44.com","hd44.net","hdfull.*","heftig.*","heise.de","hidan.co","hidan.sh","hilaw.vn","hk01.com","hltv.org","howdy.id","hoyme.jp","hpjav.in","hqtv.biz","huim.com","hulu.com","hydrax.*","iade.com","ibbs.pro","icelz.to","idnes.cz","imgdew.*","imgsen.*","imgsto.*","imgviu.*","index.hr","instl.sh","isi7.net","its.porn","j91.asia","janjua.*","javgg.me","jmanga.*","jotea.cl","kagane.*","kagi.com","kaido.to","katbay.*","kcra.com","kduk.com","keepv.id","kick.com","kimi.com","kizi.com","kloo.com","km77.com","kmed.com","kmhd.net","kmnt.com","koddo.to","kpnw.com","ktee.com","ktmx.pro","kukaj.io","kukni.to","kwro.com","l8e8.com","l99j.com","la3c.com","lablue.*","lared.cl","lejdd.fr","levif.be","lin-ks.*","link1s.*","linkos.*","live.com","liveon.*","lnk.news","ma-x.org","magesy.*","mail.com","mazpic.*","mcloud.*","mgeko.cc","miro.com","miruro.*","missav.*","mitly.us","mixdrp.*","mixed.de","mkvhub.*","mlsbd.co","mmsbee.*","moms.com","money.bg","money.pl","movidy.*","movs4u.*","mxdrop.*","my1ink.*","my4w.com","myad.biz","mycima.*","n.fcd.su","ncaa.com","net11.cc","newdmn.*","nhl66.ir","nick.com","nohat.cc","nola.com","notube.*","ogario.*","orsm.net","oui.sncf","pa1n.xyz","pahe.ink","pasend.*","payt.com","pctnew.*","piano.io","picks.my","picrok.*","pingit.*","pirate.*","pixlev.*","pluto.tv","plyjam.*","plyvdo.*","pogo.com","pons.com","porn.com","pornid.*","pornx.to","qa2h.com","quins.us","quoka.de","r2sa.net","racaty.*","radio.at","radio.de","radio.dk","radio.es","radio.fr","radio.it","radio.pl","radio.pt","radio.se","ralli.ee","ranoz.gg","rargb.to","rasoi.me","rdxhd1.*","rintor.*","rootz.so","roshy.tv","saint.to","sanet.lc","sanet.st","sb9t.com","sbchip.*","sbflix.*","sbplay.*","sbrulz.*","scmp.com","seeeed.*","self.com","senda.pl","senpa.io","sex3.com","sextb.cc","sexvid.*","shopr.tv","shtab.su","shtms.co","shush.se","sj-r.com","slant.co","sms24.me","so1.asia","splay.id","sport.de","sport.es","sport.pl","spox.com","sptfy.be","stern.de","stfly.me","strtpe.*","svapo.it","swdw.net","swzz.xyz","sxsw.com","sxyprn.*","t20cup.*","t7meel.*","tasma.ru","tbib.org","tele5.de","thegay.*","thekat.*","thoptv.*","tirexo.*","tmearn.*","tobys.dk","today.it","toggo.de","tokfm.pl","trakt.tv","trend.at","trrs.pro","tubeon.*","tubidy.*","turbo.cr","turbo.fr","tv.wp.pl","tvepg.eu","tvn24.pl","tvnet.lv","txst.com","udvl.com","uiil.ink","upapk.io","uproxy.*","uqload.*","urbia.de","uvnc.com","v.qq.com","vanime.*","vapley.*","vedbam.*","vedbom.*","vembed.*","venge.io","vibe.com","vid4up.*","vidlo.us","vidlox.*","vidsrc.*","vidup.to","viki.com","vipbox.*","viper.to","viprow.*","virpe.cc","vlive.tv","voe.sx>>","voici.fr","voxfm.pl","vtbe.net","vtmgo.be","vtube.to","vumoo.cc","vxxx.com","wat32.tv","watch.ug","wcofun.*","wcvb.com","webbro.*","weloma.*","wepc.com","wetter.*","wfmz.com","wkyc.com","woman.at","work.ink","wowtv.de","wp.solar","wplink.*","wttw.com","wykop.pl","wyze.com","x1337x.*","xcum.com","xh.video","xo7c.com","xvide.me","xxf.mobi","xxr.mobi","xxu.mobi","y2mate.*","yacht.de","yandex.*","yelp.com","yepi.com","youx.xxx","yporn.tv","yt1s.com","yt5s.com","ytapi.cc","ythd.org","z4h4.com","zbporn.*","zdrz.xyz","zee5.com","zooqle.*","zovo.ink","zshort.*","0vg9r.com","10.com.au","10short.*","123av.com","123link.*","123mf9.my","127.0.0.1","18xxx.xyz","1milf.com","1stream.*","26efp.com","2conv.com","2glho.org","2kmovie.*","2ndrun.tv","3dzip.org","3movs.com","49ers.com","4share.vn","4stream.*","4tube.com","51sec.org","5mgz1.com","5movies.*","5play.app","6jlvu.com","7bit.link","7mm003.cc","7starhd.*","9-gld.net","9anime.pe","9hentai.*","9xbuddy.*","9xmovie.*","a-o.ninja","a2zapk.io","aagag.com","aagmaal.*","abcya.com","acortar.*","adcorto.*","adobe.com","adsfly.in","adshort.*","adurly.cc","aduzz.com","afk.guide","agar.live","ah-me.com","aikatu.jp","airtel.in","alphr.com","ameblo.jp","andyday.*","anidl.org","animekb.*","animesa.*","anitube.*","aniwave.*","anizm.net","apkmb.com","apkmody.*","apl373.me","apl374.me","apl375.me","appdoze.*","apple.com","appvn.com","aram.zone","arc018.to","arcai.com","art19.com","artru.net","asd.homes","astral.sh","atlaq.com","atomohd.*","av1core.*","avtub.*>>","aylink.co","azel.info","azmen.com","azrom.net","azure.com","bakai.org","bashr.run","bdlink.pw","befap.com","bflix.*>>","bhplay.me","bibme.org","bigwarp.*","biqle.com","bitfly.io","bitlk.com","blackd.de","blkom.com","blogk.com","bmovies.*","boerse.de","bolly4u.*","boost.ink","brainly.*","btdig.com","buffed.de","busuu.com","c1z39.com","cambabe.*","cambb.xxx","cambro.io","camcam.cc","camcaps.*","camhub.cc","canela.tv","canoe.com","canva.com","ccurl.net","cda-hd.cc","cdn1.site","cdn77.org","cdrab.com","cfake.com","chatta.it","chess.com","chyoa.com","cinema.de","cinetux.*","cl1ca.com","clamor.pl","claude.ai","clksz.com","cloudy.pk","cmovies.*","colts.com","comunio.*","ctrl.blog","curto.win","cutdl.xyz","cybar.xyz","czxxx.org","d000d.com","d0o0d.com","daddyhd.*","daybuy.tw","dfast.app","dfiles.eu","dflinks.*","dhd24.com","djmaza.my","djstar.in","djx10.org","dlgal.com","do0od.com","do7go.com","dom.wp.pl","domaha.tv","doods.pro","doooood.*","doply.net","dotflix.*","doviz.com","dropmms.*","dropzy.io","drrtyr.mx","drtuber.*","dvdplay.*","dx-tv.com","dz4soft.*","dzapk.com","eater.com","echoes.gr","efukt.com","eg4link.*","egybest.*","egydead.*","eltern.de","embedme.*","embedy.me","embtaku.*","emovies.*","enorme.tv","eodev.com","erogen.su","erome.com","europix.*","evaki.fun","evo.co.uk","exego.app","expres.cz","eyalo.com","f16px.com","f4jav.xyz","fap16.net","fapnado.*","faps.club","fapxl.com","faselhd.*","fast-dl.*","fbsbx.com","fc-lc.com","feet9.com","femina.ch","ffjav.com","fifojik.*","file4go.*","fileq.net","filma24.*","filmex.to","finfang.*","flixhd.cc","flixhq.ru","flixhq.to","flixhub.*","flixtor.*","flvto.biz","fmj.co.uk","fmovies.*","fooak.com","forsal.pl","foundit.*","foxhq.com","freep.com","freewp.io","frembed.*","frprn.com","fshost.me","ftopx.com","ftuapps.*","fuqer.com","furher.in","fx-22.com","gahag.net","gayck.com","gayfor.us","gayxx.net","gazeta.pl","gazeta.ru","gdirect.*","ggjav.com","gifhq.com","giize.com","gitea.com","glodls.to","gm-db.com","gmanga.me","gofile.to","gojo2.com","gomov.bio","gomoviz.*","goplay.ml","goplay.su","gosemut.*","goshow.tv","gototub.*","goved.org","gowyo.com","goyabu.us","gplinks.*","gry.wp.pl","gsdn.live","guum5.com","gvnvh.net","hanime.tv","happi.com","haqem.com","hax.co.id","hd-xxx.me","hdfilme.*","hdgay.net","hdhub4u.*","hdrez.com","hdss-to.*","heavy.com","hellnaw.*","hentai.tv","hh3dhay.*","hhesse.de","hianime.*","hideout.*","hitomi.la","hmt6u.com","hoca6.com","hoerzu.de","hojii.net","hokej.net","hothit.me","hotmovs.*","hugo3c.tw","huyamba.*","hxfile.co","i-bits.io","ibooks.to","icdrama.*","iceporn.*","idpvn.com","ihow.info","ihub.live","ikaza.net","ilinks.in","imeteo.sk","img4fap.*","imgmaze.*","imgrock.*","imgtown.*","imgur.com","imgview.*","imore.com","imslp.org","ingame.de","intest.tv","inwepo.co","iobit.com","iprima.cz","iqiyi.com","ireez.com","isohunt.*","itpro.com","janjua.tv","jappy.com","jasmr.net","javboys.*","javcl.com","javct.net","javdoe.sh","javfor.tv","javfun.me","javhat.tv","javhd.*>>","javmix.tv","javpro.cc","javsub.my","javup.org","javwide.*","javxxx.me","jkanime.*","job.mt.de","job.nw.de","jootc.com","kali.wiki","karwan.tv","katfile.*","keepvid.*","ki24.info","kick4ss.*","kickass.*","kicker.de","kinob.net","kinoger.*","kissjav.*","klmanga.*","koora.vip","krx18.com","kuyhaa.me","kzjou.com","l2db.info","l455o.com","lecker.de","legia.net","lenkino.*","lep.co.uk","lesoir.be","linkfly.*","liveru.sx","ljcam.net","lkc21.net","lnbzi.com","loader.fo","loader.to","localhost","lodynet.*","lohud.com","lookcam.*","lootup.me","los40.com","m.kuku.lu","m1xdrop.*","m4ufree.*","magma.com","magmix.jp","mamadu.pl","mangaku.*","manhwas.*","maniac.de","mapple.tv","marca.com","mavplay.*","mboost.me","mc-at.org","mcrypto.*","mega4up.*","meinvz.eu","merkur.de","messen.de","mfw09.org","mgread.io","mhn.quest","milfnut.*","miniurl.*","mitele.es","mixdrop.*","mkvcage.*","mkvpapa.*","mlbbox.me","mlive.com","mmo69.com","mobile.de","mod18.com","momzr.com","mov2day.*","mp3clan.*","mp3fy.com","mp3spy.cc","mp3y.info","mrgay.com","mrjav.net","multi.xxx","murlok.io","mxcity.mx","myaew.com","mynet.com","mz-web.de","nbabox.co","ncdnstm.*","nekopoi.*","netcine.*","neuna.net","news38.de","nhentai.*","niadd.com","nikke.win","nkiri.com","nknews.jp","notion.so","nowgg.lol","noxx.to>>","nozomi.la","npodoc.nl","nxxn.live","nyaa.land","nydus.org","oatuu.org","obsev.com","ocala.com","ofiii.com","ofppt.net","ohmymag.*","ok-th.com","okanime.*","omavs.com","oosex.net","opjav.com","orunk.com","owlzo.com","oxxfile.*","pahe.plus","palabr.as","palimas.*","pasteit.*","pastes.io","pcwelt.de","pelis28.*","pepar.net","pferde.de","phodoi.vn","phois.pro","picrew.me","pixhost.*","pkembed.*","player.pl","plotek.pl","plylive.*","popjav.in","porn720.*","porner.tv","pornfay.*","pornhat.*","pornhub.*","pornj.com","pornlib.*","porno18.*","porntv.us","pornuj.cz","powvdeo.*","premio.io","profil.at","proton.me","psarips.*","publio.pl","pugam.com","pussy.org","pynck.com","q1003.com","qcheng.cc","qlinks.eu","qoshe.com","quizz.biz","radio.net","rarbg.how","rdembed.*","readm.org","redd.tube","redisex.*","redtube.*","redwap.me","remaxhd.*","rentry.co","rexporn.*","rexxx.org","rfiql.com","ridge.com","rjno1.com","rock.porn","rokni.xyz","rooter.gg","rophimz.*","rphost.in","rshrt.com","ruhr24.de","rytmp3.io","s2dfree.*","saint2.cr","sakana.ai","samfw.com","sat24.com","satdl.com","sbplay2.*","sbplay3.*","sbsun.com","scat.gold","seazon.fr","seelen.io","seexh.com","series9.*","seulink.*","sexmv.com","sexsq.com","sextb.*>>","sextb.net","sezia.com","sflix.pro","shape.com","shlly.com","shmapp.ca","shorten.*","shrdsk.me","shrib.com","shrinke.*","shrtfly.*","skardu.pk","skpb.live","skysetx.*","slate.com","slink.bid","smutr.com","son.co.za","songspk.*","space.com","spcdn.xyz","sport1.de","srnky.com","sssam.com","ssstik.io","staige.tv","stly.link","strms.net","strmup.cc","strmup.to","strmup.ws","strtape.*","study.com","stvid.com","sulasok.*","swame.com","syosetu.*","sythe.org","szene1.at","talaba.su","tamilmv.*","taming.io","tatli.biz","tech5s.co","teensex.*","terabox.*","tfly.link","themw.com","thesun.ie","thgss.com","thothd.to","thothub.*","tinhte.vn","tnp98.xyz","to.com.pl","today.com","todaypk.*","tojav.net","topflix.*","topjav.tv","torlock.*","tpaste.io","tpayr.xyz","tpz6t.com","trutv.com","tubev.sex","tubexo.tv","tukoz.com","turbo1.co","tvguia.es","tvinfo.de","tvlogy.to","tvporn.cc","twitch.tv","txori.com","txxx.asia","ucptt.com","ufacw.com","uflash.tv","ujszo.com","unicum.de","upbam.org","upbolt.to","upfiles.*","upiapi.in","uplod.net","uporn.icu","upornia.*","uppit.com","uproxy2.*","upxin.net","upzone.cc","uqload.co","urlcero.*","ustream.*","uxjvp.pro","v1kkm.com","vdtgr.com","vebo1.com","veedi.com","venmo.com","vg247.com","vid2faf.*","vidara.so","vidara.to","vidbm.com","vidbox.ac","vidbox.vc","vide0.net","videobb.*","vidfast.*","vidmoly.*","vidneo.cc","vidnest.*","vidplay.*","vidzy.org","vienna.at","vimeo.com","vinaurl.*","vinovo.to","vipurl.in","vladan.fr","vnuki.net","vogue.com","voodc.com","vplink.in","vsembed.*","vtlinks.*","vttpi.com","vvid30c.*","vvvvid.it","w3cub.com","webex.com","webmaal.*","webtor.io","wecast.to","wetter.de","wildwap.*","winporn.*","wiour.com","wired.com","woiden.id","world4.eu","wpteq.org","wvt24.top","www.wp.pl","x-tg.tube","xbaaz.com","xbabe.com","xca.cymru","xcafe.com","xcity.org","xcoic.com","xcums.com","xecce.com","xexle.com","xfeed.com","xhand.com","xhbig.com","xmovies.*","xpaja.net","xtapes.me","xvideos.*","xxxhub.cc","xxxxxx.hu","y2down.cc","yahoo.com","yeptube.*","yeshd.net","yjiur.xyz","ymovies.*","youku.com","younetu.*","youporn.*","yt2mp3s.*","ytmp3s.nu","ytpng.net","ytsaver.*","yu2be.com","yufap.com","zataz.com","zdnet.com","zedge.net","zefoy.com","zhihu.com","zojav.com","zokaj.com","zokaj.net","zovo2.top","zrozz.com","0gomovie.*","1000rr.net","10starhd.*","123anime.*","123chill.*","13tv.co.il","141jav.com","18tube.sex","1apple.xyz","1bit.space","1kmovies.*","1link.club","1stream.eu","1tamilmv.*","1todaypk.*","2the.space","2umovies.*","3dzip.info","3hiidude.*","3kmovies.*","3xyaoi.com","4-liga.com","444.coffee","4kporn.xxx","4porn4.com","4tests.com","4tube.live","5ggyan.com","5xmovies.*","720pflix.*","8boobs.com","8muses.xxx","8phim1.net","8xmovies.*","91porn.com","96ar.com>>","9908ww.com","9anime.vip","9animes.ru","9kmovies.*","9monate.de","9xmovies.*","9xupload.*","a1movies.*","acefile.co","acortalo.*","adshnk.com","adslink.pw","advtpe.com","aeonax.com","aether.mom","afdah2.com","akmcloud.*","all3do.com","allfeeds.*","alphatv.gr","amboss.com","ameede.com","amindi.org","anchira.to","andani.net","anifast.co","anime4up.*","animedb.in","animeflv.*","animesup.*","animetak.*","animez.org","anitube.us","aniwatch.*","aniwave.uk","anobii.com","anodee.com","anon-v.com","anroll.net","ansuko.net","antenne.de","anysex.com","apkhex.com","apkmaven.*","apkmody.io","arabseed.*","archive.fo","archive.is","archive.li","archive.md","archive.ph","archive.vn","arcjav.com","areadvd.de","aruble.net","aryplus.tv","asiansex.*","asiaon.top","asmroger.*","ate9ni.com","atishmkv.*","atomixhq.*","atomtt.com","av01.media","avtub.cx>>","awpd24.com","axporn.com","ayuka.link","aznude.com","babeporn.*","baikin.net","bakotv.com","balbums.st","bandle.app","bang14.com","bayimg.com","bblink.com","bdjobs.com","bdokan.com","bdsmx.tube","bdupload.*","beatree.cn","beeg.party","beeimg.com","bembed.net","bestcam.tv","bigten.org","bildirim.*","bloooog.it","bnnvara.nl","boards.net","boombj.com","borwap.xxx","bos21.site","boyfuck.me","brd.edu.pl","brian70.tw","brides.com","brillen.de","brmovies.*","brstej.com","btvplus.bg","buders.com","byrdie.com","bztube.com","caller.com","calvyn.com","camfox.com","camseek.tv","canada.com","capital.de","capital.fr","cashkar.in","cavallo.de","cboard.net","cdn256.xyz","ceesty.com","cekip.site","cerdas.com","cgtips.org","chad.co.uk","chamsko.pl","chiefs.com","chrome.com","ciberdvd.*","cimanow.cc","cinehd.app","cinemar.cc","cityam.com","citynow.it","ckxsfm.com","claude.com","cluset.com","codare.fun","code.world","cola16.app","colearn.id","comtasq.ca","connect.de","cookni.net","costco.com","cpscan.xyz","creatur.io","cricfree.*","cricfy.net","crictime.*","crohasit.*","csrevo.com","cuatro.com","cubshq.com","cuckold.it","cuevana.is","cuevana3.*","cuttty.com","cwseed.com","d0000d.com","deezer.com","depedlps.*","desiflix.*","desihub.sh","desimms.co","desired.de","destyy.com","dev2qa.com","dfbplay.tv","diaobe.net","dilar.tube","disqus.com","djamix.net","djxmaza.in","dloady.com","dnevnik.hr","do-xxx.com","dogecoin.*","dojing.net","domahi.net","donk69.com","doodle.com","dorkly.com","downev.com","dpstream.*","drakkar.st","drivebot.*","driveup.in","driving.ca","drphil.com","ds.163.com","dtmaga.com","dvm360.com","dz4up1.com","eadt.co.uk","earncash.*","earnload.*","easysky.in","ebc.com.br","ebony8.com","ebookmed.*","ebuxxx.net","edmdls.com","egyup.live","elmundo.es","embedv.net","emsnow.com","emurom.net","epainfo.pl","eplayvid.*","eplsite.uk","erofus.com","erotom.com","eroxia.com","evileaks.*","evojav.pro","ewybory.eu","exeygo.com","express.de","f1livegp.*","f1stream.*","f2movies.*","f4scdn.com","fabmx1.com","fakaza.com","fake-it.ws","falpus.com","familie.de","fandom.com","fapcat.com","fapdig.com","fapeza.com","fapset.com","faqwiki.us","fastly.net","fautsy.com","fboxtv.com","fbstream.*","festyy.com","ffmovies.*","fhedits.in","fikfak.net","fikiri.net","fikper.com","filedown.*","filemoon.*","fileone.tv","filesq.net","filester.*","film.wp.pl","film1k.com","filmi7.net","filmo.to>>","filmovi.ws","filmweb.pl","filmyfly.*","filmygod.*","filmyhit.*","filmypur.*","filmywap.*","finanzen.*","fitbook.de","flickr.com","flixbaba.*","flixhub.co","flybid.net","fmembed.cc","forgee.xyz","formel1.de","foxnxx.com","freeload.*","freenet.de","freevpn.us","friars.com","frogogo.ru","fsplayer.*","fstore.biz","fuckdy.com","fullreal.*","fulltube.*","fullxh.com","funzen.net","fuxnxx.com","fxporn69.*","fzmovies.*","gadgets.es","game5s.com","gamenv.net","gamepro.de","gamezop.io","gatcha.org","gawbne.com","gaydam.net","gcinee.com","gcloud.cfd","gdfile.org","gdmax.site","gdplayer.*","gentside.*","gestyy.com","getnews.jp","giants.com","gifans.com","giff.cloud","gigaho.com","github.com","gitlab.com","givee.club","gkbooks.in","gkgsca.com","gleaks.pro","gledaitv.*","gmenhq.com","gnomio.com","go.tlc.com","gochyu.com","goduke.com","goeags.com","goegoe.net","goerie.com","gofilmes.*","goflix.sbs","gogatv.net","gogoplay.*","gogriz.com","gomovies.*","goodto.com","google.com","gopack.com","gostream.*","goutsa.com","gozags.com","gozips.com","gplinks.co","grasta.net","gtaall.com","gunauc.net","haddoz.net","hamburg.de","hamzag.com","hanauer.de","hanime.xxx","hao123.com","hardsex.cc","hartico.tv","haustec.de","haxina.com","hbomax.com","hcbdsm.com","hclips.com","hd-tch.com","hdfriday.*","hdporn.net","hdtoday.cc","hdzone.org","health.com","hechos.net","hentaihd.*","hentaisd.*","hextank.io","hhkungfu.*","hianime.to","himovies.*","hitprn.com","hivelr.com","hl-live.de","hoca4u.xyz","hochi.news","hostxy.com","hotmasti.*","hotovs.com","house.porn","how2pc.com","howifx.com","hqbang.com","huavod.com","huavod.net","huavod.top","hub2tv.com","hubcdn.vip","hubdrive.*","huoqwk.com","hydracdn.*","icegame.ro","iceporn.tv","idevice.me","idlixvip.*","igay69.com","illink.net","ilmeteo.it","imag-r.com","imgair.net","imgbox.com","imginn.com","indeed.com","indoav.app","indoav.com","indobo.com","inertz.org","ingles.com","ipamod.com","iplark.com","ironysub.*","isbn.co.in","isgfrm.com","issuya.com","itdmusic.*","iumkit.net","iusm.co.kr","iwcp.co.uk","jakondo.ru","japgay.com","japscan.ws","jav-fun.cc","jav.direct","jav247.top","jav380.com","javbee.vip","javbix.com","javboys.tv","javbull.tv","javdo.cc>>","javembed.*","javfan.one","javfc2.xyz","javhdz.*>>","javhub.net","javhun.com","javlab.net","javmix.app","javmvp.com","javneon.tv","javnew.net","javopen.co","javpan.net","javpas.com","javplay.me","javqis.com","javrip.net","javroi.com","javseen.tv","javsek.net","jnews5.com","joktop.com","joolinks.*","josemo.com","jpgames.de","jpvhub.com","kaamuu.cfd","kaliscan.*","kamelle.de","kaotic.com","kaplog.com","katlinks.*","kedoam.com","kejoam.com","kelaam.com","kendam.com","kenzato.uk","kerapoxy.*","keroseed.*","key-hub.eu","kiaclub.cz","kickass2.*","kickasst.*","kickassz.*","kickbd.org","king-pes.*","kinobox.cz","kinoger.re","kinoger.ru","kinoger.to","kinolab.cc","kjmx.rocks","kkickass.*","klooam.com","klyker.com","kochbar.de","kompas.com","kompiko.pl","kotaku.com","kropic.com","kvador.com","kxbxfm.com","labgame.io","lacrima.jp","larazon.es","lasisa.net","ldnews.com","leakav.com","leeapk.com","leechall.*","leolist.cc","lewd.ninja","lglbmm.com","lidovky.cz","likecs.com","line25.com","link1s.com","linkbin.me","linkpoi.me","linkshub.*","linkskat.*","linksly.co","linkspy.cc","linkz.wiki","liquor.com","listatv.pl","livehere.*","livetvon.*","lollty.pro","lookism.me","lopers.com","love4u.net","loveroms.*","lumens.com","lustich.de","lxmanga.my","m2list.com","macwelt.de","magnetdl.*","mahfda.com","maimuna.ru","maimuna.to","mandai.com","mangago.me","mangaraw.*","manwan.xyz","mascac.org","mat6tube.*","mathdf.com","maths.news","maxicast.*","mdplay.top","medibok.se","megadb.net","megadede.*","megaflix.*","megalink.*","megaup.net","megaxh.com","meltol.net","meong.club","merinfo.se","meteox.com","mhdtvmax.*","miixdrop.*","milfzr.com","mistral.ai","mitaku.net","mixdroop.*","mlbb.space","mma-core.*","mmnm.store","mmopeon.ru","mmtv01.xyz","molotov.tv","mongri.net","motchill.*","moto.wp.pl","movie123.*","movie4me.*","moviegan.*","moviehdf.*","moviemad.*","movies07.*","movies2k.*","movies4u.*","movies7.to","moviflex.*","movix.blog","movix.cash","mozkra.com","mp3cut.net","mp3guild.*","mp3juice.*","mpnnow.com","mreader.co","mrpiracy.*","mtlurb.com","mult34.com","multics.eu","multiup.eu","multiup.io","musichq.cc","my-subs.co","mydaddy.cc","myjest.com","mykhel.com","mylust.com","myplexi.fr","myqqjd.com","myvideo.ge","myviid.com","naasongs.*","nackte.com","naijal.com","nakiny.com","namasce.pl","namemc.com","namiko.net","napmap.net","natalie.mu","natfrp.com","nbabite.to","negumo.com","neonmag.fr","neoteo.com","neowin.net","netfree.cc","newhome.de","newpelis.*","news18.com","newser.com","nexdrive.*","nexttv.com","nflbite.to","ngelag.com","ngomik.net","nhentai.io","nickles.de","ninguno.cc","niyaniya.*","nmovies.cc","noanyi.com","nocfsb.com","nohost.one","nosteam.ro","note1s.com","notube.com","novinky.cz","noz-cdn.de","nsfw247.to","ntucgm.com","nudes7.com","nullpk.com","nuroflix.*","nxbrew.net","nxprime.in","nypost.com","odporn.com","odtmag.com","ofwork.net","ohorse.com","ohueli.net","okleak.com","okmusi.com","okteve.com","onecmd.app","onehack.us","oneotv.com","onepace.co","onepunch.*","onezoo.net","onloop.pro","onmovies.*","onvista.de","openload.*","oploverz.*","origami.me","orirom.com","otomoto.pl","owsafe.com","paminy.com","papafoot.*","parade.com","parents.at","pawchive.*","paypal.com","pbabes.com","pc-guru.it","pcbeta.com","pcgames.de","pctfenix.*","pcworld.es","pdfaid.com","peetube.cc","people.com","petbook.de","phim85.com","pictoa.com","pidlio.com","pilsner.nu","pingit.com","pinkun.com","pirlotv.mx","pitube.net","pixelio.de","pixvid.org","pjstar.com","plaion.com","planeta.pl","planhub.ca","playboy.de","playmh.net","plc247.com","plejada.pl","poapan.xyz","pondit.xyz","poophq.com","popcdn.day","poplinks.*","poranny.pl","porn00.org","porndr.com","pornfd.com","porngo.com","pornhd.com","pornhd8k.*","pornky.com","porntb.com","porntn.com","pornve.com","pornwex.tv","pornx.tube","pornxp.com","pornxp.org","pornxs.com","pouvideo.*","povvideo.*","povvldeo.*","povw1deo.*","povwideo.*","powder.com","powlideo.*","powv1deo.*","powvibeo.*","powvideo.*","powvldeo.*","premid.app","progfu.com","prosongs.*","proxybit.*","proxytpb.*","prydwen.gg","psychic.de","ptztv.live","pudelek.pl","puhutv.com","putlog.net","qthang.net","quicomo.it","radio.zone","raenonx.cc","rakuten.tv","rambler.ru","ranker.com","rawinu.com","rawlazy.si","realgm.com","reddit.com","redfea.com","redgay.net","reeell.com","regio7.cat","rencah.com","reshare.pm","rgeyyddl.*","rgmovies.*","riazor.org","rlxoff.com","rmdown.com","roblox.com","rodude.com","romsget.io","ronorp.net","roshy.tv>>","rrstar.com","rsrlink.in","rule34.art","rule34.xxx","rule34.xyz","rule34ai.*","rumahit.id","s1p1cd.com","s2dfree.to","s3taku.com","sakpot.com","salina.com","samash.com","sanblo.com","savego.org","sbrity.com","sbs.com.au","scribd.com","sctoon.net","scubidu.eu","seeflix.to","serien.cam","seriesly.*","sevenst.us","sexato.com","sexjobs.es","sexkbj.com","sexlist.tv","sexodi.com","sexpin.net","sexpox.com","sexrura.pl","sextor.org","sextvx.com","sfile.mobi","shahid4u.*","shinden.pl","shineads.*","shlink.net","shophq.com","shorttey.*","shortx.net","shortzzy.*","showflix.*","shrink.icu","shrinkme.*","shrt10.com","sibtok.com","sikwap.xyz","silive.com","simpcity.*","skinmc.net","skmedix.pl","smoner.com","snbc13.com","snopes.com","snowmtl.ru","soap2day.*","socebd.com","sohot.cyou","sokobj.com","solewe.com","sourds.net","soy502.com","spaste.com","spiegel.de","spielen.de","sportal.de","sportbar.*","sports24.*","srvy.ninja","ssdtop.com","sshkit.com","ssyou.tube","stardima.*","stemplay.*","stiletv.it","stpm.co.uk","strcloud.*","streamsb.*","streamta.*","strefa.biz","stripe.com","suaurl.com","sunhope.it","supra6.com","surfer.com","szene38.de","tapetus.pl","target.com","taxi69.com","tcpalm.com","tcpvpn.com","tech.wp.pl","tech8s.net","techhx.com","telerium.*","texte.work","th-cam.com","thatav.net","theacc.com","thecut.com","thedaddy.*","theproxy.*","thevidhd.*","thosa.info","thothd.com","thripy.com","tickzoo.tv","tiktok.com","tiscali.it","tmnews.com","tokuvn.com","tokuzl.net","toorco.com","topito.com","toppng.com","torlock2.*","torrent9.*","tranny.one","trust.zone","trzpro.com","tsubasa.im","tsz.com.np","tubesex.me","tubous.com","tubsexer.*","tubtic.com","tugaflix.*","tulink.org","tumblr.com","tunein.com","turbovid.*","tutelehd.*","tutsnode.*","tutwuri.id","tuxnews.it","tv0800.com","tvline.com","tvnz.co.nz","tvtoday.de","twatis.com","twihub.net","uctnew.com","uindex.org","uiporn.com","unito.life","uol.com.br","up-load.io","upbaam.com","updato.com","updown.cam","updown.fun","updown.icu","upicsz.com","uplinkto.*","uploadev.*","uploady.io","uporno.xxx","uprafa.com","ups2up.fun","upskirt.tv","uptobhai.*","uptomega.*","urlpay.net","usagoals.*","userload.*","usnews.com","ustream.to","uupbom.com","vadbam.com","vadbam.net","vadbom.com","vcloud.lol","vcstar.com","vdbtm.shop","vecloud.eu","veganab.co","vevioz.com","vgames.fun","vgmlinks.*","vidapi.xyz","vidaraa.cc","vidbam.org","vidbox.dev","vidcloud.*","vidcorn.to","vidembed.*","videyx.cam","videzz.net","vidlii.com","vidnest.io","vidomo.xyz","vidoza.net","vidply.com","viduro.top","viduyy.com","viewfr.com","vipboxtv.*","vipotv.com","vipstand.*","vivatube.*","vizcloud.*","vod.tvp.pl","vortez.net","vrporn.com","vscode.dev","vstream.id","vvide0.com","vvtlinks.*","wapkiz.com","warcok.xyz","warezcdn.*","warps.club","watch32.sx","watch4hd.*","watcho.com","watchug.to","watchx.top","wawacity.*","weather.us","web1s.asia","webcafe.bg","weshare.is","weszlo.com","wetter.com","wetter3.de","wikwiki.cv","wintub.com","woiden.com","wooflix.tv","worder.cat","woxikon.de","ww9g.com>>","www.cc.com","x-x-x.tube","xanimu.com","xasiat.com","xberuang.*","xhamster.*","xhopen.com","xhspot.com","xhtree.com","xhvid1.com","xiaopan.co","xmorex.com","xmovie.pro","xmovies8.*","xnxx.party","xpicse.com","xprime4u.*","xprivo.com","xrares.com","xsober.com","xspiel.com","xsz-av.com","xszav.club","xvideis.cc","xxgasm.com","xxmovz.com","xxxdan.com","xxxfiles.*","xxxmax.net","xxxrip.net","xxxsex.pro","xxxtik.com","xxxtor.com","xxxxsx.com","y2mate.com","y2tube.pro","ymknow.xyz","yomovies.*","youapk.net","youmath.it","youpit.xyz","youwatch.*","yseries.tv","ystream.id","ytanime.tv","ytboob.com","ytjar.info","ytmp4.live","yts-subs.*","yumacs.com","yuppow.com","yuvutu.com","z12z0vla.*","zeefiles.*","zenkaj.com","zeta-ai.io","zilinak.sk","zillow.com","zoechip.cc","zoechip.gg","zpaste.net","zthots.com","0123movie.*","0gomovies.*","0rechner.de","10alert.com","111watcho.*","11xmovies.*","123animes.*","123movies.*","12thman.com","141tube.com","173.249.8.3","17track.net","18comic.vip","1movieshd.*","2gomovies.*","3bmeteo.com","3d-porn.org","3hentai.net","3xfaktor.hu","423down.com","4funbox.com","4gousya.net","4players.de","4pornhd.com","4shared.com","4spaces.org","4tymode.win","5j386s9.sbs","69games.xxx","7review.com","7starmv.com","80-talet.se","8tracks.com","9animetv.to","9goals.live","9jarock.org","a-hentai.tv","aagmaal.com","abs-cbn.com","abstream.to","ad-doge.com","ad4msan.com","adictox.com","adisann.com","adshrink.it","afilmywap.*","africue.com","afrodity.sk","ahmedmode.*","aiailah.com","aipebel.com","akirabox.to","allkpop.com","almofed.com","almursi.com","altcryp.com","alttyab.net","analdin.com","anavidz.com","and-more.co","andiim3.com","anibatch.me","anichin.top","anihq.org>>","animahd.com","anime-i.com","anime3d.xyz","animeblix.*","animecix.tv","animehay.tv","animehub.ac","animepahe.*","animesex.me","anitube.vip","aniwixi.xyz","aniworld.to","anomize.xyz","anonymz.com","anxcinema.*","anyporn.com","anysex.club","aofsoru.com","aosmark.com","apkdink.com","apkhihe.com","apkshrt.com","aplus.my.id","app.plex.tv","apritos.com","aquipelis.*","arabstd.com","arabxnx.com","arakpop.net","arbweb.info","area51.porn","arenabg.com","arkadmin.fr","artnews.com","asia2tv.com","asianal.xyz","asiangay.tv","asianload.*","asianplay.*","ask4movie.*","asmr18.fans","asmwall.com","aternos.org","ausfile.com","auszeit.bio","autobild.de","autokult.pl","automoto.it","autopixx.de","autoroad.cz","autosport.*","avanti24.pl","avcesar.com","avitter.net","axomtube.in","ayatoon.com","azmath.info","azmovies.to","b2bhint.com","babaktv.com","babeswp.com","babyclub.de","badjojo.com","badtaste.it","barfuck.com","batcave.biz","batman.city","bbwfest.com","bcmanga.com","bdcraft.net","bdmusic23.*","bdmusic28.*","bdsmporn.cc","beelink.pro","beinmatch.*","bengals.com","berich8.com","berklee.edu","bfclive.com","bg-gledai.*","bi-girl.net","bigconv.com","bigojav.com","bigshare.io","bigwank.com","bikemag.com","bitlinks.pw","bitzite.com","blavity.com","blogue.tech","blu-ray.com","blurayufr.*","bokepxv.com","bolighub.dk","bollyflix.*","book18.fans","bootdey.com","bowfile.com","braflix.win","brbeast.com","brbushare.*","brigitte.de","bristan.com","browser.lol","bsierad.com","btcbitco.in","btvsport.bg","btvsports.*","buondua.com","buzzfeed.at","buzzfeed.de","bx-zone.com","bypass.city","bypass.link","cafenau.com","camclips.tv","camsclips.*","camslib.com","camwhores.*","canaltdt.es","carbuzz.com","ch-play.com","chatgbt.one","chatgpt.com","chefkoch.de","chicoer.com","chochox.com","cima-club.*","cinecloud.*","cinefreak.*","civicxi.com","civitai.com","civitai.red","claimrbx.gg","clapway.com","cloubix.com","cloudfam.io","club386.com","cocorip.net","coinclix.co","coldfrm.org","collater.al","colnect.com","commands.gg","comnuan.com","comohoy.com","converto.io","coomer1.net","corneey.com","corriere.it","cpmlink.net","cpmlink.pro","crackle.com","crazydl.net","crdroid.net","criczop.com","csurams.com","cubuffs.com","cuevana.pro","cults3d.com","cupra.forum","cut-fly.com","cutearn.net","cutyion.com","daddyhd.*>>","daddylive.*","daftsex.biz","daftsex.net","daftsex.org","daij1n.info","daily.co.jp","dailyweb.pl","damitv.live","daozoid.com","datadoghq.*","ddlvalley.*","decider.com","decrypt.day","deltabit.co","devotag.com","dexerto.com","digit77.com","digitask.ru","direct-dl.*","discord.com","disheye.com","diudemy.com","divxtotal.*","dj-figo.com","djqunjab.in","dlpanda.com","dlstreams.*","dma-upd.org","dogdrip.net","donlego.com","dotycat.com","doumura.com","douploads.*","downsub.com","dozarte.com","dramacool.*","dramamate.*","dramanice.*","drawize.com","droplink.co","drraypc.com","ds2play.com","dsharer.com","dstat.space","duboku.info","dudefilms.*","dz4link.com","dziennik.pl","e-glossa.it","earnbee.xyz","earnhub.net","easy-coin.*","easybib.com","ebookdz.com","echiman.com","echodnia.eu","ecomento.de","edjerba.com","edp24.co.uk","edziecko.pl","einthusan.*","embasic.pro","embedhd.org","embedmoon.*","embedtv.net","empflix.com","emudesk.com","emuenzen.de","enagato.com","eoreuni.com","eponuda.com","eporner.com","eroasmr.com","erogames.to","erothots.co","erowall.com","esgeeks.com","eshentai.tv","eskarock.pl","eslfast.com","europixhd.*","everand.com","everia.club","everyeye.it","exalink.fun","exeporn.net","f4splay.vip","f51rm.com>>","facet.wp.pl","fapdrop.com","fapguru.com","faptube.com","fareeqx.com","farescd.com","fastdokan.*","fastream.to","fastssh.com","fbstream.is","fbstreams.*","fchopin.net","feedzop.com","fembedx.top","feyorra.top","fffmovies.*","figtube.com","file-me.top","file-up.org","file4go.com","file4go.net","filecloud.*","filecrypt.*","filelions.*","filemooon.*","filepress.*","fileq.games","fileroy.com","filesamba.*","filmcdn.top","filmez.club","filmisub.cc","films5k.com","filmy-hit.*","filmy4web.*","filmydown.*","filmygod6.*","firefile.cc","fit4art.com","flixrave.me","flixsix.com","fluentu.com","fluvore.com","fmovies0.cc","fmoviesto.*","folkmord.se","foodxor.com","footybite.*","forumdz.com","fosters.com","foumovies.*","foxtube.com","freecode.sh","freenem.com","freepik.com","frpgods.com","fseries.org","ftuapps.dev","fuckfuq.com","funcrot.net","funradio.fr","futemax.zip","g-porno.com","gal-dem.com","gamcore.com","game-2u.com","game3rb.com","gameblog.in","gameblog.jp","gamedrive.*","gamehub.cam","gamelab.com","gamer18.net","gamestar.de","gameswelt.*","gametop.com","gamewith.jp","gamezone.de","gamezop.com","garaveli.de","gaytail.com","gazzetta.gr","gazzetta.it","gcloud.live","gedichte.ws","genialne.pl","genpick.app","get-to.link","getmega.net","getthit.com","getwink.dev","gevestor.de","gezondnu.nl","ggbases.com","girlmms.com","girlshd.xxx","gisarea.com","gitizle.vip","gizmodo.com","glianec.com","globetv.app","go.fakta.id","go.zovo.ink","gobison.com","gocards.com","godeacs.com","godmods.com","godtube.com","goducks.com","gofilms4u.*","gofrogs.com","gogifox.com","gogoanime.*","goheels.com","gojacks.com","gokerja.net","golobos.com","gomovies.pk","gomoviesc.*","gooplay.net","gorating.in","gosexy.mobi","gostyn24.pl","goto.com.np","gotporn.com","govexec.com","grafikos.cz","gsmware.com","guhoyas.com","gulf-up.com","gumtree.com","gupload.xyz","h-flash.com","haaretz.com","hagalil.com","hagerty.com","hardgif.com","hartziv.org","haxmaps.com","haxnode.net","hblinks.pro","hdbraze.com","hdeuropix.*","hdmotori.it","hdmozi.hu>>","hdonline.co","hdpicsx.com","hdpornt.com","hdtodayz.to","hdtube.porn","helmiau.com","hentai20.io","hentaila.tv","herexxx.com","herzporno.*","hes-goals.*","hexload.com","hhdmovies.*","himovies.sx","hindi.trade","hiphopa.net","history.com","hmanga.asia","holavid.com","hoofoot.net","hornpot.net","hornyfap.tv","hornyhill.*","hotabis.com","hotbabes.tv","hotcars.com","hotfm.audio","hotgirl.biz","hotleak.vip","hotleaks.tv","hotscope.tv","hotscopes.*","hotshag.com","hotstar.com","htrnews.com","htsport.org","huaren.live","hubdrive.de","hubison.com","hubstream.*","hubzter.com","hurawatch.*","huskers.com","huurshe.com","hwreload.it","hygiena.com","hypesol.com","icgaels.com","idlixku.com","iegybest.co","iframejav.*","iggtech.com","iimanga.com","iklandb.com","imageweb.ws","imgcloud.pw","imgjjtr.sbs","imgoutlet.*","imgtaxi.com","in91vip.win","infocorp.io","infokik.com","inkapelis.*","instyle.com","inverse.com","ipa-apps.me","iporntv.net","iptvbin.com","irunfar.com","isosite.org","ispunlock.*","itavisen.no","itpro.co.uk","itudong.com","jaguars.com","jaiefra.com","japanfuck.*","japanporn.*","japansex.me","japscan.lol","javbake.com","javball.com","javbobo.com","javboys.com","javcock.com","javdock.com","javdoge.com","javfull.net","javgrab.com","javhd.today","javhoho.com","javideo.net","javlion.xyz","javmenu.com","javmeta.com","javpool.com","javsex.guru","javx357.com","javynow.com","jcutrer.com","jeep-cj.com","jelonka.com","jetanimes.*","jetpunk.com","jezebel.com","jkanime.net","jnovels.com","jobnoid.net","jocooks.com","jotapov.com","jpg.fishing","jxoplay.xyz","kaembed.net","karanpc.com","kashtanka.*","kb.arlo.com","kell.org.in","khohieu.com","kiaporn.com","kickassgo.*","kimoitv.com","kinoking.cc","kissanime.*","kissasia.cc","kissasian.*","kisscos.net","kissmanga.*","kjanime.net","klettern.de","kmansin09.*","kochamjp.pl","kodaika.com","kolyoom.com","komikcast.*","kompoz2.com","kpkuang.org","kppk983.com","ksuowls.com","kumaraw.com","l23movies.*","l2crypt.com","laposte.net","lapresse.ca","lastampa.it","latimes.com","latitude.to","latlong.net","lbprate.com","leaknud.com","lewdweb.net","lewebde.com","lfpress.com","lgcnews.com","lgwebos.com","libertyvf.*","lichess.org","lifeline.de","liflix.site","likemag.com","linclik.com","linegee.net","link-to.net","linkmake.in","linkrex.net","links-url.*","linksfire.*","linkshere.*","linksmore.*","lite-link.*","lokalo24.de","lookimg.com","lookmovie.*","losmovies.*","losporn.org","lostineu.eu","lovefap.com","lscomic.com","luluvid.com","luxmovies.*","m.akkxs.net","m.iqiyi.com","m1xdrop.com","m1xdrop.net","m4maths.com","madoohd.com","madouqu.com","magesy.blog","magesypro.*","mamastar.jp","mandiner.hu","manga1000.*","manga1001.*","mangahub.io","mangasail.*","mangatv.net","manhwa18.cc","maths.media","mature4.net","mavanimes.*","mavavid.com","maxstream.*","mcdlpit.com","mchacks.net","mcloud.guru","mcxlive.org","medisite.fr","mega1080p.*","megafile.io","megavideo.*","mein-mmo.de","melodelaa.*","mephimtv.cc","mercari.com","messitv.net","metavise.in","mgoblue.com","mhdsports.*","mhscans.com","miiixdrop.*","mirrorace.*","mirrored.to","mlbstream.*","mmfenix.com","mmsmaza.com","mobifuq.com","moenime.com","momon-ga.la","momondo.com","momvids.com","moonembed.*","moonmov.pro","motohigh.pl","motphimr.io","moviebaaz.*","movied.link","movieku.ink","movieon21.*","movieplay.*","movieruls.*","movierulz.*","movies123.*","movies4me.*","movies4u3.*","moviesda4.*","moviesden.*","movieshub.*","moviesjoy.*","moviesmod.*","moviesmon.*","moviesx.org","moviewr.com","moviezwap.*","movizland.*","mozilla.org","mp3-now.com","mp3juices.*","mp3yeni.org","mp4moviez.*","mpo-mag.com","mr9soft.com","mrexcel.com","mrunblock.*","mtb-news.de","mtlblog.com","muchfap.com","multiup.org","muthead.com","muztext.com","mycloudz.cc","myflixerz.*","mygalls.com","mymp3song.*","mytoolz.net","myunity.dev","myvalley.it","myvidmate.*","myxclip.com","narcity.com","nbabox.co>>","nbastream.*","nbch.com.ar","nbcnews.com","needbux.com","needrom.com","nekopoi.*>>","nelomanga.*","nemenlake.*","neopets.com","netfapx.com","netflix.com","netfuck.net","netplayz.ru","netxwatch.*","netzwelt.de","newscon.org","newsmax.com","nextgov.com","nflbite.com","nflstream.*","nhentai.net","nhlstream.*","nicekkk.com","nichapk.com","nimegami.id","nkreport.jp","notandor.cn","novelism.jp","novohot.com","novojoy.com","nowiny24.pl","nowmovies.*","nrj-play.fr","nsfwr34.com","ntriver.org","nudevista.*","nulakers.ca","nunflix.org","nyahentai.*","nysainfo.pl","ofilmywap.*","ogomovies.*","ohentai.org","ohmymag.com","okstate.com","olarila.com","omuzaani.me","onhockey.tv","onifile.com","onlyfans.to","onneddy.com","ontools.net","onworks.net","optimum.net","ortograf.pl","osxinfo.net","otakudesu.*","otakuindo.*","oubghas.xyz","outletpic.*","overgal.com","overtake.gg","ovester.com","p2pplay.pro","packers.com","pagesix.com","paketmu.com","papahd.club","papalah.com","paradisi.de","parents.com","parispi.net","pasokau.com","pawchive.pw","payskip.org","pcbolsa.com","pcgamer.com","pdfdrive.to","pdfsite.net","pelisplus.*","peppe8o.com","perelki.net","pesktop.com","pewgame.com","pezporn.com","phim1080.in","pianmanga.*","picngt.shop","pilot.wp.pl","pinkporno.*","piratebay.*","pitiurl.com","pixsera.net","pksmovies.*","pkspeed.net","play.tv3.ee","play.tv3.lt","play.tv3.lv","playmate.to","playrust.io","playtamil.*","playtube.tv","plus.rtl.de","pngitem.com","pngreal.com","pogolinks.*","polygon.com","pomorska.pl","pooembed.eu","porcore.com","porn3dx.com","porn77.info","porn78.info","porndaa.com","porndex.com","porndig.com","porndoe.com","porndude.tv","porngem.com","porngun.net","pornhex.com","pornhub.com","pornkai.com","pornken.com","pornkino.cc","pornktube.*","pornmam.com","pornmom.net","porno-365.*","pornoman.pl","pornomoll.*","pornone.com","pornovka.cz","pornoxo.com","pornpaw.com","pornsai.com","porntin.com","porntry.com","pornult.com","poscitech.*","povvvideo.*","powstream.*","powstreen.*","ppatour.com","primesrc.me","primewire.*","prisjakt.no","promobil.de","pronpic.org","pulpo69.com","pupuweb.com","purplex.app","putlocker.*","pvip.gratis","pxtech.site","qartulad.in","quizack.com","quizlet.com","quizzop.com","radamel.icu","radiozet.pl","raiders.com","rainanime.*","rakuten.com","raw1001.net","rawkuma.com","rawkuma.net","rawkuro.net","readfast.in","readmore.de","realbbc.xyz","recorder.ca","redding.com","redgifs.com","redlion.net","redporno.cz","redtub.live","redwap2.com","redwap3.com","reifporn.de","rekogap.xyz","repelis.net","repelisgt.*","repelishd.*","repelisxd.*","repicsx.com","resetoff.pl","rethmic.com","retrac.info","retrotv.org","reuters.com","reverso.net","riedberg.tv","rimondo.com","rl6mans.com","rlshort.com","roadbike.de","rocklink.in","rogoyume.jp","romfast.com","romsite.org","rpmplay.xyz","rpupdate.cc","rubystm.com","rubyvid.com","rugby365.fr","rule34h.com","runmods.com","runpane.com","rvguide.com","ryxy.online","s0ft4pc.com","saekita.com","safelist.eu","sailnet.com","sandrives.*","sankaku.app","sansat.link","sararun.net","sat1gold.de","satcesc.com","savelinks.*","savemedia.*","savetub.com","sbbrisk.com","sbchill.com","scenedl.org","scenexe2.io","schadeck.eu","sciagnij.pl","scripai.com","sctimes.com","sdefx.cloud","seclore.com","secuhex.com","see-xxx.com","semawur.com","sembunyi.in","sendvid.com","seoworld.in","serengo.net","serially.it","seriemega.*","seriesflv.*","seselah.com","sexavgo.com","sexdiaryz.*","sexemix.com","sexetag.com","sexmoza.com","sexpuss.org","sexsaoy.com","sexuhot.com","sexygirl.cc","shaheed4u.*","sharclub.in","sharedisk.*","sharing.wtf","shavetape.*","shikotch.in","shortearn.*","shrlink.top","sigtalk.com","simsdom.com","siteapk.net","sitepdf.com","sixsave.com","smarturl.it","smplace.com","snaptik.app","socks24.org","soft112.com","softrop.com","solobari.it","soninow.com","sosuroda.pl","soundpark.*","souqsky.net","southpark.*","spambox.xyz","spankbang.*","speakev.com","speedporn.*","spinbot.com","sporcle.com","sport365.fr","sportbet.gr","sportcast.*","sportlive.*","sportshub.*","spotify.com","spycock.com","srcimdb.com","sreality.cz","ssoap2day.*","ssrmovies.*","staaker.com","stagatv.com","starmusiq.*","steamgg.net","steamplay.*","steanplay.*","sterham.net","stickers.gg","stmruby.com","strcloud.in","streamcdn.*","streamed.su","streamers.*","streamhoe.*","streamhub.*","streamix.so","streamm4u.*","streamup.ws","strikeout.*","strp2p.site","subdivx.com","subedlc.com","submilf.com","subsvip.com","suikora.com","sukuyou.com","sulasok.mom","sundberg.ws","sushiscan.*","svrider.com","swatalk.com","swtimes.com","t-online.de","tabootube.*","tagblatt.ch","takimag.com","tamilyogi.*","tandess.com","taodung.com","tattle.life","tcheats.com","tdtnews.com","teachoo.com","techbook.de","techforu.in","technews.tw","telenord.it","teltarif.de","tempr.email","terabox.fun","teralink.me","testedich.*","thapcam.net","thaript.com","the-sun.com","thelanb.com","therams.com","theroot.com","thespun.com","thestar.com","theweek.com","thewhig.com","thisvid.com","thotcity.su","thotporn.tv","thotsbay.tv","threads.com","threads.net","tikmate.app","timeful.app","titantv.com","titulky.com","tmailor.com","tnaflix.com","todaypktv.*","tonspion.de","toolxox.com","toonanime.*","toonily.com","topgear.com","topmovies.*","topshare.in","topsport.bg","totally.top","trahino.net","tranny6.com","trgtkls.org","tribuna.com","trickms.com","tromcap.com","trxking.xyz","tryvaga.com","ttsfree.com","tubator.com","tube18.sexy","tuberel.com","tubsxxx.com","tukoz.com>>","tunebat.com","turkmmo.com","tutflix.org","tutvlive.ru","tv-media.at","tv.bdix.app","tvseries.in","tw-calc.net","twitchy.com","twitter.com","ubbulls.com","ucanwatch.*","ufcstream.*","uhdmovies.*","uiiumovie.*","uknip.co.uk","umterps.com","unblockit.*","uozzart.com","updown.link","uploadbaz.*","uploadhub.*","uploadrar.*","upns.online","uproxy2.biz","uprwssp.org","upstore.net","upstream.to","uptime4.com","uptobox.com","usfdons.com","usgamer.net","ustvgo.live","uticaod.com","uyeshare.cc","v2movies.me","v6embed.xyz","vague.style","variety.com","vaughn.live","vectorx.top","vegamovie.*","ver-pelis.*","verizon.com","veronica.uk","vexfile.com","vexmovies.*","vf-film.net","vgamerz.com","vidavra.com","vidcloud9.*","videezy.com","vidello.net","videovard.*","videoxxx.cc","videplay.us","videq.cloud","vidfast.pro","vidlink.pro","vidload.net","vidnest.fun","vidshar.org","vidshare.tv","vidspeed.cc","vidsrcme.ru","vidstream.*","vidtube.one","vikatan.com","vikings.com","vikuy.click","vip-box.app","vipleague.*","vipracing.*","vipshort.in","vipstand.se","viptube.com","virabux.com","visalist.io","visible.com","viva100.com","vixcloud.cc","vixcloud.co","vizcloud2.*","vkprime.com","voirfilms.*","voyeurhit.*","vrcmods.com","vsembed.com","vstdrive.in","vulture.com","vvtplayer.*","vw-page.com","w.grapps.me","waploaded.*","watchfree.*","watchporn.*","wayfair.com","wcostream.*","weadown.com","weather.com","webcras.com","webfail.com","webflix.bio","webtoon.xyz","weerslag.nl","weights.com","wetsins.com","weviral.org","wgzimmer.ch","why-tech.it","wideo.wp.pl","wildwap.com","winshell.de","wintotal.de","woffxxx.com","wonporn.com","wowroms.com","wupfile.com","wvt.free.nf","www.msn.com","wyborcza.pl","x-x-x.video","xbokeps.com","xcandid.vip","xemales.com","xflixbd.com","xforum.live","xfreehd.com","xgroovy.com","xhamster.fm","xhamster1.*","xhamster2.*","xhamster3.*","xhamster4.*","xhamster5.*","xhamster7.*","xhamster8.*","xhmoon5.com","xhreal2.com","xhreal3.com","xhtotal.com","xhwide5.com","xmateur.com","xmovies08.*","xnxxcom.xyz","xozilla.xxx","xpicu.store","xpornzo.com","xpshort.com","xsanime.com","xubster.com","xvideos.com","xx.knit.bid","xxxmovies.*","xxxshut.com","xztgl.com>>","y-2mate.com","y2meta.mobi","yamsoti.com","yesmovies.*","yesporn.vip","yestech.xyz","yifysub.net","ymovies.vip","yomovies1.*","youjizz.com","youshort.me","youtube.com","yt2conv.com","ytmp3cc.net","ytsubme.com","yumeost.net","yupflix.com","yupflix.org","yurn.online","zedporn.com","zeilink.net","zerioncc.pl","zerogpt.com","ziperto.com","zlpaste.net","zoechip.com","zyromod.com","0123movies.*","0cbcq8mu.com","0l23movies.*","0ochi8hp.com","10-train.com","1024tera.com","103.74.5.104","123-movies.*","1234movies.*","123animes.ru","123moviesc.*","123moviess.*","123unblock.*","1340kbbr.com","16honeys.com","185.53.88.15","18tubehd.com","1fichier.com","1madrasdub.*","1primewire.*","2017tube.com","2cf0xzdu.com","2fb9tsgn.fun","2madrasdub.*","398fitus.com","3gaytube.com","45.86.86.235","456movie.com","4archive.org","4bct9.live>>","4edtcixl.xyz","4fansites.de","4k2h4w04.xyz","4live.online","4movierulz.*","5moviess.com","720pstream.*","7hitmovies.*","8teenxxx.com","a6iqb4m8.xyz","ablefast.com","aboedman.com","absoluporn.*","abysscdn.com","acapellas.eu","adbypass.org","adcrypto.net","addonbiz.com","addtoany.com","adjaranet.ai","adsurfle.com","adultfun.net","advnture.com","aegeanews.gr","afl3ua5u.xyz","afreesms.com","afrotech.com","airflix1.com","airliners.de","akinator.com","akirabox.com","alcasthq.com","alexsports.*","aliancapes.*","allcalidad.*","alliptvs.com","allmusic.com","allosurf.net","alotporn.com","alphatron.tv","alrincon.com","alternet.org","amarillo.com","amateur8.com","amestrib.com","amnaymag.com","amtil.com.au","androidaba.*","anhdep24.com","animalia.bio","anime-jl.net","anime3rb.com","animefire.io","animeflv.net","animefreak.*","animelok.xyz","animesanka.*","animeunity.*","animexin.vip","animixplay.*","aninami.site","aninavi.blog","anisubindo.*","anmup.com.np","annabelle.ch","anonmp4.help","ansembed.net","antiadtape.*","antonimos.de","anybunny.com","apetube.asia","apkcombo.com","apkdrill.com","apkmodhub.in","apkprime.org","apkship.shop","apnablogs.in","app.vaia.com","apps2app.com","appsbull.com","appsmodz.com","aranzulla.it","arcaxbydz.id","arkadium.com","arolinks.com","aroratr.club","artforum.com","asiaflix.net","asianporn.li","askim-bg.com","astrozop.com","atglinks.com","atgstudy.com","atozmath.com","audiotools.*","audizine.com","autoblog.com","autodime.com","autoembed.cc","autonews.com","autorevue.at","az-online.de","azoranov.com","azores.co.il","b-hentai.com","babesexy.com","babiato.tech","babygaga.com","bagpipe.news","baithak.news","bandstand.ph","banned.video","baramjak.com","barchart.com","baritoday.it","batchkun.com","batporno.com","bbyhaber.com","bceagles.com","beemtube.com","beingtek.com","benchmark.pl","bestlist.top","bestwish.lol","bike-news.jp","biletomat.pl","bilibili.com","biopills.net","biovetro.net","birdurls.com","bitchute.com","bitssurf.com","bittools.net","blog-dnz.com","blogmado.com","blogmura.com","bloground.ro","blwideas.com","bobolike.com","bollydrive.*","bollyshare.*","boltbeat.com","bookfrom.net","bookriot.com","boredbat.com","boundhub.com","boysfood.com","br0wsers.com","braflix.tube","brainzaps.tv","brawlify.com","bright-b.com","brobokep.org","bronco6g.com","bsmaurya.com","bubraves.com","buffsports.*","buffstream.*","bugswave.com","bullfrag.com","burakgoc.com","burbuja.info","burnbutt.com","buyjiocoin.*","bysebuho.com","bysekoze.com","bysewihe.com","byswiizen.fr","bz-berlin.de","calbears.com","callfuck.com","camaro7g.com","camhub.world","camlovers.tv","camporn.tube","camwhores.tv","camwhorez.tv","capoplay.net","cardiagn.com","carnewz.site","cashbux.work","casperhd.com","casthill.net","cataz.stream","catcrave.com","catholic.com","cctvwiki.com","cdn.vifey.de","celebmix.com","celibook.com","cesoirtv.com","channel4.com","chargers.com","chatango.com","checktls.com","chillizet.pl","chopchat.com","choralia.net","chzzkban.xyz","cinedetodo.*","cinemabg.net","cinemaxxl.de","cjonline.com","claimbits.io","claimtrx.com","clickapi.net","clicporn.com","clix4btc.com","clockskin.us","closermag.fr","cocogals.com","codeberg.org","coderblog.in","codesnse.com","coindice.win","coinsrev.com","collider.com","compsmag.com","compu-pc.com","cool-etv.net","cosmicapp.co","couchtuner.*","coursera.org","cracking.org","crazyblog.in","cricwatch.io","cryptowin.io","cuevana8.com","cuts-url.com","cwc.utah.gov","cyberdrop.me","cyberleaks.*","cyclones.com","cyprus.co.il","czechsex.net","da-imnetz.de","daddylive1.*","dafideff.com","dafontvn.com","daftporn.com","dailydot.com","dailysport.*","daotekno.com","darkibox.com","datacheap.io","datanodes.to","datawav.club","dawntube.com","ddlvalley.me","deadline.com","deadspin.com","decanter.com","deckshop.pro","decorisi.com","deepbrid.com","deephot.link","derwesten.de","descarga.xyz","desi.upn.bio","desihoes.com","desiupload.*","desivideos.*","deviants.com","digimanie.cz","dikgames.com","dir-tech.com","dirproxy.com","dirtyfox.net","dirtyporn.cc","dispatch.com","distanta.net","divicast.com","divxtotal1.*","djpunjab2.in","dl-protect.*","dlupload.com","dndsearch.in","dokumen.tips","domahatv.com","doodstream.*","dotabuff.com","doujindesu.*","downloadr.in","drakecomic.*","dreamdth.com","dredyson.com","drivefire.co","drivemoe.com","drivers.plus","dropbang.net","dropgalaxy.*","drsnysvet.cz","drublood.com","ds2video.com","dukeofed.org","duolingo.com","dutchycorp.*","dvd-flix.com","eastream.net","ecamrips.com","eclypsia.com","edukaroo.com","egram.com.ng","egyanime.com","ehotpics.com","elcultura.pl","electsex.com","elvocero.com","embed4me.com","embedtv.best","emporda.info","endbasic.dev","eng-news.com","engvideo.net","enlacito.com","epson.com.cn","eroclips.org","erofound.com","erogarga.com","eropaste.net","eroticmv.com","esportivos.*","estrenosgo.*","estudyme.com","et-invest.de","etonline.com","eurogamer.de","eurogamer.es","eurogamer.it","eurogamer.pt","euronews.com","eurostream.*","evernia.site","evfancy.link","ex-foary.com","examword.com","exceljet.net","expertvn.com","eymockup.com","ezeviral.com","facebook.com","factable.com","fairyhorn.cc","faiviral.com","fansided.com","fansmega.com","fapality.com","fapfappy.com","fastilinks.*","fat-bike.com","fc2stream.tv","fedscoop.com","feed2all.org","fehmarn24.de","femdomtb.com","ferdroid.net","fetchfile.me","fileguard.cc","fileguru.net","filemoon.*>>","filerice.com","filescdn.com","filessrc.com","filezipa.com","filmifen.com","filmisongs.*","filmizip.com","filmizletv.*","filmy4wap1.*","filmygod13.*","filmyone.com","filmyzilla.*","financid.com","finevids.xxx","firestream.*","firstonetv.*","fitforfun.de","fivemdev.org","flaticon.com","flexy.stream","flexyhit.com","flightsim.to","flixbaba.com","flowsnet.com","flstv.online","flvto.com.co","fm-arena.com","fmoonembed.*","footybite.to","forexrw7.com","forogore.com","forplayx.ink","fotopixel.es","freemovies.*","freemp3.tube","freeshib.biz","freetron.top","freewsad.com","fremdwort.de","freshbbw.com","fsileaks.com","fuckmilf.net","fullboys.com","fullcinema.*","fullhd4k.com","fuskator.com","futemais.net","fxpornhd.com","galaxyos.net","game-owl.com","gamebrew.org","gamefast.org","gamekult.com","gamer.com.tw","gamerant.com","gamerxyt.com","games.get.tv","games.wkb.jp","gameslay.net","gameszap.com","gametter.com","gamezizo.com","gamingsym.in","gatagata.net","gay4porn.com","gaystream.pw","gayteam.club","gazeta.press","gculopes.com","gekkonen.net","gelbooru.com","gentside.com","geo-film.org","geofilms.net","gerbeaud.com","getitfree.cn","getmodsapk.*","gifcandy.net","gioialive.it","globes.co.il","globfone.com","gniewkowo.eu","gnusocial.jp","go2share.net","goanimes.vip","gobadgers.ca","gocast123.me","gogoanimes.*","gogriffs.com","golancers.ca","gomuraw.blog","gonzoporn.cc","goracers.com","gosexpod.com","gottanut.com","goxavier.com","gplastra.com","grazymag.com","greekfun.net","grigtube.com","grosnews.com","gseagles.com","gsmarena.com","gsmhamza.com","guidetnt.com","gurusiana.id","h-game18.xyz","habuteru.com","hachiraw.net","hackstore.me","halloporno.*","hanime24.com","harbigol.com","hbnews24.com","hbrfrance.fr","hcaptcha.com","hdfcfund.com","hdhub4u.fail","hdmoviehub.*","hdmovies23.*","hdmovies4u.*","hdmovies50.*","hdpopcorns.*","hdporn92.com","hdpornos.net","hdvideo9.com","hellmoms.com","helpdice.com","hentai2w.com","hentai4k.com","hentaicube.*","hentaigo.com","hentaila.com","hentaimoe.me","hentais.tube","hentaitk.net","hentaizm.fun","heqviral.com","hi0ti780.fun","highporn.net","hiperdex.com","hipsonyc.com","hispajav.com","hivetoon.com","hktvmall.com","hmanga.world","hometalk.com","hostmath.com","hqporner.com","hubdrive.com","huffpost.com","hurawatch.cc","hwzone.co.il","hyderone.com","hydrogen.lat","hypnohub.net","ibradome.com","icutlink.com","icyporno.com","idealight.it","idesign.wiki","iguarras.com","ihdstreams.*","ilovephd.com","ilpescara.it","imagefap.com","imdpu9eq.com","imgadult.com","imgblaze.net","imgclick.net","imgflare.com","imgfrost.net","imgprime.com","imgspark.com","imgtag.co.kr","imgtorrnt.in","imintweb.com","indian-tv.cz","indianxxx.us","indystar.com","infofuge.com","informer.com","instamod.app","interssh.com","intro-hd.net","ipacrack.com","ipatriot.com","iptvapps.net","iptvspor.com","iputitas.net","iqksisgw.xyz","itainews.com","iwanttfc.com","izzylaif.com","jaktsidan.se","jalopnik.com","japanporn.tv","japteenx.com","jav-asia.top","javboys.tv>>","javbraze.com","javguard.xyz","javhahaha.us","javhdz.today","javindo.site","javjavhd.com","javmelon.com","javplaya.com","javplayer.cc","javplayer.me","javprime.net","javquick.com","javrave.club","javtiful.com","javturbo.xyz","jconline.com","jenpornuj.cz","jeshoots.com","jmzkzesy.xyz","jobfound.org","jobsheel.com","jockantv.com","joymaxtr.net","joziporn.com","jsfiddle.net","jsonline.com","juba-get.com","jujmanga.com","kabeleins.de","kafeteria.pl","kakitengah.*","kamehaus.net","kaoskrew.org","karanapk.com","katmoviehd.*","kattracker.*","kaystls.site","keygate.tech","khaddavi.net","khatrimaza.*","khsn1230.com","kickasskat.*","kinisuru.com","kinkyporn.cc","kino-zeit.de","kiss-anime.*","kisstvshow.*","klubsports.*","knoxnews.com","kollhong.com","konten.co.id","koramaup.com","kpopjams.com","kr18plus.com","kreisbote.de","kstreaming.*","kumapoi.info","kungfutv.net","kunmanga.com","kurazone.net","kusonime.com","ladepeche.fr","landwirt.com","lanjutkeun.*","leaktube.net","lectormh.com","lecturel.com","leechall.com","leprogres.fr","lesbenhd.com","lesbian8.com","lewdzone.com","liddread.com","lifestyle.bg","lifewire.com","likemanga.io","likuoo.video","lineup11.net","linfoweb.com","linkedin.com","linkjust.com","linksaya.com","linkshorts.*","livegore.com","livemint.com","livesport.ws","ln-online.de","lokerwfh.net","longporn.xyz","lookmovie.pn","lookmovie2.*","looopings.nl","lootdest.com","lover937.net","lrepacks.net","lucidcam.com","lulustream.*","luluvdoo.com","luluvido.com","luluvids.top","luscious.net","lusthero.com","luxuretv.com","m-hentai.net","mac2sell.net","macsite.info","mamahawa.com","manga18.club","mangadna.com","mangafire.to","mangagun.net","mangakita.id","mangakoma.ac","mangalek.com","mangamanga.*","manganato.gg","manganelo.tv","mangarawjp.*","mangasco.com","mangoporn.co","mangovideo.*","manhuaga.com","manhuascan.*","manhwa68.com","manhwaus.net","manpeace.org","manyakan.com","manytoon.com","maqal360.com","marmiton.org","masahub2.com","masengwa.com","mashtips.com","masslive.com","mat6tube.com","mathaeser.de","maturell.com","mavanimes.co","maxgaming.fi","mazakony.com","mc-hacks.net","mcfucker.com","mcrypto.club","mdbekjwqa.pw","mdtaiwan.com","mealcold.com","medscape.com","medytour.com","meetimgz.com","mega-mkv.com","mega-p2p.net","megafire.net","megatube.xxx","megaupto.com","meilblog.com","meloradio.pl","metabomb.net","meteolive.it","micmicidol.*","microify.com","midis.com.ar","miixdrop.net","milftoon.xxx","mirror.co.uk","missavtv.com","missyusa.com","mitsmits.com","mixloads.com","mkvcinemas.*","mlbstream.tv","mmsbee27.com","mmsbee47.com","mobitool.net","modcombo.com","moddroid.com","modhoster.de","modsbase.com","modsfire.com","mom4real.com","momo-net.com","momspost.com","momxxx.video","monaco.co.il","moretvtime.*","moshahda.net","motofakty.pl","movie4u.live","moviedokan.*","movieffm.net","moviefreak.*","movielair.cc","movierulzs.*","movierulzz.*","movies123.pk","movies4us.co","moviesapi.to","moviesbaba.*","moviesflix.*","moviesland.*","moviespapa.*","moviesrulz.*","moviesshub.*","moviesxxx.cc","movieweb.com","movstube.net","mp3fiber.com","mp3juices.su","mp4-porn.net","mpg.football","mrscript.net","multporn.net","musictip.net","mutigers.com","myesports.gg","myflixerz.to","myfxbook.com","mylinkat.com","naniplay.com","nanolinks.in","napiszar.com","nar.k-ba.net","natgeotv.com","nbastream.tv","nemumemo.com","nephobox.com","netmovies.to","netoff.co.jp","netuplayer.*","newatlas.com","news.now.com","newsammo.com","newsextv.com","newslive.com","newsmondo.it","nextdoor.com","nextorrent.*","neymartv.net","nflscoop.xyz","nicetube.one","nicknight.de","nicovideo.jp","nifteam.info","niganpro.com","nilesoft.org","niu-pack.com","niyaniya.moe","njherald.com","nkunorse.com","nonktube.com","nosubapp.com","novelasesp.*","novelbob.com","novoglam.com","novoporn.com","nowmaxtv.com","nowtv.com.tr","nptsr.live>>","nsfwgify.com","nsfwzone.xyz","nudecams.xxx","nudedxxx.com","nudistic.com","nudogram.com","nudostar.com","nueagles.com","nugglove.com","nusports.com","nwzonline.de","nyaa.iss.ink","nzbstars.com","oaaxpgp3.xyz","of-model.com","oilprice.com","oimsmosy.fun","oklivetv.com","okulsoru.com","oldcamera.pl","olutposti.fi","olympics.com","oncehelp.com","ondebola.com","oneupload.to","onlinexxx.cc","onlytech.com","onscreens.me","onyxfeed.com","op-online.de","openload.mov","opinie.wp.pl","opomanga.com","optifine.net","orangeink.pk","oricon.co.jp","osuskins.net","otakukan.com","otakuraw.net","ottverse.com","ottxmaza.com","ovagames.com","ovnihoje.com","oyungibi.com","pagalworld.*","pak-mcqs.net","paktech2.com","pal-item.com","pandadoc.com","pandamovie.*","panthers.com","papunika.com","parenting.pl","parzibyte.me","paste.bin.sx","pastepvp.org","pastetot.com","patriots.com","pay4fans.com","pc-hobby.com","pcgamesn.com","pdfindir.net","peachify.top","peekvids.com","pelimeli.com","pelis182.net","pelisflix2.*","pelishouse.*","pelispedia.*","pelisplus2.*","pennlive.com","pentruea.com","perisxxx.com","petguide.com","phimando.com","phimmoiaz.cc","photooxy.com","photopea.com","picbaron.com","picyield.com","pietsmiet.de","pig-fuck.com","pilibook.com","pinayflix.me","piratebayz.*","pisatoday.it","pittband.com","piximfix.com","pkw-forum.de","platinmods.*","play.1188.lv","play.max.com","play.nova.bg","play1002.com","player4u.xyz","playertv.net","playfront.de","playmogo.com","playstore.pw","playvids.com","plaza.chu.jp","plc4free.com","plusupload.*","pmvhaven.com","pogoda.wp.pl","poki-gdn.com","politico.com","polygamia.pl","pomofocus.io","ponsel4g.com","porn4fans.me","pornabcd.com","pornachi.com","porncomics.*","pornditt.com","pornfeel.com","pornfeet.xyz","pornflip.com","porngames.tv","porngrey.com","pornhat.asia","pornhdin.com","pornhits.com","pornhost.com","pornicom.com","pornleaks.in","pornlift.com","pornlore.com","pornluck.com","pornmoms.org","porno-tour.*","pornoaid.com","pornobae.com","pornoente.tv","pornohd.blue","pornotom.com","pornozot.com","pornpapa.com","porntape.net","porntrex.com","pornvibe.org","pornwatch.ws","pornyeah.com","pornyfap.com","pornzone.com","poscitechs.*","postazap.com","postimees.ee","powcloud.org","prensa.click","pressian.com","pricemint.in","prime4you.de","privacy.sexy","produsat.com","programme.tv","promipool.de","proplanta.de","prothots.com","proxyorb.com","ps2-bios.com","pugliain.net","pupupul.site","pussyspace.*","putlocker9.*","putlockerc.*","putlockers.*","px-cloud.net","pysznosci.pl","qashbits.com","qpython.club","quizrent.com","qvzidojm.com","r3owners.net","raidrush.net","rail-log.net","rajtamil.org","ranger5g.com","ranger6g.com","rapelust.com","rarepike.com","raulmalea.ro","rawmanga.top","rawstory.com","razzball.com","rbs.ta36.com","recipahi.com","recipenp.com","recording.de","reddflix.com","redecanais.*","redretti.com","remilf.xyz>>","repelisgoo.*","repretel.com","resplace.com","retire49.com","richhioon.eu","riotbits.com","ritzysex.com","rockmods.net","rolltide.com","romatoday.it","rome2rio.com","roms-hub.com","root-top.com","rosasidan.ws","rosefile.net","rot-blau.com","rotowire.com","rp-online.de","rtilinks.com","rubias19.com","rue89lyon.fr","ruidrive.com","s10forum.com","saablink.net","salidzini.lv","samfirms.com","satkurier.pl","savefrom.net","savegame.pro","savesubs.com","savevideo.me","scamalot.com","scotsman.com","seahawks.com","seeklogo.com","seireshd.com","senimovie.co","senmanga.com","senzuri.tube","servustv.com","sethphat.com","seuseriado.*","sex-pic.info","sexgames.xxx","sexgay18.com","sexroute.net","sexy-games.*","sexyhive.com","sfajacks.com","sgxnifty.org","shanurdu.com","sharedrive.*","sharetext.me","shemale6.com","shemedia.com","sheshaft.com","shrtslug.biz","sieradmu.com","silkengirl.*","sinonimos.de","siteflix.org","sitekeys.net","skinnyhq.com","skinnyms.com","slawoslaw.pl","slkworld.com","slreamplay.*","slutdump.com","slutmesh.net","smailpro.com","smallpdf.com","smcgaels.com","smgplaza.com","snlookup.com","sobatkeren.*","sodomojo.com","sofaflix.icu","solarmovie.*","sonixgvn.net","sortporn.com","sound-park.*","southfreak.*","sp-today.com","sp500-up.com","speedrun.com","spielfilm.de","spinoff.link","sport-97.com","sportico.com","sporting77.*","sportlemon.*","sportlife.es","sportnews.to","sportshub.to","sportskart.*","ssforums.com","starcima.com","stardeos.com","stardima.com","stayglam.com","steelers.com","stevivor.com","stimotion.pl","stre4mplay.*","stream18.net","streamango.*","streambee.to","streameast.*","streamhls.to","streampiay.*","streamtape.*","streamwish.*","strikeout.im","striphub.cam","stylebook.de","subtaboo.com","sunbtc.space","sunporno.com","superapk.org","superpsx.com","supervideo.*","supjav.com>>","supramkv.com","surfline.com","surrit.store","sushi-scan.*","sussytoons.*","suzihaza.com","suzylu.co.uk","svipvids.com","swiftload.io","synonyms.com","syracuse.com","system32.ink","tabering.net","tabooporn.tv","tacobell.com","tacoma4g.com","tagecoin.com","tajpoint.com","tamilprint.*","tamilyogis.*","tampabay.com","tanfacil.net","tapepops.com","tatabrada.tv","team-rcv.xyz","tech24us.com","tech4auto.in","techably.com","techmuzz.com","technons.com","technorj.com","techstage.de","techstwo.com","techtobo.com","techyinfo.in","techzed.info","teczpert.com","teenhost.net","teensark.com","teknorizen.*","telecinco.es","telegraaf.nl","telegram.com","teleriumtv.*","teluguflix.*","teraearn.com","terashare.co","terashare.me","tespedia.com","testious.com","theblank.net","thecomet.net","theconomy.me","thedaddy.*>>","thefmovies.*","thegamer.com","theherta.com","thehindu.com","thekickass.*","thelinkbox.*","themezon.net","theonion.com","theproxy.app","thertstv.com","thesleak.com","thesukan.net","thesun.co.uk","thevalley.fm","theverge.com","threezly.com","thuglink.com","thurrott.com","tierfans.net","tieulam.info","tigernet.com","tik-tok.porn","timestamp.fr","tinypass.com","tioanime.com","tipranks.com","tnaflix.asia","tntdrama.com","tokuzl.net>>","topeuropix.*","topkickass.*","topspeed.com","topstreams.*","torture1.net","trahodom.com","traingon.top","trendyol.com","tresdaos.com","trustnet.com","truthnews.de","truyenvn.dev","tryboobs.com","ts-mpegs.com","tsmovies.com","tubedupe.com","tubewolf.com","tubxporn.com","tucinehd.com","turbobit.net","turbovid.vip","turkdown.com","turkrock.com","tusfiles.com","tv3monde.com","tvappapk.com","tvasports.ca","tvdigital.de","tvnow247.top","tvpclive.com","tvtropes.org","tweakers.net","twister.porn","tz7z9z0h.com","u-s-news.com","u26bekrb.fun","udoyoshi.com","uhdwalls.com","ukchat.co.uk","ukdevilz.com","ukigmoch.com","ultraten.net","umagame.info","umogames.com","unitystr.com","up-4ever.net","upload18.com","uploadbox.io","uploadmx.com","uploads.mobi","uploadvr.com","upshrink.com","uptomega.net","ur-files.com","usatoday.com","usaxtube.com","userupload.*","usp-forum.de","utahutes.com","utaitebu.com","utakmice.net","utsports.com","uur-tech.net","uwatchfree.*","veganinja.hu","vegas411.com","vibehubs.com","videofilms.*","videojav.com","videos-xxx.*","videovak.com","vidnest.live","vidsaver.net","vidsonic.net","vidsrc.click","viidshar.com","vijviral.com","vikiporn.com","violablu.net","vipporns.com","visorsmr.com","vivasexe.com","vocalley.com","voirseries.*","volokit2.com","voznovel.com","vr.pornhat.*","walftech.com","warddogs.com","warezcdn.lat","wargamer.com","watchmovie.*","watchmygf.me","watchnow.fun","watchop.live","watchporn.cc","watchporn.to","watchtvchh.*","way2movies.*","web2.0calc.*","webcams.casa","webnovel.com","webxmaza.com","weerplaza.nl","westword.com","whatgame.xyz","whathifi.com","whatsapp.com","whyvpn.my.id","wikifeet.com","wikirise.com","wildsnow.com","winboard.org","winfuture.de","winhance.net","winlator.com","wishfast.top","wispbyte.com","withukor.com","wohngeld.org","wolfstream.*","worldaide.fr","worldsex.com","writedroid.*","wspinanie.pl","www.google.*","wyborcza.biz","x-video.tube","xemphim1.top","xfantazy.com","xfantazy.org","xhaccess.com","xhadult2.com","xhadult3.com","xhamster.com","xhamster10.*","xhamster11.*","xhamster12.*","xhamster13.*","xhamster14.*","xhamster15.*","xhamster16.*","xhamster17.*","xhamster18.*","xhamster19.*","xhamster20.*","xhamster42.*","xhamster46.*","xhdate.world","xpornium.net","xsexpics.com","xteensex.net","xvideos.name","xvideos2.com","xxporner.com","xxxfiles.com","xxxhdvideo.*","xxxonline.cc","xxxpicss.com","xxxputas.net","xxxshake.com","xxxstream.me","yabiladi.com","yaoiscan.com","yggtorrent.*","yhocdata.com","ynk-blog.com","yogranny.com","you-porn.com","yourlust.com","yts-subs.com","yts-subs.net","ytube2dl.com","yuvideos.com","zealtyro.com","zehnporn.com","zenradio.com","zhlednito.cz","zilla-xr.xyz","zimabdko.com","zone.msn.com","zootube1.com","zplayer.live","zxcprime.icu","01234movies.*","10play.com.au","111.90.150.10","111.90.151.26","111movies.com","123gostream.*","123movies.net","123moviesgo.*","123movieshd.*","123moviesla.*","123moviesme.*","123movieweb.*","123multihub.*","185.53.88.104","185.53.88.204","186.2.175.5>>","190.115.18.20","1xxx-tube.com","247sports.com","2girls1cup.ca","30kaiteki.com","360news4u.net","38.242.194.12","3dhentai.club","4download.net","4drumkits.com","4filmyzilla.*","4horlover.com","4meplayer.com","4movierulz1.*","4runner6g.com","560pmovie.com","5movierulz2.*","6hiidude.gold","7fractals.icu","7misr4day.com","7movierulz1.*","7moviesrulz.*","7vibelife.com","94.103.83.138","9ketsuki.info","abczdrowie.pl","abendblatt.de","abseits-ka.de","acusports.com","acutetube.net","adblocktape.*","advantien.com","advertape.net","aha-music.com","ainonline.com","aitohuman.org","ajt.xooit.org","akcartoons.in","albania.co.il","alexbacher.fr","alimaniac.com","allitebooks.*","allusione.org","alohatube.xyz","alueviesti.fi","ambonkita.com","angelfire.com","angelgals.com","anihdplay.com","animecast.net","animefever.cc","animeflix.ltd","animefreak.to","animeheaven.*","animenexus.in","animesite.net","animesup.info","animetoast.cc","animeunity.cv","animeworld.ac","animeworld.tv","animeyabu.net","animeyabu.org","animeyubi.com","anitube22.vip","aniworld.to>>","anonyviet.com","anusling.info","aogen-net.com","appteka.store","archive.today","archivebate.*","archlinux.org","archpaper.com","areabokep.com","areamobile.de","areascans.net","areatopik.com","arenascan.com","arenavision.*","arhplyrics.in","ariestube.com","ark-unity.com","arldeemix.com","artesacro.org","arti-flora.nl","artribune.com","asianboy.fans","asianhdplay.*","asianlbfm.net","asiansex.life","asiaontop.com","askattest.com","asssex-hd.com","astroages.com","astronews.com","at.wetter.com","audiotag.info","audiotrip.org","austiblox.net","auto-data.net","auto-swiat.pl","autobytel.com","autoembed.app","autoextrem.de","autofrage.net","autoguide.com","autoscout24.*","autosport.com","autotrader.nl","autotrader.pl","avnetwork.com","avnsgames.com","avpgalaxy.net","azcentral.com","b-bmovies.com","babakfilm.com","babepedia.com","babestube.com","babytorrent.*","baddiehub.com","beasttips.com","beegsexxx.com","besargaji.com","bestgames.com","beverfood.com","biftutech.com","bikeradar.com","bikerszene.de","bikerumor.com","bilasport.net","bilinovel.com","billboard.com","bimshares.com","bingsport.xyz","bitcosite.com","bitfaucet.net","bitlikutu.com","bitview.cloud","bitwarden.com","bizdustry.com","blasensex.com","blog.40ch.net","blograffo.net","blurayufr.cam","bokugents.com","bolly2tolly.*","bollymovies.*","boobgirlz.com","bootyexpo.net","boxylucha.com","boystube.link","bravedown.com","bravoporn.com","brawlhalla.fr","breitbart.com","breznikar.com","brighteon.com","brocoflix.com","brocoflix.xyz","bshifast.live","buffsports.io","buffstreams.*","buienalarm.be","buienalarm.nl","bustyfats.com","buydekhke.com","bymichiby.com","call4cloud.nl","camarchive.tv","camdigest.com","camgoddess.tv","camvideos.org","camwhorestv.*","camwhoria.com","canlikolik.my","cantonrep.com","capo6play.com","caravaning.de","cardshare.biz","carryflix.com","carryflix.icu","carscoops.com","cat-a-cat.net","cat3movie.org","cbsnews.com>>","ccthesims.com","cdiscount.com","celeb.gate.cc","celemusic.com","ceramic.or.kr","ceylonssh.com","cg-method.com","cgcosplay.org","chapteria.com","chataigpt.org","cheatcloud.cc","cheater.ninja","cheatsquad.gg","chevalmag.com","chieftain.com","chihouban.com","chikonori.com","chimicamo.org","chloeting.com","cima100fm.com","cinecalidad.*","cinefreak.net","cinema.com.my","cinemabaz.com","cinemitas.org","civitai.green","claimbits.net","claudelog.com","claydscap.com","clickhole.com","cloudvideo.tv","cloudwish.xyz","cmsdetect.com","cmtracker.net","cnnamador.com","cockmeter.com","cocomanga.com","code2care.org","codeastro.com","codesnail.com","coinbaby8.com","coinfaucet.io","coinlyhub.com","comedyshow.to","comexlive.org","comparili.net","computer76.ru","condorsoft.co","configspc.com","cooksinfo.com","coolporno.net","corrector.app","cotemaison.fr","crackcodes.in","crackevil.com","crackfree.org","crazyporn.xxx","crazyshit.com","crazytoys.xyz","cricket12.com","criollasx.com","criticker.com","crocotube.com","crotpedia.net","crypto4yu.com","cryptonor.xyz","cryptorank.io","cuisineaz.com","cumlouder.com","cybermania.ws","cyklobazar.cz","czterykaty.pl","daddylive.*>>","daddylivehd.*","dailymail.com","dailynews.com","dailypaws.com","dailyrevs.com","dandanzan.top","dankmemer.lol","datavaults.co","daveockop.com","dbusports.com","dcleakers.com","ddd-smart.net","decmelfot.xyz","deichstube.de","deluxtube.com","demae-can.com","dengarden.com","denofgeek.com","depvailon.com","derusblog.com","descargasok.*","desertsun.com","desicinema.se","desifakes.com","desijugar.net","desimmshd.com","desolate.zone","dfilmizle.com","dic.pixiv.net","dickclark.com","dinnerexa.com","dipprofit.com","dirtyship.com","diskizone.com","dl-protect1.*","dlapk4all.com","dldokan.store","dlhe-videa.sk","dlstreams.*>>","doctoraux.com","dongknows.com","donkparty.com","doomovie-hd.*","dooodster.com","doramasyt.com","dorawatch.net","douxporno.com","downloader.is","downloadhub.*","dr-farfar.com","dragontea.ink","dramafren.com","dramafren.org","dramavideo.se","drivelinks.me","drivenime.com","drop.download","dropdrive.rip","dubaitime.net","durtypass.com","e-monsite.com","eatsmarter.de","ebonybird.com","ebook-hell.to","ebook3000.com","ebooksite.org","edealinfo.com","edukamer.info","egitim.net.tr","elespanol.com","embdproxy.xyz","embed.scdn.to","embedgram.com","embedplayer.*","embedrise.com","embedseek.xyz","embedwish.com","empleo.com.uy","emueagles.com","encurtads.net","encurtalink.*","enjoyfuck.com","entenpost.com","entireweb.com","ephoto360.com","epochtimes.de","eporner.video","eramuslim.com","erospots.info","eroticity.net","erreguete.gal","eurogamer.net","ev3forums.com","expansion.com","express.co.uk","extratipp.com","f150gen14.com","familyporn.tv","fanfiktion.de","fangraphs.com","fantasiku.com","fapomania.com","faresgame.com","farodevigo.es","fastcars1.com","fembed9hd.com","fetishtube.cc","file-upload.*","filegajah.com","filehorse.com","filemooon.top","filespace.com","filmeseries.*","filmibeat.com","filmlinks4u.*","filmy4wap.uno","filmyporno.tv","filmyworlds.*","finanse.wp.pl","findheman.com","firescans.xyz","firestream.to","firmwarex.net","firstpost.com","fitness.wp.pl","fivemturk.com","flexxporn.com","flix-wave.lol","flixlatam.com","flyplayer.xyz","fmoviesfree.*","fontyukle.net","footeuses.com","footyload.com","forexforum.co","forlitoday.it","forum.dji.com","fossbytes.com","fosslinux.com","fotoblogia.pl","foxaholic.com","foxsports.com","foxtel.com.au","frauporno.com","free.7hd.club","freedom3d.art","freeflix.info","freegames.com","freeiphone.fr","freeomovie.to","freeporn8.com","freeshot.live","freexcafe.com","freexmovs.com","freshscat.com","freyalist.com","fromwatch.com","fsicomics.com","fsl-stream.lu","fsportshd.net","fuck-beeg.com","fuck-xnxx.com","fuckingfast.*","fucksporn.com","fullassia.com","fullhdxxx.com","funandnews.de","fussball.news","futurezone.de","fztvseries.ng","galesburg.com","gamearter.com","gamefront.com","gamelopte.com","gamereactor.*","games.bnd.com","games.qns.com","gamesider.com","gamesite.info","gamesmain.xyz","gamezhero.com","gamovideo.com","garoetpos.com","gatasdatv.com","gayboyshd.com","gaysearch.com","generate.plus","geosaitebi.tv","gesundheit.de","getintopc.com","getpaste.link","getpczone.com","gfsvideos.com","ghscanner.com","gipfelbuch.ch","girlnude.link","girlydrop.com","gkstreams.*>>","globalnews.ca","globalrph.com","globalssh.net","globlenews.in","go.linkify.ru","gobobcats.com","gogoanimetv.*","gogoplay1.com","gogoplay2.com","gohuskies.com","gol245.online","goldderby.com","gomaainfo.com","gomoviestv.to","goupstate.com","govandals.com","grabpussy.com","grantorrent.*","graphicux.com","greatnass.com","greensmut.com","gry-online.pl","gsmturkey.net","guardaserie.*","guessthe.game","gutefrage.net","gutekueche.at","gwiazdy.wp.pl","gwusports.com","haaretz.co.il","hailstate.com","hairytwat.org","hamhigh.co.uk","hancinema.net","haonguyen.top","haoweichi.com","harimanga.com","harzkurier.de","hb-nippon.com","hdgayporn.net","hdmoviefair.*","hdmoviehubs.*","hdmovieplus.*","hdmovies2.org","hdtubesex.net","heatworld.com","heimporno.com","hellabyte.one","hellenism.net","hellporno.com","hentai-ia.com","hentaicop.com","hentaihaven.*","hentaikai.com","hentaimama.tv","hentaipaw.com","hentairead.io","hentaiyes.com","hertsad.co.uk","herzporno.net","heutewelt.com","hexupload.net","hiddenleaf.to","hifi-forum.de","hihihaha1.xyz","hikvision.com","hilites.today","hillsdale.net","hindimovies.*","hindinest.com","hindishri.com","hindisink.com","hindisite.net","hispasexy.org","hitsports.pro","hlsplayer.top","hobbykafe.com","hogtiehub.com","holaporno.xxx","holymanga.net","hornbunny.com","hornyfanz.com","hosttbuzz.com","hostzteam.com","hotntubes.com","hotpress.info","howtogeek.com","hqmaxporn.com","hqpornero.com","hqsex-xxx.com","htmlgames.com","hulkshare.com","hurawatchz.to","hutchnews.com","hypebeast.com","hyperdebrid.*","iammagnus.com","iceland.co.uk","ichberlin.com","icy-veins.com","ievaphone.com","iflixmovies.*","ifreefuck.com","igg-games.com","ignboards.com","ikarianews.gr","ikz-online.de","ilpiacenza.it","imagehaha.com","imagenpic.com","imgcredit.xyz","imgouskel.sbs","imgwallet.com","imleagues.com","indianyug.com","indiewire.com","ineedskin.com","inextmovies.*","infidrive.net","inhabitat.com","instagram.com","instalker.org","installer.dev","interfans.org","investing.com","iogames.space","ipalibrary.me","iptvpulse.top","italpress.com","itdmusics.com","itdmusicy.com","itmaniatv.com","itopmusic.com","jagoanssh.com","jameeltips.us","japanxxx.asia","jav-forum.com","jav101.online","javenglish.cc","javguard.club","javhdporn.com","javhdporn.net","javleaked.com","javmobile.net","javplayer.com","javporn18.com","javsaga.ninja","javstream.com","javsubbed.xyz","javsunday.com","jaysndees.com","jazzradio.com","jellynote.com","jennylist.xyz","jesseporn.xyz","jetbrains.com","jiocinema.com","jipinsoft.com","jizzberry.com","jk-market.com","jkdamours.com","jlaforums.com","jncojeans.com","jobzhub.store","joongdo.co.kr","jpscan-vf.com","jptorrent.org","juegos.as.com","jumboporn.xyz","justjared.com","justpaste.top","justwatch.com","juventusfc.hu","k12reader.com","kacengeng.com","kakiagune.com","kalileaks.com","kanald.com.tr","kangkimin.com","katdrive.link","katestube.com","katmoviefix.*","kayoanime.com","kckingdom.com","kenta2222.com","kfapfakes.com","kfrfansub.com","kicaunews.com","kickcharm.com","kiplinger.com","kissasian.*>>","kitsapsun.com","klaustube.com","klikmanga.com","klykradio.com","kobieta.wp.pl","komunikaty.pl","koreanbj.club","korsrt.eu.org","kotanopan.com","kpopjjang.com","ksiazki.wp.pl","ksusports.com","kuchnia.wp.pl","kumascans.com","kupiiline.com","kurashiru.com","kuronavi.blog","laptopmag.com","laptrinhx.com","latinabbw.xyz","latinlucha.es","laurasia.info","lavoixdux.com","law101.org.za","learn-cpp.org","learnclax.com","lecceprima.it","leccotoday.it","leermanga.net","leinetal24.de","letmejerk.com","letras.mus.br","lewdstars.com","liberation.fr","liiivideo.com","likemanga.ink","lilymanga.net","ling-online.*","link4rev.site","linkfinal.com","linkshortx.in","linkspaid.com","linovelib.com","linuxhint.com","lippycorn.com","listeamed.net","litecoin.host","litonmods.com","liveonsat.com","livestreams.*","liveuamap.com","livingetc.com","loanbixby.com","lolcalhost.ru","lolhentai.net","longfiles.com","lookmovie2.to","lootlemon.com","loptelink.com","lordpremium.*","love4porn.com","lovetofu.cyou","lowellsun.com","lrtrojans.com","lsusports.net","ludigames.com","lulacloud.com","lustfocus.net","lustholic.com","lusttaboo.com","lustylist.com","m.viptube.com","m.youtube.com","macrumors.com","macserial.com","madamnazar.io","magesypro.com","mailnesia.com","mailocal2.xyz","mainbabes.com","mainlinks.xyz","mainporno.com","makeuseof.com","mamochki.info","manga-tube.me","manga18fx.com","mangaball.com","mangabats.com","mangacrab.com","mangacrab.org","mangadass.com","mangafreak.me","mangahere.onl","mangakoma01.*","mangalist.org","mangaread.org","mangasite.org","mangoporn.net","manhastro.com","manhastro.net","manhuatop.org","manhwatop.com","manofadan.com","map.naver.com","massgrave.dev","math-aids.com","mathcrave.com","mathebibel.de","mathsspot.com","maxegatos.net","maz-online.de","mconverter.eu","md3b0j6hj.com","mdfx9dc8n.net","mdy48tn97.com","medebooks.xyz","mediafire.com","mediamarkt.be","mediamarkt.de","mediapason.it","medihelp.life","mega-dvdrip.*","megagames.com","megane.com.pl","megawarez.org","megawypas.com","meineorte.com","meinestadt.de","memedroid.com","menshealth.de","metalflirt.de","meteocity.com","meteopool.org","meteovista.be","metrolagu.cam","mettablog.com","meuanime.info","mexicogob.com","mhdsportstv.*","mhdtvsports.*","microsoft.com","miiixdrop.net","milfnut.com>>","minhatela.xyz","miohentai.com","mirrorace.com","missav123.com","missav888.com","mitedrive.com","mixdrop21.net","mixdrop23.net","mixdropjmk.pw","mjakmama24.pl","mmastreams.me","mmorpg.org.pl","mobdi3ips.com","mobdropro.com","modelisme.com","momxxxsex.com","moneyhouse.ch","moneyweek.com","monstream.org","monzatoday.it","moonquill.com","moovitapp.com","moozpussy.com","moregirls.org","morencius.com","morgenpost.de","mosttechs.com","motive213.com","motofan-r.com","motor-talk.de","motorbasar.de","motortests.de","moviedekho.in","moviefone.com","moviehaxx.pro","moviejones.de","movielinkbd.*","moviepilot.de","movieping.com","movierulzhd.*","moviesdaweb.*","moviesite.app","moviesverse.*","moviexxx.mobi","mp3-gratis.it","mp3fusion.net","mp3juices.icu","mp4mania1.net","mp4upload.com","mrpeepers.net","mtech4you.com","mtg-print.com","mtvuutiset.fi","multicanais.*","musicsite.biz","musikradar.de","mustang6g.com","mustang7g.com","mydomaine.com","myfernweh.com","myflixertv.to","myhindigk.com","myhomebook.de","myicloud.info","myrecipes.com","myshopify.com","mysostech.com","mythvista.com","myvidplay.com","myvidster.com","myyouporn.com","naijahits.com","nakastream.tv","nakenprat.com","napolipiu.com","nastybulb.com","nation.africa","natomanga.com","naturalbd.com","nbcsports.com","ncdexlive.org","needrombd.com","neilpatel.com","nekolink.site","nekopoi.my.id","nelomanga.net","neoseeker.com","nesiaku.my.id","netcinebs.lat","netnaijas.com","nettiauto.com","neuepresse.de","neurotray.com","nevcoins.club","neverdims.com","newportri.com","newschief.com","newstopics.in","newyorker.com","newzjunky.com","nexusgames.to","nexusmods.com","nflstreams.me","nhvnovels.com","nicematin.com","nicomanga.com","nihonkuni.com","nin10news.com","nlcosplay.com","noblocktape.*","noikiiki.info","noor-book.com","nordbayern.de","notevibes.com","nousdecor.com","nouvelobs.com","novamovie.net","novelcrow.com","novelroom.net","novizer.com>>","nsfwalbum.com","nsfwhowto.xyz","nudegista.com","nudistube.com","nuhuskies.com","nukibooks.com","nupload.top>>","nuviatoon.com","nvimfreak.com","nwemail.co.uk","nwusports.com","oakridger.com","odiadance.com","odiafresh.com","officedepot.*","ogoplayer.xyz","ohmybrush.com","ojogos.com.br","okhatrimaza.*","oklahoman.com","onemanhua.com","onlinegdb.com","onlyssh.my.id","op-marburg.de","openloadmov.*","openlua.cloud","openrouter.ai","ostreaming.tv","otakuporn.com","otonanswer.jp","ottawasun.com","ovcsports.com","owlsports.com","ozulscans.com","packageer.com","padovaoggi.it","pagalfree.com","pagalmovies.*","pagalworld.us","paidnaija.com","paipancon.com","panuvideo.com","paolo9785.com","parisporn.org","parmatoday.it","pasteboard.co","pastelink.net","patchsite.net","pawastreams.*","pc-builds.com","pc-magazin.de","peacocktv.com","peladas69.com","peliculas24.*","pelisflix20.*","pelisgratis.*","pelismart.com","pelisplusgo.*","pelisplushd.*","pelisplusxd.*","penterosa.lat","perplexity.ai","pervclips.com","pg-wuming.com","phimfun.net>>","pianokafe.com","pic-upload.de","pichaloca.com","pics-view.com","pienovels.com","pinterest.com","piraproxy.app","pirateproxy.*","pitchfork.com","pkbiosfix.com","pkproject.net","plattformj.ch","play.aetv.com","player.stv.tv","player4me.vip","playfmovies.*","playpaste.com","plugincim.com","pocketnow.com","poco.rcccn.in","pokemundo.com","polska-ie.com","popcorntime.*","porn4fans.com","pornbaker.com","pornbimbo.com","pornblade.com","pornborne.com","pornchimp.com","porncomics.me","porncoven.com","porndollz.com","porndrake.com","pornfelix.com","pornfuzzy.com","pornloupe.com","pornmonde.com","pornoaffe.com","pornobait.com","pornocomics.*","pornoeggs.com","pornohaha.com","pornohans.com","pornohelm.com","pornokeep.com","pornoleon.com","pornomico.com","pornonline.cc","pornonote.pro","pornproxy.app","pornproxy.art","pornretro.xyz","pornslash.com","porntopic.com","porntube18.cc","posterify.net","pourcesoir.in","povaddict.com","powforums.com","pravda.com.ua","pregledaj.net","pressplay.cam","pressplay.top","prignitzer.de","primeflix.*>>","primewire.*>>","proboards.com","produktion.de","promiblogs.de","prostoporno.*","protestia.com","protopage.com","pureleaks.net","pussy-hub.com","pussyspot.net","putlockertv.*","puzzlefry.com","pvpoke-re.com","pygodblog.com","quesignifi.ca","quicasting.it","quickporn.net","rainytube.com","rakuten.co.jp","ranourano.xyz","rbscripts.net","read.amazon.*","readingbd.com","realbooru.com","realhomes.com","realmadryt.pl","recaptcha.net","rechtslupe.de","recordnet.com","redhdtube.xxx","redketchup.io","redsexhub.com","reliabletv.me","repelisgooo.*","restorbio.com","reviewdiv.com","ridvanmau.com","riggosrag.com","rocdacier.com","rockradio.com","rojadirecta.*","romsgames.net","romspedia.com","rossoporn.com","roystream.com","rufiiguta.com","rule34.jp.net","rumbunter.com","ruyamanga.com","s.sseluxx.com","saabscene.com","sagewater.com","sarapbabe.com","sarforums.com","sassytube.com","savefiles.com","scatkings.com","scimagojr.com","scrapywar.com","scrolller.com","selfhostt.com","sendspace.com","seneporno.com","sensacine.com","seriesite.net","set.seturl.in","sexbixbox.com","sexbox.online","sexdicted.com","sexmazahd.com","sexmutant.com","sextube-6.com","sexyscope.net","sexytrunk.com","sfastwish.com","sfirmware.com","shameless.com","share.hntv.tv","share1223.com","sharemods.com","sharkfish.xyz","shemaleup.net","short-fly.com","shortlinkto.*","shortlist.com","shortnest.com","shortpaid.com","shorttrick.in","shownieuws.nl","shroomers.app","simana.online","simplebits.io","simpmusic.org","sitefilme.com","sitegames.net","skymovieshd.*","slotforum.com","smartworld.it","smashkarts.io","snackfora.com","snapwordz.com","socigames.com","softcobra.com","softfully.com","solarmovie.id","solarmovies.*","solotrend.net","songfacts.com","sosovalue.com","spankbang.com","spankbang.mov","sparktalk.com","speedporn.net","speedtest.net","speedwake.com","speedweek.com","speypages.com","spfutures.org","spokesman.com","spontacts.com","sportbar.live","sportlemons.*","sportlemonx.*","sportowy24.pl","sportsbite.cc","sportsembed.*","sportsnest.co","sportsrec.com","sportweb.info","spotsaver.net","spring.org.uk","sr20forum.com","srtforums.com","ssyoutube.com","stagemilk.com","stalkface.com","startseite.to","statesman.com","stereogum.com","steyrclub.com","stock-rom.com","str8ongay.com","stre4mpay.one","stream-69.com","stream4free.*","streambtw.com","streamcash.to","streamcloud.*","streamfree.to","streamhd247.*","streamobs.net","streampoi.com","streamsport.*","streamta.site","streamtp1.com","streamvid.dev","streamvid.net","strefaagro.pl","stripecdn.com","striptube.net","stylist.co.uk","subtitles.cam","subtorrents.*","suedkurier.de","sulleiman.com","superstream.*","supforums.com","sv-portal.com","swisscows.com","switch520.com","sylverkat.com","sysguides.com","szexkepek.net","szexvideok.hu","t-rocforum.de","tab-maker.com","taboodude.com","taigoforum.de","talksport.com","tamilarasan.*","tamilguns.org","tapenoads.com","tatsublog.com","techacode.com","techbixby.com","techclips.net","techdriod.com","techilife.com","technofino.in","techradar.com","techrecur.com","techybuff.com","techyrick.com","teenvogue.com","tehnotone.com","teknisitv.com","temp-mail.lol","temp-mail.org","tempumail.com","tennis.stream","ternitoday.it","terrylove.com","testsieger.de","texastech.com","theintell.com","thejournal.ie","thelayoff.com","theledger.com","thememypc.net","thenation.com","thespruce.com","thestar.co.uk","thestreet.com","thetemp.email","thethings.com","thetravel.com","theuser.cloud","theweek.co.uk","thichcode.net","thiepmung.com","thotpacks.xyz","thotslife.com","thoughtco.com","tierlists.com","timescall.com","tinyzonetv.cc","tinyzonetv.se","tiz-cycling.*","tmohentai.com","to-travel.net","tok-thots.com","tokopedia.com","tokuzilla.net","tomsguide.com","topwwnews.com","torgranate.de","torrentz2eu.*","torupload.com","totalcsgo.com","totaldebrid.*","tourporno.com","towerofgod.me","trade2win.com","trailerhg.xyz","trangchu.news","tranimaci.com","transfaze.com","transflix.net","transtxxx.com","travelbook.de","tribeclub.com","tricksplit.io","trigonevo.com","trilltrill.jp","trimbloat.com","tripsavvy.com","tsubasatr.org","tubehqxxx.com","tubemania.org","tubereader.me","tudigitale.it","tudotecno.com","tukipasti.com","tunabagel.net","tunemovie.fun","turkleech.com","turtle4up.top","tutcourse.com","twink-hub.com","twitchcdn.net","twojeip.wp.pl","twstalker.com","txxxporn.tube","uberhumor.com","ubuntudde.com","udemyking.com","udinetoday.it","uhcougars.com","uicflames.com","unkrillion.io","unlockxh4.com","unnuetzes.com","unterhalt.net","up4stream.com","upfilesgo.com","uploadgig.com","uptoimage.com","urgayporn.com","utrockets.com","uwbadgers.com","vectorizer.io","vegamoviese.*","veoplanet.com","verhentai.top","vermoegen.org","vibestreams.*","vibraporn.com","vid-guard.com","vidaextra.com","videoplayer.*","vidora.stream","vidspeeds.com","vidstream.pro","viefaucet.com","villanova.com","vintagetube.*","vipergirls.to","vipserije.com","vipstand.pm>>","visionias.net","visnalize.com","vkrovatku.com","voidtruth.com","voiranime1.fr","voirseries.io","vosfemmes.com","vpntester.org","vstplugin.net","vuinsider.com","w3layouts.com","wallpaper.com","waploaded.com","warezsite.net","watch.plex.tv","watchdirty.to","watchluna.com","watchmovies.*","watchseries.*","watchsite.net","watchtv24.com","wdpglobal.com","weatherwx.com","weeronline.nl","weirdwolf.net","wendycode.com","westmanga.org","wetpussy.sexy","wg-gesucht.de","whoreshub.com","whtimes.co.uk","widewifes.com","wikipedia.org","wikipekes.com","wikitechy.com","willcycle.com","windowspro.de","wkusports.com","wlz-online.de","wmagazine.com","wmoviesfree.*","wonderapk.com","wordshake.com","world4ufree.*","worldfree4u.*","worldsports.*","worldstar.com","wowescape.com","wunderweib.de","wvusports.com","www.amazon.de","www.seznam.cz","www.twitch.tv","www.yahoo.com","x-fetish.tube","x-videos.name","xanimehub.com","xhbranch5.com","xhchannel.com","xhlease.world","xhplanet1.com","xhplanet2.com","xhvictory.com","xhwebsite.com","xmovies08.org","xoxocomic.com","xrivonet.info","xsportbox.com","xsportshd.com","xxvideoss.org","xxx-image.com","xxxbunker.com","xxxcomics.org","xxxfree.watch","xxxhothub.com","xxxscenes.net","xxxvideo.asia","xxxvideor.com","y2meta-uk.com","yachtrevue.at","yandexcdn.com","yaoiotaku.com","ycongnghe.com","yesmovies.*>>","yesmovies4u.*","yeswegays.com","ymp4.download","yogitimes.com","youjizzz.club","youlife24.com","youngleak.com","youpornfm.com","youtubeai.com","yoyofilmeys.*","yt1s.com.co>>","yumekomik.com","zamundatv.com","zekamashi.net","zerotopay.com","zigforums.com","zinkmovies.in","zmamobile.com","zoompussy.com","zorroplay.xyz","111.90.141.252","111.90.150.149","111.90.159.132","1111fullwise.*","123animehub.cc","123moviefree.*","123movierulz.*","123movies4up.*","123moviesd.com","123movieshub.*","185.193.17.214","188.166.182.72","18girlssex.com","1cloudfile.com","1pack1goal.com","1primewire.com","1shortlink.com","1stkissmanga.*","3gpterbaru.com","3rabsports.com","4everproxy.com","69hoshudaana.*","69teentube.com","ab.nanacdn.com","absolugirl.com","absolutube.com","admiregirls.su","adnan-tech.com","adsafelink.com","agedvideos.com","airsextube.com","akumanimes.com","akutsu-san.com","alexsports.*>>","alimaniacky.cz","allbbwtube.com","allcalidad.app","allcelebs.club","allmovieshub.*","allosoccer.com","allpremium.net","allrecipes.com","alluretube.com","allwpworld.com","almezoryae.com","alphaporno.com","amanguides.com","amateurfun.net","amateurporn.co","ancensored.com","anconatoday.it","androgamer.org","ani-stream.com","anime4mega.net","animeblkom.net","animefire.info","animefire.plus","animeheaven.ru","animeindo.asia","animeshqip.org","animespank.com","animesvision.*","anonymfile.com","anyxvideos.com","aozoraapps.net","app.cekresi.me","arab4media.com","arabincest.com","arabxforum.com","arealgamer.org","ariversegl.com","armyranger.com","articlebase.pk","artoffocas.com","ashemaletube.*","ashemaletv.com","asianwatch.net","askpaccosi.com","askushowto.com","assesphoto.com","astro-seek.com","atlantic10.com","autocentrum.pl","autopareri.com","av1encodes.com","b3infoarena.in","balkanteka.net","bamahammer.com","bantenexis.com","batmanstream.*","battleboats.io","bbwfuckpic.com","bcanepaltu.com","bcsnoticias.mx","bdsmstreak.com","bdsomadhan.com","beegvideoz.com","benzinpreis.de","bergwelten.com","best18porn.com","bestofarea.com","betaseries.com","bgmiesports.in","bharian.com.my","bidersnotu.com","bildderfrau.de","bingotingo.com","bit-shares.com","bitcotasks.com","bitcrypto.info","bittukitech.in","blackcunts.org","blocklayer.com","blowjobgif.net","bluedollar.net","boersennews.de","bolly-tube.com","bollywoodx.org","bonappetit.com","bonstreams.net","boobieblog.com","boobsradar.com","boobsrealm.com","boredgiant.com","boxaoffrir.com","brainknock.net","bravoteens.com","bravotube.asia","brulosophy.com","btcadspace.com","btvnovinite.bg","buccaneers.com","buchstaben.com","businessua.com","bustmonkey.com","bustybloom.com","bysefujedu.com","bysejikuar.com","byseqekaho.com","byseraguci.com","bysesukior.com","bysetayico.com","cacfutures.org","cadenadial.com","calculate.plus","calgarysun.com","camgirlbay.net","camgirlfap.com","camsstream.com","canalporno.com","canirungta.com","caracol.com.co","cardscanner.co","carrnissan.com","casertanews.it","cdn.gledaitv.*","celebjihad.com","celebretea.com","celebwhore.com","cellmapper.net","cesenatoday.it","cg-gamespc.net","chachocool.com","chart.services","chatgptfree.ai","chaturflix.cam","cheatermad.com","chietitoday.it","christitus.com","cincinnati.com","cine-calidad.*","cinelatino.net","cinemalibero.*","cinepiroca.com","claimcrypto.cc","claimlite.club","clasicotas.org","clicknupload.*","clipartmax.com","cloudflare.com","cloudhostt.com","cloudvideotv.*","cntraveler.com","codeandkey.com","coloradoan.com","comdotgame.com","comicsarmy.com","comingsoon.net","comixzilla.com","commanders.com","compromath.com","comunio-cl.com","convert2mp3.cx","coolrom.com.au","copyseeker.net","courseboat.com","coverapi.space","coverapi.store","cpu-monkey.com","crackshash.com","cracksports.me","crazygames.com","crazyvidup.com","creebhills.com","crichdplays.ru","cricwatch.io>>","croq-kilos.com","crunchyscan.fr","crypt.cybar.to","cryptonetos.ru","cryptstream.de","csgo-ranks.com","cuckoldsex.net","curseforge.com","cwtvembeds.com","cyberscoop.com","czechvideo.org","daddylive.link","dafreeporn.com","dagensnytt.com","daily-jeff.com","dailycomet.com","dailylocal.com","dailyworld.com","dallasnews.com","dansmovies.com","daotranslate.*","daxfutures.org","dayuploads.com","ddwloclawek.pl","decompiler.com","defenseone.com","delcotimes.com","derstandard.at","derstandard.de","desicinema.org","desicinemas.pk","designbump.com","desiremovies.*","desktophut.com","devdrive.cloud","deviantart.com","devuploads.com","diampokusy.com","dicariguru.com","dieblaue24.com","digipuzzle.net","direct-cloud.*","dirtytamil.com","disneyplus.com","dobletecno.com","dodgersway.com","dogsexporn.net","donegallive.ie","doseofporn.com","dotesports.com","dotfreesex.com","dotfreexxx.com","doujinnote.com","dowfutures.org","downloadming.*","drakecomic.com","dreamfancy.org","duniailkom.com","dvdgayporn.com","dvdporngay.com","e123movies.com","easytodoit.com","eatingwell.com","ebooksyard.com","ecacsports.com","echo-online.de","ed-protect.org","eddiekidiw.com","eftacrypto.com","elaoffcial.com","elcorreoweb.es","electomania.es","elitegoltv.org","elitetorrent.*","elnacional.cat","emailnator.com","embedorigin.cc","embedsports.me","embedstream.me","emojipedia.org","empire-anime.*","emturbovid.com","emugameday.com","enryumanga.com","ensuretips.com","epicstream.com","epicurious.com","ericdraken.com","erinsakura.com","erokomiksi.com","eroprofile.com","esgentside.com","esportivos.fun","este-walks.net","estrenosflix.*","estrenosflux.*","ethiopia.co.il","euronews.com>>","eveningsun.com","examscisco.com","exbulletin.com","expertplay.net","extratorrent.*","extreme-down.*","eztvtorrent.co","f123movies.com","faaduindia.com","fairyanime.com","faitsfizzle.fr","fakazagods.com","fakedetail.com","fanatik.com.tr","fantacalcio.it","fap-nation.org","faperplace.com","faselhdwatch.*","fastdour.store","fatxxxtube.com","faucetdump.com","fduknights.com","fetishburg.com","fettspielen.de","fflivegame.com","fibwatch.store","filemirage.com","fileplanet.com","filesharing.io","filesupload.in","film-adult.com","filme-bune.biz","filmifen.com>>","filmpertutti.*","filmy4waps.org","filmypoints.in","filmyzones.com","filtercams.com","finanztreff.de","finderporn.com","findtranny.com","fine-wings.com","firefaucet.win","fitandwell.com","fitdynamos.com","fleamerica.com","flostreams.xyz","flycutlink.com","fmoonembed.pro","foodgustoso.it","foodtechnos.in","football365.fr","fooxybabes.com","forex-trnd.com","freeforums.net","freehqtube.com","freeltc.online","freemodsapp.in","freepasses.org","freepreset.net","freesoccer.net","freesolana.top","freetubetv.net","freiepresse.de","freshplaza.com","freshremix.net","frostytube.com","fu-4u3omzw0.nl","fucktube4k.com","fuckundies.com","fullporner.com","fullvoyeur.com","gadgetbond.com","gamebanana.com","gameofporn.com","games.amny.com","games.insp.com","games.metro.us","games.metv.com","games.wtop.com","games2rule.com","games4king.com","gamesgames.com","gamesleech.com","gamesradar.com","gayforfans.com","gaypornhot.com","gayxxxtube.net","gazettenet.com","gdr-online.com","gdriveplayer.*","gearjunkie.com","gecmisi.com.tr","genovatoday.it","getintopcm.com","getintoway.com","getmaths.co.uk","getsparkle.net","gettapeads.com","gisvacancy.com","gknutshell.com","gkstreams1.*>>","gkstreams2.*>>","gloryshole.com","gobearcats.com","gofirmware.com","goislander.com","golfdigest.com","golightsgo.com","gomoviesfree.*","goodreturns.in","goodstream.one","googlvideo.com","gorecenter.com","gorgeradio.com","gosbagotui.com","goshockers.com","gostanford.com","gostreamon.net","goterriers.com","gotgayporn.com","gotigersgo.com","gourmandix.com","gousfbulls.com","govtportal.org","grannysex.name","grantorrent1.*","grantorrents.*","graphicget.com","growgritly.com","grubstreet.com","guitarnick.com","gujjukhabar.in","gurbetseli.net","guruofporn.com","gyanitheme.com","gyonlineng.com","haloursynow.pl","hanime1-me.top","hannibalfm.net","hardcorehd.xxx","haryanaalert.*","hausgarten.net","hawtcelebs.com","hdhub4one.pics","hdmovies23.com","hdmoviesfair.*","hdmoviesflix.*","hdmoviesmaza.*","hdpornteen.com","healthelia.com","healthmyst.com","hentai-for.net","hentai-hot.com","hentai-one.com","hentaiasmr.moe","hentaiblue.net","hentaibros.com","hentaicity.com","hentaidays.com","hentaihere.com","hentaipins.com","hentairead.com","hentaisenpai.*","hentaiworld.tv","heraldnews.com","heysigmund.com","hidefninja.com","hilaryhahn.com","hinatasoul.com","hindilinks4u.*","hindimovies.to","hindiporno.pro","hollymoviehd.*","homebooster.de","homeculina.com","horoskop.wp.pl","hortidaily.com","hotcleaner.com","hotgirlhub.com","hotgirlpix.com","houmatoday.com","howtocivil.com","hpaudiobooks.*","huggingface.co","hyogo.ie-t.net","hypershort.com","i123movies.net","iconmonstr.com","idealfollow.in","idlelivelink.*","ilifehacks.com","ilikecomix.com","imagetwist.com","in-cumbria.com","inbbotlist.com","indeonline.com","indi-share.com","indiatimes.com","indopanas.cyou","infocycles.com","infokita17.com","infomaniakos.*","informacion.es","inhumanity.com","insidenova.com","instaporno.net","ios.codevn.net","iqksisgw.xyz>>","isekaitube.com","issstories.xyz","itechfever.com","itopmusics.com","itopmusicx.com","iuhoosiers.com","jacksonsun.com","jacksorrell.tv","jalshamoviez.*","janamathaya.lk","japannihon.com","javaguides.net","javbangers.com","javggvideo.xyz","javhdvideo.org","javheroine.com","javplayers.com","javsexfree.com","javsubindo.com","javtsunami.com","javxxxporn.com","jeniusplay.com","jewelry.com.my","jizzbunker.com","join2babes.com","joyousplay.xyz","jpopsingles.eu","juegoviejo.com","jugomobile.com","justembeds.xyz","justthegays.tv","kaboomtube.com","kahanighar.com","kakarotfoot.ru","kannadamasti.*","kashtanka2.com","keepkoding.com","kendralist.com","kgs-invest.com","kickassanime.*","kickasshydra.*","kiddyshort.com","kindergeld.org","kingofdown.com","kisahdunia.com","kits4beats.com","klartext-ne.de","kokostream.net","komikmanhwa.me","kompasiana.com","kongregate.com","kordramass.com","kurakura21.com","kurakura21.net","kuruma-news.jp","ladkibahin.com","lampungway.com","laprovincia.es","laser-pics.com","latinatoday.it","lauradaydo.com","layardrama21.*","lcsun-news.com","leaderpost.com","leakedzone.com","leakshaven.com","learnospot.com","ledauphine.com","lenconnect.com","lesboluvin.com","lesfoodies.com","letmejerk3.com","lewdcorner.com","lifehacker.com","ligainsider.de","limetorrents.*","linemarlin.com","link.vipurl.in","linkconfig.com","livecamrips.to","livenewsof.com","lizardporn.com","login.asda.com","lokhung888.com","lookmovie186.*","ludwig-van.com","lulustream.com","m.liputan6.com","macheforum.com","mactechnews.de","macworld.co.uk","mad4wheels.com","madchensex.com","madmaxworld.tv","mahitimanch.in","mail.yahoo.com","main-spitze.de","maliekrani.com","manga4life.com","mangamovil.net","manganatos.com","mangaraw18.net","mangaraw4u.com","mangarawad.fit","mangareader.to","mangatrend.org","manhuarmtl.com","manhuascan.com","manhwaclub.net","manhwalist.com","manhwaread.com","marionstar.com","marketbeat.com","masteranime.tv","mathepower.com","maths101.co.za","matureworld.ws","mcafee-com.com","mega-debrid.eu","megacanais.com","megalinks.info","megamovies.org","megapastes.com","mehr-tanken.de","mejortorrent.*","mercato365.com","merkmal-biz.jp","meteologix.com","mewingzone.com","miiiixdrop.net","milanotoday.it","milanworld.net","milffabrik.com","minecraft.buzz","minorpatch.com","mixmods.com.br","mixrootmod.com","mjsbigblog.com","mkv-pastes.com","mobileporn.cam","mockupcity.com","moddedguru.com","modenatoday.it","moegirl.org.cn","mommybunch.com","mommysucks.com","momsextube.pro","monroenews.com","morrowplay.com","mortaltech.com","motchill29.com","motogpstream.*","motorcycle.com","motorgraph.com","motorsport.com","motscroises.fr","movearnpre.com","moviefree2.com","movies2watch.*","moviesapi.club","movieshd.watch","moviesjoy-to.*","moviesjoyhd.to","moviesnation.*","movisubmalay.*","mprogaming.com","mtsproducoes.*","multiplayer.it","mummumtime.com","musicradar.com","musketfire.com","mxpacgroup.com","mycoolmoviez.*","mydesibaba.com","myforecast.com","myglamwish.com","myinstants.com","mylifetime.com","mynewsmedia.co","mypornhere.com","myporntape.com","mysexgamer.com","mysexgames.com","myshrinker.com","mytectutor.com","naasongsfree.*","naijauncut.com","nammakalvi.com","naplesnews.com","naszemiasto.pl","navysports.com","nazarickol.com","nensaysubs.net","neonxcloud.top","neservicee.com","netchimp.co.uk","new.lewd.ninja","newmovierulz.*","news-press.com","newsbreak24.de","newscard24.com","newsherald.com","newsleader.com","ngontinh24.com","nicheporno.com","nichetechy.com","nikaplayer.com","ninernoise.com","nishankhatri.*","niteshyadav.in","nitro-link.com","nitroflare.com","niuhuskies.com","nodenspace.com","nosteam.com.ro","notunmovie.net","notunmovie.org","novaratoday.it","novel-gate.com","novelaplay.com","novelgames.com","novostrong.com","nowosci.com.pl","nudebabes.sexy","nudisteens.com","nulledbear.com","nulledteam.com","nullforums.net","nulljungle.com","nurulislam.org","nylondolls.com","ocregister.com","officedepot.fr","oggitreviso.it","okamimiost.com","omegascans.org","onlineatlas.us","onlinekosh.com","onlineporno.cc","openstartup.tm","opentunnel.net","oregonlive.com","organismes.org","orgasmlist.com","orgyxxxhub.com","orovillemr.com","osubeavers.com","osuskinner.com","ourenseando.es","overhentai.net","packhacker.com","palapanews.com","palofw-lab.com","pandamovies.me","pandamovies.pw","pandanote.info","pantieshub.net","paradepets.com","paste-drop.com","paylaterin.com","peachytube.com","pekintimes.com","pelismartv.com","pelismkvhd.com","pelispedia24.*","pelispoptv.com","pemersatu.link","perfectgirls.*","perfektdamen.*","pervertium.com","perverzija.com","pethelpful.com","petitestef.com","pherotruth.com","phoneswiki.com","picgiraffe.com","pickleball.com","picturelol.com","pimylifeup.com","pink-sluts.net","pinterpoin.com","pirate4all.com","pirateblue.com","pirateblue.net","pirateblue.org","piratemods.com","pivigames.blog","planetsuzy.org","platinmods.com","play-games.com","play.xpass.top","playcast.click","player-cdn.com","player.rtl2.de","player.sbnmp.*","playermeow.com","playertv24.com","playhydrax.com","podkontrola.pl","polsatsport.pl","polskatimes.pl","pop-player.com","porconocer.com","porn0video.com","pornahegao.xyz","pornerbros.com","pornflixhd.com","porngames.club","pornharlot.net","pornincest.net","pornissimo.org","pornktubes.net","pornodavid.com","pornodoido.com","pornofelix.com","pornofisch.com","pornojenny.net","pornoperra.com","pornopics.site","pornoreino.com","pornotommy.com","pornotrack.net","pornozebra.com","pornrabbit.com","pornrewind.com","pornsocket.com","porntrex.video","porntube15.com","pornvideoq.com","portaldoaz.org","portalyaoi.com","powerover.site","powershell.org","premierftp.com","prepostseo.com","primagames.com","primemovies.pl","primevid.click","primevideo.com","printables.com","proapkdown.com","pruefernavi.de","purediablo.com","purepeople.com","pussyspace.com","pussyspace.net","pussystate.com","put-locker.com","putingfilm.com","puzzleship.com","queerdiary.com","querofilmehd.*","questloops.com","rabbitsfun.com","radiopogoda.pl","radiotimes.com","radiotunes.com","rahim-soft.com","ramblinfan.com","rankersadda.in","ravenscans.com","rbxscripts.net","rcostation.xyz","realbbwsex.com","realgfporn.com","realmoasis.com","realsimple.com","record-bee.com","recordbate.com","redecanaishd.*","redecanaistv.*","rednowtube.com","redtubemov.com","reggiotoday.it","reisefrage.net","resortcams.com","revealname.com","reviersport.de","reviewrate.net","richtoscan.com","riminitoday.it","ringelnatz.net","ripplehub.site","rlxtech24h.com","rmacsports.org","roadtrippin.fr","robbreport.com","rokuhentai.com","rollrivers.com","rollstroll.com","romaniasoft.ro","romhustler.org","royaledudes.io","rpmplay.online","rpmstream.live","rubyvidhub.com","rugbystreams.*","ruinmyweek.com","rule34video.co","russland.jetzt","rusteensex.com","ruyashoujo.com","safefileku.com","saita-puls.com","samaysawara.in","sanfoundry.com","saratogian.com","sat.technology","sattaguess.com","savevideo.tube","scoreland.name","scrap-blog.com","screenflash.io","screenrant.com","scriptsomg.com","scriptsrbx.com","scriptzhub.com","section215.com","seeitworks.com","seekplayer.vip","seirsanduk.com","selfhacked.com","serienstream.*","series2watch.*","seriesonline.*","seriesperu.com","seriesyonkis.*","severeporn.com","sex-empire.org","sex-movies.biz","sexcams-24.com","sexgamescc.com","sexgayplus.com","sextubedot.com","sextubefun.com","sextubeset.com","sexvideos.host","sexyaporno.com","sexybabes.club","sexybabesz.com","sexynakeds.com","sgvtribune.com","shahid.mbc.net","shazysport.pro","sheamateur.com","sheeshfans.com","shegotass.info","sheikhmovies.*","shelbystar.com","shemalesin.com","shesfreaky.com","shinobijawi.id","shooshtime.com","shop123.com.tw","short-url.link","shorterall.com","shrinkearn.com","shueisharaw.tv","shupirates.com","siennachat.com","sigarms556.com","siliconera.com","singjupost.com","sitarchive.com","siusalukis.com","skat-karten.de","skrresults.com","slatedroid.com","slickdeals.net","slidesaver.app","slideshare.net","smartinhome.pl","smarttrend.xyz","smiechawatv.pl","snhupenmen.com","solanforum.com","soranews24.com","soundboards.gg","spaziogames.it","speedostream.*","speedzilla.com","speisekarte.de","spiele.bild.de","spieletipps.de","spiritword.net","spoilerplus.tv","sportbikes.net","sporteurope.tv","sportsdark.com","sportsonline.*","sportsurge.net","sproutgigs.com","spy-x-family.*","spyderchat.com","spydertalk.com","srt10forum.com","srt4mation.com","ssrfanatic.com","stadelahly.net","stahnivideo.cz","standard.co.uk","stardewids.com","starzunion.com","stbemuiptv.com","steamverde.net","stireazilei.eu","storiesig.info","storyblack.com","stownrusis.com","straemplay.org","stream2watch.*","streamdesi.com","streamfile.net","streamlord.com","streamruby.com","streamxtv.tech","stripehype.com","studydhaba.com","subtitleone.cc","subtorrents1.*","sulasokvid.icu","super-games.cz","superanimes.in","superhonda.com","svetserialu.io","svetserialu.to","swatchseries.*","swedespeed.com","swordalada.org","tainhanhvn.com","talkceltic.net","talkjarvis.com","tamilnaadi.com","tamilprint29.*","tamilprint30.*","tamilprint31.*","tamilprinthd.*","taradinhos.com","tarnkappe.info","taschenhirn.de","tech-blogs.com","tech-story.net","techcrunch.com","techhelpbd.com","techiestalk.in","techmyntra.net","techperiod.com","techsignin.com","techsslash.com","tecnoaldia.net","tecnobillo.com","tecnoscann.com","tecnoyfoto.com","teenager365.to","teenextrem.com","teenhubxxx.com","teensexass.com","tekkenmods.com","teknoasian.com","telemagazyn.pl","teleshow.wp.pl","telesrbija.com","televiziebi.tv","temp.modpro.co","tennessean.com","tennisactu.net","testserver.pro","textograto.com","textovisia.com","texturecan.com","the-leader.com","the-review.com","theargus.co.uk","theavtimes.com","thefantazy.com","theflixertv.to","thegleaner.com","thehesgoal.com","theinertia.com","themeslide.com","thenetnaija.co","thepiratebay.*","theporngod.com","therichest.com","thesextube.net","thetakeout.com","thethothub.com","thetimes.co.uk","thevideome.com","thotchicks.com","titsintops.com","tojimangas.com","tomshardware.*","topcartoons.tv","topsporter.net","topwebgirls.eu","torinotoday.it","tormalayalam.*","torontosun.com","torrentkong.cc","torrentmac.net","totalsportek.*","tournguide.com","tous-sports.ru","towerofgod.top","toyokeizai.net","tpornstars.com","tradingref.com","trafficnews.jp","trancehost.com","trannyline.com","trashbytes.net","traumporno.com","travelhost.com","treehugger.com","trentonian.com","trentotoday.it","tribunnews.com","tronxminer.com","truckscout24.*","trustpilot.com","tubesafari.com","tubexxxone.com","tukangsapu.net","turbocloud.xyz","turkish123.com","tv-films.co.uk","tv.youtube.com","tvspielfilm.de","twincities.com","ucfknights.com","uciteljica.net","uclabruins.com","ufreegames.com","uiuxsource.com","uktvplay.co.uk","unblocksite.pw","uncpbraves.com","uncwsports.com","unlvrebels.com","uoflsports.com","uploadbank.com","uploadking.net","uploadmall.com","uploadraja.com","upnewsinfo.com","uptostream.com","urlbluemedia.*","urldecoder.org","usctrojans.com","usdtoreros.com","usersdrive.com","utepminers.com","uyduportal.net","v2movies.click","vanityfair.com","vavada5com.com","vbox7-mp3.info","vegamovies4u.*","vegamovvies.to","veo-hentai.com","vestimage.site","video-seed.xyz","video1tube.com","videogamer.com","videolyrics.in","videos1002.com","videoseyred.in","videosgays.net","vidguardto.xyz","vidhidepre.com","vidhidevip.com","vidquickly.com","vidstreams.net","view.ceros.com","viewmature.com","vikistream.com","viralpedia.pro","virustotal.com","vmorecloud.com","voiceloves.com","voipreview.org","voltupload.com","voyeurblog.net","vscode-cdn.net","vulgarmilf.com","vviruslove.com","wantmature.com","warefree01.com","wasmarcade.com","watch-series.*","watchasians.cc","watchomovies.*","watchpornx.com","watchseries1.*","watchseries9.*","wawalove.wp.pl","wcoanimedub.tv","wcoanimesub.tv","wcoforever.net","weihnachten.me","wenxuecity.com","westmanga.info","wetteronline.*","whatfontis.com","whatismyip.com","whats-new.cyou","whatshowto.com","whattomine.com","whodatdish.com","whoisnovel.com","wiacsports.com","wifi4games.com","wigantoday.net","willyweather.*","windbreaker.me","wkutickets.com","wmubroncos.com","womennaked.net","world4ufree1.*","worthcrete.com","wow-mature.com","wowxxxtube.com","wspolczesna.pl","wsucougars.com","www-y2mate.com","www.amazon.com","www.lenovo.com","www.reddit.com","www.tiktok.com","x2download.com","xanimeporn.com","xclusivejams.*","xdld.pages.dev","xerifetech.com","xfrenchies.com","xhofficial.com","xhomealone.com","xhwebsite5.com","xiaomi-miui.gr","xmegadrive.com","xnxxporn.video","xxx-videos.org","xxxbfvideo.net","xxxblowjob.pro","xxxdessert.com","xxxextreme.org","xxxtubedot.com","xxxtubezoo.com","xxxvideohd.net","xxxxselfie.com","xxxymovies.com","xxxyoungtv.com","yabaisub.cloud","yakisurume.com","yelitzonpc.com","yomucomics.com","yottachess.com","youngbelle.net","youporngay.com","youtubetomp3.*","yoututosjeff.*","yuki0918kw.com","yumstories.com","yunakhaber.com","zazzybabes.com","zentralplus.ch","zertalious.xyz","zippyshare.day","zona-leros.com","zonebourse.com","zooredtube.com","0123movie.space","10hitmovies.com","123movies-org.*","123moviesfree.*","123moviesfun.is","18-teen-sex.com","18asiantube.com","18porncomic.com","18teen-tube.com","1direct-cloud.*","1vid1shar.space","3xamatorszex.hu","4allprograms.me","5masterzzz.site","6indianporn.com","abyssplayer.com","adhs-zentrum.de","admediaflex.com","adminreboot.com","adrianoluis.net","adrinolinks.com","advicefunda.com","aeroxplorer.com","agrarwetter.net","ai.hubtoday.app","aitoolsfree.org","alanyapower.com","allclassic.porn","alldeepfake.ink","allotech-dz.com","allpornflix.com","allpussynow.com","alltechnerd.com","allucanheat.com","amazon-love.com","amritadrino.com","anallievent.com","androidapks.biz","androidsite.net","androjungle.com","anime-sanka.com","anime7.download","animedao.com.ru","animenew.com.br","animesultra.net","animexxxsex.com","antenasports.ru","aoashimanga.com","apfelpatient.de","apkmagic.com.ar","app.blubank.com","arabshentai.com","arcadepunks.com","archivebate.com","archiwumalle.pl","argio-logic.net","argusleader.com","arstechnica.com","asia.5ivttv.vip","asiangaysex.net","asianhdplay.net","askcerebrum.com","astrumscans.xyz","atemporal.cloud","atleticalive.it","atresplayer.com","au-di-tions.com","auto-service.de","autoindustry.ro","automat.systems","automothink.com","autoshieldd.com","avoiderrors.com","awdescargas.com","azcardinals.com","babesaround.com","babesinporn.com","babesxworld.com","badgehungry.com","bangpremier.com","baylorbears.com","bdsmkingdom.xyz","bdsmporntub.com","bdsmwaytube.com","beammeup.com.au","bedavahesap.org","beingmelody.com","bellezashot.com","bengalisite.com","bengalxpress.in","bentasker.co.uk","best-shopme.com","best18teens.com","bestialporn.com","bestjavporn.com","beurettekeh.com","bg-gledai.video","bgmateriali.com","bgsufalcons.com","bibliopanda.com","big12sports.com","bigboobs.com.es","bigtitslust.com","bike-magazin.de","bike-urious.com","bikeperfect.com","bintangplus.com","biologianet.com","bizjournals.com","blackpornhq.com","blacksexmix.com","blogpascher.com","blowxxxtube.com","bluebuddies.com","bluedrake42.com","bluemanhoop.com","bluemediafile.*","bluemedialink.*","bluemediaurls.*","bokepsin.in.net","bolly4umovies.*","boobs-mania.com","boobsforfun.com","bookpraiser.com","boxingstream.me","boxingvideo.org","boyfriendtv.com","braziliannr.com","bresciatoday.it","brieffreunde.de","brother-usa.com","buffsports.io>>","buffstreamz.com","buickforums.com","bulbagarden.net","burningseries.*","burytimes.co.uk","buzzheavier.com","caminteresse.fr","camwhoreshd.com","camwhorespy.com","camwhorez.video","captionpost.com","carbonite.co.za","casutalaurei.ro","cataniatoday.it","celticway.co.uk","cempakajaya.com","cerberusapp.com","chatropolis.com","cheatglobal.com","check-imei.info","cheese-cake.net","cheezburger.com","cherrynudes.com","chromeready.com","cieonline.co.uk","cinemablend.com","cinemakottaga.*","cineplus123.org","citibank.com.sg","ciudadgamer.com","claimclicks.com","classicoder.com","classifarms.com","cloudnestra.com","code-source.net","codemystery.com","codeproject.com","coloringpage.eu","comicsporno.xxx","comoinstalar.me","compucalitv.com","computerbild.de","consoleroms.com","convertcase.net","coromon.wiki.gg","cosplaynsfw.xyz","cpomagazine.com","crackthemes.com","crazyashwin.com","crunchyroll.com","cryptoearns.com","cubbiescrib.com","cumshotlist.com","cutiecomics.com","cybertechng.com","cyclingnews.com","cycraracing.com","daemonanime.net","daily-times.com","dailyangels.com","dailybreeze.com","dailycaller.com","dailycamera.com","dailyecho.co.uk","dailyknicks.com","dailymail.co.uk","dailymotion.com","dailypost.co.uk","dailyrecord.com","dailystar.co.uk","dark-gaming.com","dawindycity.com","db-creation.net","dbupatriots.com","dbupatriots.org","decomaniacos.es","definitions.net","delmarvanow.com","desbloqueador.*","descargas2020.*","desirenovel.com","desixxxtube.org","detikbangka.com","detroitnews.com","deutschsex.mobi","devonlife.co.uk","digiztechno.com","diminimalis.com","direct-cloud.me","dirtybadger.com","discoveryplus.*","dlouha-videa.cz","dobleaccion.xyz","docs.google.com","dollarindex.org","domainwheel.com","donnaglamour.it","donnerwetter.de","dopomininfo.com","dota2freaks.com","drake-scans.com","drakerelays.org","drama-online.tv","dramanice.video","dreamcheeky.com","driveplayer.net","droidmirror.com","dtbps3games.com","duplex-full.lol","eaglesnovel.com","easylinkref.com","ebaticalfel.com","echo-news.co.uk","editorsadda.com","edmontonsun.com","edumailfree.com","elektrikmen.com","elpasotimes.com","elperiodico.com","embed.acast.com","embedcanais.com","embedplayer.xyz","embedsports.top","embedstreams.me","emperorscan.com","empire-stream.*","engstreams.shop","enryucomics.com","esportsmonk.com","esportsnext.com","exactpay.online","exam-results.in","explorecams.com","exporntoons.net","extratorrents.*","fabioambrosi.it","fapfapgames.com","farmeramania.de","farminglife.com","faselhd-watch.*","fastcompany.com","faucetbravo.fun","fayobserver.com","fcportables.com","fdlreporter.com","fellowsfilm.com","femdomworld.com","femjoybabes.com","feral-heart.com","fidlarmusic.com","fifetoday.co.uk","file-upload.net","file-upload.org","file.gocmod.com","filecrate.store","filehost9.com>>","filespayout.com","filmesonlinex.*","filmoviplex.com","filmy4wap.co.in","filmyzilla5.com","finalnews24.com","financebolo.com","financemonk.net","financeyogi.net","finanzfrage.net","findnewjobz.com","fingerprint.com","firestream.site","firmenwissen.de","fitnesstipz.com","fizzlefacts.com","fizzlefakten.de","flashsports.org","flordeloto.site","flyanimes.cloud","flygbussarna.se","flywareagle.com","fmradiofree.com","foodandwine.com","footyhunter.lol","forex-yours.com","fourfourtwo.com","foxseotools.com","freebitcoin.win","freebnbcoin.com","freecardano.com","freecricket.net","freegames44.com","freemockups.org","freeomovie.info","freepornjpg.com","freepornsex.net","freethemesy.com","freevpshere.com","freewebcart.com","french-stream.*","ftsefutures.org","fuckedporno.com","fullxxxporn.net","fztvseries.live","g-streaming.com","gadgetspidy.com","gadzetomania.pl","gainesville.com","game.digitap.eu","gamecopyworld.*","gameplayneo.com","gamersglobal.de","games.macon.com","games.word.tips","gamesaktuell.de","gamestorrents.*","gaminginfos.com","gamingvital.com","gartendialog.de","gayboystube.top","gaypornhdfree.*","gaypornlove.net","gaypornwave.com","gayvidsclub.com","gazetaprawna.pl","geiriadur.ac.uk","geissblog.koeln","gendatabase.com","georgiadogs.com","germanvibes.org","gesund-vital.de","getexploits.com","gewinnspiele.tv","gfx-station.com","girlssexxxx.com","givemeaporn.com","givemesport.com","glavmatures.com","globaldjmix.com","go.babylinks.in","gocreighton.com","goexplorers.com","gofetishsex.com","gofile.download","gogoanime.co.in","goislanders.com","gokushiteki.com","golderotica.com","golfchannel.com","golfmonthly.com","gomacsports.com","gomarquette.com","gopsusports.com","gosanangelo.com","goxxxvideos.com","gradehgplus.com","grandmatube.pro","grannyfucko.com","grasshopper.com","grootnovels.com","gsmfirmware.net","gsmfreezone.com","gsmmessages.com","guidetechly.com","guitarworld.com","gut-erklaert.de","hacksnation.com","halohangout.com","handypornos.net","hanimesubth.com","hardcoreluv.com","hardwareluxx.de","harshfaucet.com","hd-analporn.com","hd-easyporn.com","hdjavonline.com","hds-streaming.*","healthfatal.com","heavyfetish.com","heidelberg24.de","helicomicro.com","hentai-moon.com","hentai-senpai.*","hentai2read.com","hentaiarena.com","hentaibatch.com","hentaibooty.com","hentaicloud.com","hentaicovid.org","hentaifreak.org","hentaigames.app","hentaihaven.com","hentaihaven.red","hentaihaven.vip","hentaihaven.xxx","hentaiocean.com","hentaiporno.xxx","hentaipulse.com","heroine-xxx.com","hesgoal-live.io","hiddencamhd.com","hogtiehub.com>>","hokiesports.com","hollymoviehd.cc","hollywoodpq.com","hookupnovel.com","hostserverz.com","hot-cartoon.com","hotgameplus.com","hotmediahub.com","hotpornfile.org","hotsexstory.xyz","hotstunners.com","hotxxxpussy.com","hqxxxmovies.com","hscprojects.com","huntspost.co.uk","iban-rechner.de","ibcomputing.com","ibeconomist.com","ideal-teens.com","idealhome.co.uk","ikramlar.online","ilbassoadige.it","ilgazzettino.it","illicoporno.com","ilmessaggero.it","ilsole24ore.com","imagelovers.com","incgrepacks.com","indiakablog.com","infrafandub.com","inside-handy.de","instabiosai.com","insuredhome.org","interracial.com","inyatrust.co.in","iptvjournal.com","irvinetimes.com","italianoxxx.com","itsonsitetv.com","iwantmature.com","japangaysex.com","japansporno.com","jastrzabpost.pl","javcensored.net","javenglish.cc>>","javindosub.site","javmoviexxx.com","javpornfull.com","javraveclub.com","javteentube.com","javtrailers.com","jaysjournal.com","jetztspielen.de","jnvharidwar.org","jobslampung.net","jokerscores.com","kabarportal.com","karaoketexty.cz","kasvekuvvet.net","katmoviehd4.com","kattannonser.se","kawarthanow.com","keezmovies.surf","kent-life.co.uk","ketoconnect.net","ketubanjiwa.com","kickass-anime.*","kickassanime.ch","kiddyearner.com","kingsleynyc.com","kisshentaiz.com","kitabmarkaz.xyz","kittycatcam.com","kodewebsite.com","komikdewasa.art","komorkomania.pl","krakenfiles.com","kreiszeitung.de","krktcountry.com","kurierverlag.de","kyoto-kanko.net","la123movies.org","langitmovie.com","laptechinfo.com","latinluchas.com","lavozdigital.es","ldoceonline.com","leakgallery.com","lecrabeinfo.net","legionscans.com","lendrive.web.id","lesbiansex.best","levante-emv.com","libertycity.net","librasol.com.br","liga3-online.de","lightsnovel.com","link.3dmili.com","link.asiaon.top","link.cgtips.org","link.codevn.net","linksheild.site","linkvertise.com","live.arynews.tv","livescience.com","livesport24.net","livestreamtv.pk","livexscores.com","livingathome.de","livornotoday.it","lombardiave.com","londonworld.com","lookmoviess.com","looptorrent.org","lotusgamehd.xyz","loudersound.com","lovelynudez.com","lovingsiren.com","luchaonline.com","lucrebem.com.br","lulustream.live","lycee-maroc.com","macombdaily.com","macrotrends.net","magdownload.org","mais.sbt.com.br","maisonbrico.com","mangahentai.xyz","mangahere.today","mangakakalot.gg","mangaonline.fun","mangaraw1001.cc","mangarawjp.asia","manhuarmmtl.com","manhwahentai.me","manoramamax.com","mantrazscan.com","marie-claire.es","marieclaire.com","marimo-info.net","marketmovers.it","maskinbladet.dk","mastakongo.info","mathsstudio.com","mathstutor.life","maxcheaters.com","maxjizztube.com","maxstream.video","maxtubeporn.net","me-encantas.com","medeberiya.site","medeberiya1.com","medeberiyaa.com","mediacast.click","mega4upload.com","mega4upload.net","mejortorrento.*","mejortorrents.*","mejortorrentt.*","memoriadatv.com","mensfitness.com","mensjournal.com","mentalfloss.com","mercerbears.com","mercurynews.com","messinatoday.it","metal-hammer.de","miiiiixdrop.net","milliyet.com.tr","miniminiplus.pl","minutolivre.com","mirrorpoi.my.id","mixrootmods.com","mmsmasala27.com","mobility.com.ng","mockuphunts.com","modelviewer.lol","modporntube.com","moflix-stream.*","molbiotools.com","mommy-pussy.com","momtubeporn.xxx","motherporno.com","mov18plus.cloud","moviemaniak.com","movierulzfree.*","movierulzlink.*","movies2watch.tv","moviescounter.*","moviesonline.fm","moviessources.*","movieuniverse.*","mp3fromyou.tube","mrdeepfakes.com","mscdroidlabs.es","msdos-games.com","msonglyrics.com","msuspartans.com","muchohentai.com","multifaucet.org","musiclutter.xyz","musikexpress.de","myanimelist.net","mybestxtube.com","mydesiboobs.com","myfreeblack.com","mysexybabes.com","mywatchseries.*","myyoungbabe.com","mzansinudes.com","naijanowell.com","naijaray.com.ng","nakedbabes.club","nangiphotos.com","nativesurge.net","nativesurge.top","naughtyza.co.za","nbcolympics.com","needgayporn.com","nekopoicare.*>>","nemzetisport.hu","netflixlife.com","networkhint.com","news-herald.com","news-leader.com","news-on-tour.de","newyorkjets.com","nflspinzone.com","nicexxxtube.com","nissanzclub.com","nizarstream.com","noindexscan.com","noithatmyphu.vn","nokiahacking.pl","northjersey.com","nosteamgames.ro","notebookcheck.*","notesformsc.org","noteshacker.com","notunmovie.link","novelssites.com","nsfwmonster.com","nsfwyoutube.com","nu6i-bg-net.com","nudeslegion.com","nudismteens.com","nullscripts.net","nursexfilme.com","nyaatorrent.com","oceanofmovies.*","okiemrolnika.pl","olympustaff.com","omgexploits.com","online-smss.com","onlinekosten.de","open3dmodel.com","openculture.com","openloading.com","order-order.com","orgasmatrix.com","otokukensaku.jp","otomi-games.com","ourcoincash.xyz","oyundunyasi.net","ozulscansen.com","pacersports.com","pageflutter.com","pakkotoisto.com","palermotoday.it","panda-novel.com","pandamovies.org","pandasnovel.com","paperzonevn.com","paste4free.site","pawastreams.org","pawastreams.pro","pcgameszone.com","pdftoshokan.com","peliculas8k.com","peliculasmx.net","pelisflix20.*>>","pelismarthd.com","pelisxporno.net","pepperlive.info","perezhilton.com","perfektdamen.co","persianhive.com","perugiatoday.it","pewresearch.org","phillyburbs.com","phonerotica.com","pianetalecce.it","pics4upload.com","pimpandhost.com","pinoyalbums.com","pinoyrecipe.net","piratehaven.xyz","pisshamster.com","platinporno.com","play.hbomax.com","player.msmini.*","plugincrack.com","pocket-lint.com","polenjournal.de","popcornstream.*","popdaily.com.tw","porhubvideo.com","porn-monkey.com","pornexpanse.com","pornfactors.com","porngameshd.com","pornhegemon.com","pornhoarder.net","porninblack.com","porno-porno.net","porno-rolik.com","pornohammer.com","pornohirsch.net","pornoklinge.com","pornomanoir.com","pornrusskoe.com","portable4pc.com","premiumporn.org","privatemoviez.*","projectfreetv.*","promimedien.com","proxydocker.com","punishworld.com","pussyhothub.com","qatarstreams.me","quiltfusion.com","quotesshine.com","r1.richtoon.top","rackusreads.com","radio-norge.org","radionatale.com","radionylive.com","radiorockon.com","railwebcams.net","ramdomlives.com","rangerboard.com","ravennatoday.it","readhunters.xyz","redpornblog.com","remodelista.com","rennrad-news.de","renoconcrete.ca","rentbyowner.com","reportera.co.kr","restegourmet.de","retroporn.world","risingapple.com","roaringapps.com","robot-forum.com","rojadirectatv.*","rollingstone.de","romaierioggi.it","romfirmware.com","root-nation.com","route-fifty.com","rule34vault.com","rule34video.com","runnersworld.de","rushuploads.com","ryansharich.com","saabcentral.com","salernotoday.it","samapkstore.com","sampledrive.org","samuraiscan.org","santhoshrcf.com","savanaforum.com","savannahnow.com","savealoonie.com","saxontheweb.net","scan-hentai.net","scatnetwork.com","schwaebische.de","scr950forum.com","sdmoviespoint.*","seadoospark.org","sekaikomik.live","seltosforum.com","serienstream.to","seriesmetro.net","seriouseats.com","serverbd247.com","serviceemmc.com","setfucktube.com","sex-torrent.net","sexanimesex.com","sexoverdose.com","sexseeimage.com","sexwebvideo.com","sexxxanimal.com","sexy-parade.com","sexyerotica.net","seznamzpravy.cz","sfmcompile.club","shadagetech.com","shadowrangers.*","sharegdrive.com","sharinghubs.com","shemalegape.net","shomareh-yab.ir","shopkensaku.com","short-jambo.ink","showcamrips.com","showrovblog.com","siamfishing.com","sieutamphim.org","singingdalong.*","siriusfiles.com","sitetorrent.com","skyroadster.com","slapthesign.com","slateforums.com","sleazyneasy.com","smartcharts.net","smokinvette.com","sms-anonyme.net","sms-receive.net","smsonline.cloud","smumustangs.com","soconsports.com","software-on.com","softwaresde.com","solarchaine.com","sommerporno.com","sondriotoday.it","souq-design.com","sourceforge.net","spanishdict.com","sport890.com.uy","sports-stream.*","sportsonline.si","sportsonline.so","sportsplays.com","sportsseoul.com","sportstiger.com","sportstreamtv.*","ssdhostting.com","starcourier.com","stargazette.com","starstreams.pro","start-to-run.be","staugustine.com","stdrivers.co.uk","sterkinekor.com","stream.bunkr.ru","streamnoads.com","streampass.shop","stripers247.com","stronakobiet.pl","studybullet.com","subtitlecat.com","sueddeutsche.de","sulasokvids.net","sullacollina.it","sumirekeiba.com","superdeporte.es","superembeds.com","supermarches.ca","supraforums.com","surf-magazin.de","svethardware.cz","swift4claim.com","syracusefan.com","tagesspiegel.de","tallahassee.com","tamilultra.team","tapeantiads.com","tapeblocker.com","taycanforum.com","techacrobat.com","techadvisor.com","techastuces.com","techedubyte.com","techinferno.com","technichero.com","technorozen.com","techoreview.com","techprakash.com","techsbucket.com","techyhigher.com","techymedies.com","teen-hd-sex.com","teenpornjpg.com","teensextube.xxx","teenxxxporn.pro","telegraph.co.uk","telepisodes.org","temporeale.info","tenbaiquest.com","tenies-online.*","tennisonline.me","tennisstreams.*","teracourses.com","texassports.com","textreverse.com","thaiairways.com","the-mystery.org","the2seasons.com","theappstore.org","thebarchive.com","thebigblogs.com","theclashify.com","thegrowthop.com","thejetpress.com","themoviesflix.*","thenewsstar.com","theprovince.com","thereporter.com","thespectrum.com","thestreameast.*","theterrace.scot","thetoneking.com","thetowntalk.com","theusaposts.com","theyarehuge.com","thingiverse.com","thisisrussia.io","thueringen24.de","thumpertalk.com","ticketmaster.sg","tickhosting.com","ticonsiglio.com","tieba.baidu.com","timesonline.com","tires.costco.ca","todopolicia.com","toeflgratis.com","tokuzilla.net>>","tokyomotion.com","tokyomotion.net","tophostdeal.com","topnewsshow.com","topperpoint.com","topstarnews.net","torascripts.org","tornadomovies.*","torrentgalaxy.*","torrentstatus.*","torresette.news","tour-magazin.de","tradingview.com","transfermarkt.*","travelnoire.com","trevisotoday.it","triesteprima.it","true-gaming.net","truyenhentaiz.*","truyenqq.com.vn","trytutorial.com","tubegaytube.com","tubepornnow.com","tudongnghia.com","tuktukcinma.com","turbovidhls.com","turkeymenus.com","turystyka.wp.pl","tusachmanga.com","tvanouvelles.ca","tvsportslive.fr","twistedporn.com","twitchnosub.com","tyler-brown.com","u6lyxl0w.skin>>","ukathletics.com","ukaudiomart.com","undeniable.info","underhentai.net","unipanthers.com","updateroj24.com","uploadbeast.com","uploadcloud.pro","uppercutmma.com","usaudiomart.com","user.guancha.cn","vectogravic.com","veekyforums.com","vegamovies3.org","veneziatoday.it","verpelis.gratis","verywellfit.com","vfxdownload.net","vicenzatoday.it","viciante.com.br","vidcloudpng.com","video.genyt.net","videodidixx.com","videosputas.xxx","vidsrc-embed.ru","vik1ngfile.site","ville-ideale.fr","viralharami.com","viralxvideos.es","virtuavixen.com","voyageforum.com","wantedbabes.com","warmteensex.com","watch-my-gf.com","watch.sling.com","watchf1full.com","watchhentai.net","watchmovieshd.*","watchnow7.space","watchporn4k.com","watchpornfree.*","watchserieshd.*","watchtvseries.*","watchxxxfree.pw","wealthcatal.com","weatherzone.com","web.epalovo.com","webmatrices.com","wegotcookies.co","weltfussball.at","wemakesites.net","whattowatch.com","wheelofgold.com","wholenotism.com","wholevideos.com","whowhatwear.com","wieistmeineip.*","wikipooster.com","windowslite.net","windsorstar.com","winnipegsun.com","witcherhour.com","womenshealth.de","wordfinderx.com","world-iptv.club","worldofiptv.com","worldsports.*>>","wowpornlist.xyz","wpgdadatong.com","wristreview.com","wvv-fmovies.com","www.youtube.com","xfuckonline.com","xhardhempus.net","xianzhenyuan.cn","xiaomitools.com","xkeezmovies.com","xmoviesforyou.*","xn--31byd1i.net","xnxxhamster.net","xterraforum.com","xxxindianporn.*","xxxparodyhd.net","xxxpornmilf.com","xxxtubegain.com","xxxtubenote.com","xxxtubepass.com","xxxwebdlxxx.top","yandexcloud.net","yanksgoyard.com","yazilidayim.net","yesmovies123.me","yeutienganh.com","yogablogfit.com","yomoviesnow.com","yorkpress.co.uk","youlikeboys.com","youmedemblik.nl","young-pussy.com","youranshare.com","yourporngod.com","youtubekids.com","yrtourguide.com","ytconverter.app","zeroradio.co.uk","zonavideosx.com","zone-annuaire.*","zoominar.online","007stockchat.com","123movies-free.*","18-teen-porn.com","18-teen-tube.com","18adultgames.com","18comic-gquu.vip","1movielinkbd.com","1movierulzhd.pro","24pornvideos.com","2kspecialist.net","4fingermusic.com","8-ball-magic.com","9now.nine.com.au","aberdeennews.com","about-drinks.com","account.bhvr.com","activevoyeur.com","activistpost.com","actresstoday.com","adblockstrtape.*","adblockstrtech.*","adonisfansub.com","adult-empire.com","adultporn.com.es","advertafrica.net","agedtubeporn.com","aghasolution.com","ajaxshowtime.com","alleveilingen.be","alleveilingen.nl","alliptvlinks.com","allporncomic.com","alphagames4u.com","alphapolis.co.jp","alphasource.site","altselection.com","anakteknik.co.id","analsexstars.com","analxxxvideo.com","androidadult.com","androidfacil.org","androidgreek.com","anime-odcinki.pl","animesexclip.com","animetwixtor.com","animixstream.com","antennasports.ru","antiphishing.biz","aopathletics.org","apkandroidhub.in","app.khaddavi.net","app.simracing.gp","applediagram.com","aquariumgays.com","arezzonotizie.it","articlesmania.me","ashleyhardat.com","asianimage.co.uk","asianmassage.xyz","asianpornjav.com","assettoworld.com","asyaanimeleri.pw","athlonsports.com","atlantisscan.com","auburntigers.com","audiofanzine.com","audycje.tokfm.pl","augustacrime.com","autosettings.win","autotrader.co.uk","avellinotoday.it","azby.fmworld.net","baby-vornamen.de","backyardboss.net","bangyourwife.com","barrheadnews.com","barrier-free.net","base64decode.org","bcuathletics.com","beaddiagrams.com","beritabangka.com","berlin-teltow.de","bestblackgay.com","bestcash2020.com","bestgamehack.top","bestgrannies.com","besthdmovies.com","bestpornflix.com","bestsextoons.com","beta.plus.rtl.de","biblegateway.com","bigbuttshub2.top","bikeportland.org","birdswatcher.com","bisceglielive.it","bitchesgirls.com","blackandteal.com","blog.livedoor.jp","blowjobfucks.com","bloxinformer.com","bloxyscripts.com","bluemediafiles.*","bluerabbitrx.com","blueridgenow.com","bmw-scooters.com","boardingarea.com","boerse-online.de","bollywoodfilma.*","bondagevalley.cc","book.trivago.com","boolwowgirls.com","boote-magazin.de","bootstrample.com","bostonherald.com","boysxclusive.com","brandbrief.co.kr","bravoerotica.com","bravoerotica.net","breatheheavy.com","breedingmoms.com","bristolworld.com","buffalobills.com","buffalowdown.com","businesstrend.jp","butlersports.com","butterpolish.com","bysedikamoum.com","bysesayeveum.com","call2friends.com","cambstimes.co.uk","caminspector.net","campusfrance.org","camvideoshub.com","camwhoresbay.com","caneswarning.com","capecodtimes.com","cartoonporno.xxx","ccnworldtech.com","celtadigital.com","championdrive.co","charexempire.com","chattanoogan.com","cheatography.com","chelsea24news.pl","chicagobears.com","chieflyoffer.com","choiceofmods.com","chubbyelders.com","cizzyscripts.com","claimsatoshi.xyz","clever-tanken.de","clickndownload.*","clipconverter.cc","cloudgallery.net","cmumavericks.com","coin-profits.xyz","collegehdsex.com","colliersnews.com","coloredmanga.com","comeletspray.com","cometogliere.com","comicspornow.com","comicsvalley.com","computerpedia.in","convert2mp3.club","convertinmp4.com","courierpress.com","courseleader.net","cr7-soccer.store","cracksports.me>>","creativebloq.com","criptologico.com","cryptoclicks.net","cryptofaucet.xyz","cryptojunkie.net","cryptomonitor.in","culturequizz.com","cybercityhelp.in","cyberstumble.com","cydiasources.net","dailyboulder.com","dailypudding.com","dailytips247.com","dailyuploads.net","dakotaforums.com","darknessporn.com","darkwanderer.net","dasgelbeblatt.de","dataunlocker.com","dattebayo-br.com","davewigstone.com","dayoftheweek.org","daytonflyers.com","ddl-francais.com","deepfakeporn.net","deepswapnude.com","demonicscans.org","derbyworld.co.uk","derryjournal.com","designparty.sx>>","desikamababa.com","detroitlions.com","devaccellabs.com","diariodeibiza.es","dirtytubemix.com","discoveryplus.in","divicast.watch>>","doanhnghiepvn.vn","dobrapogoda24.pl","dobreprogramy.pl","donghuaworld.com","dorsetecho.co.uk","downloadbatch.me","downloadsite.org","downloadsoft.net","dpscomputing.com","dryscalpgone.com","dualshockers.com","dudleynews.co.uk","duplichecker.com","dvdgayonline.com","earncrypto.co.in","eartheclipse.com","eastbaytimes.com","easymilftube.net","ebook-hunter.org","ecom.wixapps.net","edufileshare.com","einfachschoen.me","eleceedmanhwa.me","eletronicabr.com","elevationmap.net","eliobenedetto.it","embedseek.online","empire-anime.com","emulatorsite.com","english101.co.za","eslauthority.com","esportstales.com","everysextube.com","ewrc-results.com","exclusivomen.com","explorersweb.com","fallbrook247.com","familyporner.com","famousnipple.com","fastdownload.top","faucetcrypto.com","faucetcrypto.net","favefreeporn.com","favoyeurtube.net","femmeactuelle.fr","fernsehserien.de","fetishshrine.com","filecatchers.com","filespayouts.com","filmestorrent.tv","filmyhitlink.xyz","financacerta.com","financeehelp.com","financeguidz.com","finofilipino.org","fitnessholic.net","flatpanelshd.com","floridatoday.com","footwearnews.com","foreverquote.xyz","forexcracked.com","forextrader.site","forgepattern.net","forum-xiaomi.com","foxsports.com.au","freegetcoins.com","freehardcore.com","freehdvideos.xxx","freemcserver.net","freemomstube.com","freemoviesu4.com","freeporncave.com","freevstplugins.*","freshersgold.com","fullxxxmovies.me","fumettologica.it","fussballdaten.de","gadgetxplore.com","gadsdentimes.com","game-repack.site","gamemodsbase.com","gamers-haven.org","games.boston.com","games.kansas.com","games.modbee.com","games.puzzles.ca","games.sacbee.com","games.sltrib.com","games.usnews.com","gamesrepacks.com","gamingbeasts.com","gamingdeputy.com","gaminglariat.com","ganstamovies.com","gartenlexikon.de","gaydelicious.com","gazetalubuska.pl","gbmwolverine.com","gdrivelatino.net","gdrivemovies.xyz","gemiadamlari.org","genialetricks.de","gentlewasher.com","getdatgadget.com","getdogecoins.com","getfreegames.net","gezegenforum.com","ghostsfreaks.com","gidplayer.online","gigemgazette.com","girlschannel.net","glasgowworld.com","go.discovery.com","go.gociwidey.com","go.shortnest.com","goblackbears.com","godstoryinfo.com","goetbutigers.com","gogetadoslinks.*","gomcpanthers.com","gometrostate.com","gophersports.com","gopornindian.com","greenarrowtv.com","gruene-zitate.de","gtamaxprofit.com","guitarplayer.com","gutesexfilme.com","hadakanonude.com","handelsblatt.com","happyinshape.com","hard-tubesex.com","hardfacefuck.com","harpersbazaar.fr","hausbau-forum.de","hayatarehber.com","hd-tube-porn.com","healthylifez.com","hechosfizzle.com","heilpraxisnet.de","helpdeskgeek.com","hemeltoday.co.uk","hentaicomics.pro","hentaiseason.com","hentaistream.com","hentaivideos.net","hometalkpaid.com","hotcopper.com.au","hotdreamsxxx.com","houstonpress.com","hqpornstream.com","huskercorner.com","id.condenast.com","idmextension.xyz","ignoustudhelp.in","ikindlebooks.com","imagereviser.com","imageshimage.com","imagetotext.info","imperiofilmes.co","infinityfree.com","inprogrammer.com","intelligencer.ca","intellischool.id","interviewgig.com","investopedia.com","investorveda.com","isekaibrasil.com","isekaipalace.com","jacksonville.com","jalshamoviezhd.*","japaneseasmr.com","japanesefuck.com","japanfuck.com.es","javenspanish.com","javfullmovie.com","journalduweb.org","justblogbaby.com","justswallows.net","kakarotfoot.ru>>","katiescucina.com","kawaii-anime.com","kayifamilytv.com","khatrimazafull.*","kingdomfiles.com","kingstreamz.site","kireicosplay.com","kitchennovel.com","kitraskimisi.com","knowyourmeme.com","kodibeginner.com","kokosovoulje.com","komikstation.com","komputerswiat.pl","kshowsubindo.org","kstatesports.com","ksuathletics.com","kurakura21.space","kuttymovies1.com","lakeshowlife.com","lampungkerja.com","larvelfaucet.com","lascelebrite.com","latesthdmovies.*","latinohentai.com","lavanguardia.com","lawyercontact.us","leaderlive.co.uk","lectormangaa.com","leechpremium.net","lehighsports.com","lesbiantube.club","letmewatchthis.*","lettersolver.com","levelupalone.com","lg-firmwares.com","libramemoria.com","lifesurance.info","lightxxxtube.com","limetorrents.lol","linkneverdie.net","linux-magazin.de","linuxexplain.com","live.vodafone.de","livenewsflix.com","lk21official.*>>","logofootball.net","london-now.co.uk","lookmovie.studio","loudountimes.com","ltpcalculator.in","luminatedata.com","lumpiastudio.com","lustaufsleben.at","lutontoday.co.uk","macrocreator.com","magicseaweed.com","mahobeachcam.com","mammaebambini.it","manga-scantrad.*","mangacanblog.com","mangaforfree.com","mangaindo.web.id","mangakuri.online","masstamilans.com","mastaklomods.com","masterplayer.xyz","matshortener.xyz","mature-tube.sexy","maxisciences.com","meconomynews.com","mee-cccdoz45.com","meetdownload.com","megafilmeshd20.*","mejortorrents1.*","merlinshoujo.com","meteoetradar.com","meteoradar.co.uk","metin2alerts.com","milanreports.com","milfxxxpussy.com","milkporntube.com","misterdonghua.in","mlookalporno.com","mockupgratis.com","mockupplanet.com","moto-station.com","mountaineast.org","movielinkhub.xyz","movierulz2free.*","movierulzwatch.*","movieshdwatch.to","movieshubweb.com","moviesnipipay.me","moviesrulzfree.*","moviestowatch.tv","mrproblogger.com","msmorristown.com","msumavericks.com","musiker-board.de","my-ford-focus.de","myair.resmed.com","mycivillinks.com","mydownloadtube.*","myfitnesspal.com","mylivestream.pro","mymotherlode.com","mypapercraft.net","myradioonline.pl","namethatporn.com","naruldonghua.com","nationalpost.com","nativesurge.info","nauathletics.com","naughtyblogs.xyz","neatfreeporn.com","neatpornodot.com","netflixporno.net","netizensbuzz.com","newsinlevels.com","newsletter.co.uk","newsobserver.com","newstvonline.com","nghetruyenma.net","nguyenvanbao.com","nhentaihaven.org","niftyfutures.org","nikkansports.com","nintendolife.com","nl.hardware.info","nontonhentai.net","norfolkmag.co.uk","notebookchat.com","notiziemusica.it","novablogitalia.*","nude-teen-18.com","nudemomshots.com","null-scripts.net","nwfdailynews.com","officecoach24.de","older-mature.net","onestringlab.com","onlineathens.com","onlineporn24.com","onlyfanvideo.com","onlygangbang.com","onlygayvideo.com","onlyindianporn.*","open.spotify.com","openloadmovies.*","optimizepics.com","oranhightech.com","orenoraresne.com","oswegolakers.com","otakuanimess.net","outlook.live.com","overtakefans.com","oxfordmail.co.uk","ozbargain.com.au","pagalworld.video","pandaatlanta.com","pandafreegames.*","paradoxscans.com","parentcircle.com","parking-map.info","pdfstandards.net","pedroinnecco.com","penis-bilder.com","personefamose.it","petoskeynews.com","phinphanatic.com","physics101.co.za","pigeonburger.xyz","pilotsglobal.com","pinsexygirls.com","play.history.com","playarcady.com>>","player.gayfor.us","player.hdgay.net","player.pop.co.uk","player4me.online","playsexgames.xxx","pleasuregirl.net","plumperstube.com","plumpxxxtube.com","poconorecord.com","pokeca-chart.com","police.community","ponselharian.com","porn-hd-tube.com","pornclassic.tube","pornclipshub.com","pornforrelax.com","porngayclips.com","pornobengala.com","pornoborshch.com","pornoteensex.com","pornsex-pics.com","pornstargold.com","pornuploaded.net","pornvideotop.com","pornwatchers.com","pornxxxplace.com","pornxxxxtube.net","portnywebcam.com","portsmouth.co.uk","post-gazette.com","postcrescent.com","postermockup.com","powerover.site>>","practicequiz.com","prajwaldesai.com","printedwaste.com","privacy-mgmt.com","privatenudes.com","programme-tv.net","programsolve.com","prosiebenmaxx.de","purduesports.com","purposegames.com","puzzles.nola.com","pythonjobshq.com","qrcodemonkey.net","rabbitstream.net","radio-danmark.dk","radio-deejay.com","reaclassical.com","realityblurb.com","realjapansex.com","receptyonline.cz","recordonline.com","redbirdrants.com","rendimentibtp.it","repack-games.com","reportbangla.com","reporternews.com","ribbelmonster.de","rimworldbase.com","ringsidenews.com","ripplestream4u.*","rivianforums.com","rocketrevise.com","rollingstone.com","royale-games.com","rule34hentai.net","rv-ecommerce.com","s1000rrforum.com","sabishiidesu.com","safehomefarm.com","sainsburys.co.uk","saradahentai.com","sarugbymag.co.za","satoshifaucet.io","savethevideo.com","savingadvice.com","schaken-mods.com","schildempire.com","schoolcheats.net","scioniaforum.com","scionimforum.com","scoutevforum.com","scripts.edi.wang","search.brave.com","seat-forum.co.uk","seattletimes.com","secretsdujeu.com","segwayforums.com","semuanyabola.com","sensualgirls.org","serial1forum.com","serienjunkies.de","seriesflixhd.*>>","serieslandia.com","sesso-escort.com","sexfilmkiste.com","sexflashgame.org","sexhardtubes.com","sexlargetube.com","sexmomvideos.com","sexontheboat.xyz","sexpornasian.com","sextingforum.net","sexybabesart.com","sharelink-1.site","sheepesports.com","shelovesporn.com","shemalemovies.us","shemalepower.xyz","shemalestube.com","shercoforums.com","shoot-yalla.live","short.croclix.me","shotgunworld.com","showbizbites.com","shrinkforearn.in","shrinklinker.com","signupgenius.com","sikkenscolore.it","simpleflying.com","simplyvoyage.com","sites.google.com","sitesunblocked.*","skidrowcodex.net","skidrowcrack.com","skincaretalk.com","skintagsgone.com","smallseotools.ai","smart-wohnen.net","smartermuver.com","smartevforum.com","smashyplayer.top","sniperforums.com","soccershoes.blog","softdevelopp.com","softwaresite.net","solution-hub.com","sonataforums.com","soonersports.com","soundpark-club.*","southpark.cc.com","soyoungteens.com","specialstage.com","spigotunlocked.*","splinternews.com","sportpiacenza.it","sports.yahoo.com","sportsloverz.xyz","sportstream.live","spotifylists.com","ss.randomkzn.com","sshconect.com.br","sssinstagram.com","stablerarena.com","stagatvfiles.com","stalowemiasto.pl","starlinktalk.com","stelvioforum.com","stiflersmoms.com","stileproject.com","stillcurtain.com","stockhideout.com","stopstreamtv.net","storieswatch.com","stream.nflbox.me","stream4free.live","streamblasters.*","streamcenter.xyz","streamextreme.cc","streamingnow.mov","streamingworld.*","strefabiznesu.pl","stromerforum.com","stromtrooper.com","strtapeadblock.*","suamusica.com.br","suffolkmag.co.uk","sukidesuost.info","sunshine-live.de","supremebabes.com","sussexlife.co.uk","swiftuploads.com","sxmislandcam.com","synoniemboek.com","tamarindoyam.com","tapelovesads.org","taroot-rangi.com","tatsumi-crew.net","teachmemicro.com","techgeek.digital","techkhulasha.com","techlearning.com","technewslive.org","tecnotutoshd.net","teensexvideos.me","telegratuita.com","tempatwisata.pro","text-compare.com","the1security.com","thecozyapron.com","thecustomrom.com","thefappening.pro","thegadgetking.in","thehiddenbay.com","theinventory.com","thelandryhat.com","thelosmovies.com","thelovenerds.com","thematurexxx.com","thenational.scot","thenerdstash.com","thenewsdrill.com","thenextplanet1.*","theorie-musik.de","thepiratebay.org","thepoorcoder.com","thesportster.com","thesportsupa.com","thestarpress.com","thesundevils.com","thetrendverse.in","thevikingage.com","thisisfutbol.com","timesnownews.com","timesofindia.com","timminspress.com","tipsenweetjes.nl","tires.costco.com","tiroalpaloes.net","titansonline.com","tnstudycorner.in","todoandroid.live","tomshardware.com","tonanmedia.my.id","topvideosgay.com","toramemoblog.com","torrentkitty.one","totallyfuzzy.net","totalsportek.app","toureiffel.paris","towsontigers.com","tptvencore.co.uk","tradersunion.com","travelerdoor.com","trendytalker.com","trucosonline.com","truetrophies.com","tube-teen-18.com","tube.shegods.com","tuotromedico.com","turbogvideos.com","turboplayers.xyz","turtleviplay.xyz","tutorialsaya.com","tvtechnology.com","tweakcentral.net","twobluescans.com","typinggames.zone","uconnhuskies.com","unfriend-app.com","unionpayintl.com","uniquestream.net","universegunz.net","unrealengine.com","upfiles-urls.com","upgradedhome.com","upstyledaily.com","urlgalleries.net","ustrendynews.com","uvmathletics.com","uwlathletics.com","vancouversun.com","vandaaginside.nl","vegamoviese.blog","veryfreeporn.com","verywellmind.com","vichitrainfo.com","videocdnal24.xyz","videosection.com","vikingf1le.us.to","vinstartheme.com","viralvideotube.*","viralxxxporn.com","vivrebordeaux.fr","voiranime.stream","voyeur-house.org","voyeurfrance.net","voyeurxxxsex.com","vrporngalaxy.com","vvdailypress.com","watchanime.video","watchfreekav.com","watchfreexxx.net","watchmovierulz.*","watchmovies2.com","wbschemenews.com","wearevoice.co.uk","web.facebook.com","webcamsdolls.com","webcheats.com.br","webdesigndev.com","webdeyazilim.com","webseriessex.com","websitesball.com","werkzeug-news.de","whentostream.com","whitexxxtube.com","wiadomosci.wp.pl","wildpictures.net","willow.arlen.icu","windowsonarm.org","wolfgame-ar.site","womanandhome.com","woodmagazine.com","word-grabber.com","worldhistory.org","worldjournal.com","wrestlinginc.com","wrzesnia.info.pl","wunderground.com","wvuathletics.com","www.amazon.co.jp","www.amazon.co.uk","www.facebook.com","wysokieobcasy.pl","xhamster-art.com","xhamsterporno.mx","xvideos-full.com","xxxretrofuck.com","xxxteenyporn.com","xxxvideos247.com","yellowbridge.com","yesjavplease.fun","youtubetoany.com","youtubetowav.net","youwatch.monster","ysokuhou.blog.jp","zdravenportal.eu","zecchino-doro.it","ziggogratis.site","ziminvestors.com","ziontutorial.com","zippyshare.cloud","zwergenstadt.com","123moviesonline.*","123strippoker.com","12thmanrising.com","1337x.unblocked.*","1337x.unblockit.*","19-days-manga.com","1movierulzhd.hair","1teentubeporn.com","3addedminutes.com","acapellas4u.co.uk","acdriftingpro.com","adblockplustape.*","adffdafdsafds.sbs","adrenaline.com.br","alaskananooks.com","allcelebspics.com","alternativeto.net","altyazitube22.lat","amateur-twink.com","amateurfapper.com","ancient-origins.*","andhrafriends.com","androidonepro.com","androidpolice.com","animalwebcams.net","anime-torrent.com","animecenterbr.com","animeidhentai.com","animelatinohd.com","animeonline.ninja","animesonlinecc.us","anonymousemail.me","apostoliclive.com","arabcanadanews.ca","arabshentai.com>>","arcade.lemonde.fr","armypowerinfo.com","assignmentdon.com","asyaanimeleri.top","atalantini.online","autoexpress.co.uk","ayradvertiser.com","babyjimaditya.com","badassoftcore.com","badgerofhonor.com","bafoeg-aktuell.de","bandyforbundet.no","bargainbriana.com","beaconjournal.com","beargoggleson.com","bebasbokep.online","beritasulteng.com","besthdgayporn.com","besthugecocks.com","beyondtheflag.com","bgmiupdate.com.in","bigdickwishes.com","bigtitsxxxsex.com","black-matures.com","blackhatworld.com","blizzboygames.net","blog.linksfire.co","blog.textpage.xyz","blogcreativos.com","blogtruyenmoi.com","bollywoodchamp.in","bostoncommons.net","bracontece.com.br","bradleybraves.com","brazzersbabes.com","brindisireport.it","brokensilenze.net","browncrossing.net","brushednickel.biz","bryantenunder.com","bucksherald.co.uk","burymercury.co.uk","calgaryherald.com","camchickscaps.com","cameronaggies.com","catatanonline.com","cdn.gledaitv.live","celebritablog.com","charbelnemnom.com","chat.tchatche.com","cheat.hax4you.net","cheboygannews.com","checkfiletype.com","chicksonright.com","cinema-sketch.com","citethisforme.com","citizen-times.com","citpekalongan.com","ciudadblogger.com","clarionledger.com","classicreload.com","clickjogos.com.br","coatingsworld.com","codingshiksha.com","coempregos.com.br","compota-soft.work","computercrack.com","computerfrage.net","computerhilfen.de","comunidadgzone.es","conferenceusa.com","consoletarget.com","cool-style.com.tw","coolmath4kids.com","coolmathgames.com","costcoinsider.com","countrylife.co.uk","countypress.co.uk","countytimes.co.uk","cracked-games.org","crichd-player.top","cruisingearth.com","cryptednews.space","cryptowidgets.net","crystalcomics.com","cumbrialife.co.uk","curiosidadtop.com","cyclingweekly.com","daemon-hentai.com","dailyamerican.com","dailybulletin.com","dailydemocrat.com","dailyfreebits.com","dailygeekshow.com","dailytech-news.eu","dallascowboys.com","damndelicious.net","darts-scoring.com","dawnofthedawg.com","dealsfinders.blog","dearcreatives.com","deine-tierwelt.de","deinesexfilme.com","dejongeturken.com","denverbroncos.com","descarga-animex.*","design4months.com","designtagebuch.de","desitelugusex.com","developer.arm.com","diamondfansub.com","diaridegirona.cat","diariocordoba.com","diencobacninh.com","dirtbikerider.com","dirtyindianporn.*","dissmercury.co.uk","doctor-groups.com","dodi-repacks.site","dorohedoro.online","downloadtanku.org","downloadudemy.com","downloadwella.com","duellinksmeta.com","dynastyseries.com","dzienniklodzki.pl","e-hausaufgaben.de","ealingtimes.co.uk","easyjapanesee.com","easyvidplayer.com","ebonyassclips.com","editions-actu.org","einfachtitten.com","elamigosgames.net","elamigosgamez.com","elamigosgamez.net","elystandard.co.uk","empire-streamz.fr","emulatorgames.net","encurtandourl.com","engel-horoskop.de","enormousbabes.net","entertubeporn.com","epsilonakdemy.com","eromanga-show.com","estrepublicain.fr","eternalmangas.org","etownbluejays.com","euro2024direct.ru","eurotruck2.com.br","extreme-board.com","extremotvplay.com","faceittracker.net","fansonlinehub.com","fantasticporn.net","fastconverter.net","fatgirlskinny.net","fattubevideos.net","femalefirst.co.uk","fgcuathletics.com","fightinghawks.com","file.magiclen.org","fileditchfiles.me","financefernly.com","financialpost.com","finanzas-vida.com","fineretroporn.com","finexxxvideos.com","firstinspires.org","fitnakedgirls.com","flight-report.com","floridagators.com","foodtalkdaily.com","footballstream.tv","footfetishvid.com","footstockings.com","fordownloader.com","formatlibrary.com","forum.blu-ray.com","fplstatistics.com","free-wargamer.com","freeboytwinks.com","freecodezilla.net","freecourseweb.com","freemagazines.top","freeoseocheck.com","freepdf-books.com","freepornstream.cc","freepornvideo.sex","freepornxxxhd.com","freerealvideo.com","freethesaurus.com","freex2line.online","freexxxvideos.pro","freshstuff4u.info","friendproject.net","frkn64modding.com","frosinonetoday.it","fuerzasarmadas.eu","fuldaerzeitung.de","fullxxxmovies.net","futbolsayfasi.net","games-manuals.com","games.puzzler.com","games.thestar.com","gamesofdesire.com","gaminggorilla.com","gastongazette.com","gaypornhdfree.com","gebrauchtwagen.at","getwallpapers.com","gewinde-normen.de","girlsofdesire.org","girlswallowed.com","gobigtitsporn.com","goblueraiders.com","godriveplayer.com","gogueducation.com","goltelevision.com","googleapis.com.de","googleapis.com.do","gothunderbirds.ca","gowatchseries.net","grannyfuckxxx.com","grannyxxxtube.net","graphicgoogle.com","grsprotection.com","hakunamatata5.org","hallo-muenchen.de","happy-otalife.com","hardcoregamer.com","hardwaretimes.com","harrowtimes.co.uk","hbculifestyle.com","hdvintagetube.com","headlinerpost.com","healbot.dpm15.net","healthcheckup.com","hegreartnudes.com","help.cashctrl.com","hentaibrasil.info","hentaienglish.com","hentaitube.online","heraldtribune.com","herefordtimes.com","hideandseek.world","hikarinoakari.com","hollywoodlife.com","hostingunlock.com","hotkitchenbag.com","hotspringsofbc.ca","houseandgarden.co","houstontexans.com","howtoconcepts.com","hunterscomics.com","hyperosthemes.org","iedprivatedqu.com","igniteseurope.com","imgdawgknuttz.com","imperialstudy.com","independent.co.uk","indianporn365.net","indojavstream.com","infinitybuilds.gg","infinityscans.net","infinityscans.org","infinityscans.xyz","inside-digital.de","insidermonkey.com","instantcloud.site","insurancepost.xyz","integraforums.com","ipswichstar.co.uk","ironwinter6m.shop","isekaisubs.web.id","ithacajournal.com","jamesbornmain.com","janammusic.in.net","japaneseholes.com","jardiner-malin.fr","jeechallenger.com","jokersportshd.org","juegos.elpais.com","k-statesports.com","k-statesports.net","k-statesports.org","kandisvarlden.com","kenshi.fandom.com","kh-pokemon-mc.com","khabardinbhar.net","kickasstorrents.*","kill-the-hero.com","kimcilonlyofc.com","kiuruvesilehti.fi","know-how-tree.com","kontenterabox.com","kontrolkalemi.com","koreanbeauty.club","korogashi-san.org","kreis-anzeiger.de","kurierlubelski.pl","lachainemeteo.com","lacuevadeguns.com","laksa19.github.io","lavozdegalicia.es","lebois-racing.com","lecanalauditif.ca","lectormangass.net","lecturisiarome.ro","leechpremium.link","leechyscripts.net","libertestreamvf.*","limerickleader.ie","limontorrents.com","line-stickers.com","link.snipcash.com","link.turkdown.com","linuxsecurity.com","liverpoolworld.uk","lovegrowswild.com","lubbockonline.com","lucagrassetti.com","luciferdonghua.in","luckypatchers.com","lycoathletics.com","macanevowners.com","malaysiastock.biz","mangakakalove.com","maps4study.com.br","marieclaire.co.uk","marthastewart.com","mature-chicks.com","mdzsmutpcvykb.net","media.cms.nova.cz","meltontimes.co.uk","metaforespress.gr","mfmfinancials.com","miamidolphins.com","miaminewtimes.com","milfpussy-sex.com","minecraftwild.com","mizugigurabia.com","mlbpark.donga.com","mlbstreaming.live","mobilanyheter.net","modelsxxxtube.com","modescanlator.net","mommyporntube.com","moonblinkwifi.com","motorradfrage.net","motorradonline.de","moviediskhd.cloud","movielinkbd4u.com","moviezaddiction.*","mundovideoshd.com","murtonroofing.com","music.youtube.com","muyinteresante.es","myabandonware.com","myair2.resmed.com","myfunkytravel.com","mzansixporn.co.za","nasdaqfutures.org","national-park.com","nationalworld.com","negative.tboys.ro","nepalieducate.com","networklovers.com","new-xxxvideos.com","newryreporter.com","newsandstar.co.uk","newsshopper.co.uk","nextchessmove.com","ngin-mobility.com","nieuwsvandedag.nl","nightlifeporn.com","nikkeifutures.org","njwildlifecam.com","nobodycancool.com","nonsensediamond.*","northeast.aaa.com","nzpocketguide.com","oceanof-games.com","oceanoffgames.com","officedepot.co.cr","officialpanda.com","olemisssports.com","ondemandkorea.com","onepiecepower.com","onlinemschool.com","onlineteenhub.com","ontariofarmer.com","openspeedtest.com","opensubtitles.com","oportaln10.com.br","osmanonline.co.uk","osthessen-news.de","ottawacitizen.com","outdoorchannel.de","overwatchporn.xxx","palmbeachpost.com","pandaznetwork.com","panel.skynode.pro","pantyhosepink.com","paramountplus.com","paraveronline.org","patriotledger.com","paypalobjects.com","pghk.blogspot.com","phimlongtieng.net","phonefirmware.com","pistonpowered.com","play.aidungeon.io","playembedapi.site","player.glomex.com","player.kinoton.cc","playerflixapi.com","playerjavseen.com","playmyopinion.com","playporngames.com","playstreaming.win","pleated-jeans.com","pockettactics.com","popcornmovies.org","porngirlstube.com","pornoenspanish.es","pornoschlange.com","pornxxxvideos.net","practicalkida.com","prague-blog.co.il","premiumporn.org>>","prensaesports.com","prescottenews.com","press-citizen.com","pressconnects.com","presstelegram.com","progameguides.com","project-free-tv.*","projectfreetv.one","promisingapps.com","promo-visits.site","protege-liens.com","publicananker.com","publicdomainq.net","publicdomainr.net","publicflashing.me","punisoku.blogo.jp","pussytorrents.org","qatarstreams.me>>","queenofmature.com","radiolovelive.com","radiosymphony.com","ragnarokmanga.com","rancheroforum.com","randomarchive.com","rateyourmusic.com","readallcomics.com","readcomiconline.*","readfireforce.com","realvoyeursex.com","redesigndaily.com","registerguard.com","reloadedsteam.com","reporterpb.com.br","reprezentacija.rs","retrosexfilms.com","reviewjournal.com","rhyljournal.co.uk","richieashbeck.com","robloxscripts.com","rojadirectatvhd.*","roms-download.com","rule34.paheal.net","samfordsports.com","sanangelolive.com","sanmiguellive.com","santafeforums.com","sarkarinaukry.com","sayphotobooth.com","scandichotels.com","schoolsweek.co.uk","scirocconet.co.uk","scontianastro.com","screenfetch4.cyou","searchnsucceed.in","seasons-dlove.net","seatroutforum.com","send-anywhere.com","series9movies.com","sexmadeathome.com","sexyfreepussy.com","shahiid-anime.net","shanelocaldog.com","shentai-anime.com","shinshi-manga.net","shittokuadult.net","shootersforum.com","shootingworld.com","shortencash.click","shotgunforums.com","shrink-service.it","sidearmsocial.com","sideplusleaks.com","sierraevforum.com","sim-kichi.monster","simply-hentai.com","simplyrecipes.com","simplywhisked.com","simulatormods.com","skidrow-games.com","skillheadlines.in","skodacommunity.de","skylineowners.com","slaughtergays.com","smallseotools.com","soccerworldcup.me","softwaresblue.com","solsticeforum.com","solterraforum.com","sotemnovinhas.com","south-park-tv.biz","spectrum.ieee.org","speculationis.com","sponsorhunter.com","sportanalytic.com","sportlerfrage.net","sportsgames.today","sportzonline.site","stapadblockuser.*","steam-repacks.net","stellarthread.com","stepsisterfuck.me","stingerforums.com","storefront.com.ng","stories.los40.com","straatosphere.com","streamadblocker.*","streaming-one.com","streamingunity.to","streamlivetv.site","streamonsport99.*","streamshunters.eu","stringreveals.com","suanoticia.online","subaruoutback.org","subaruxvforum.com","super-ethanol.com","superflixapi.best","superherohype.com","surreycomet.co.uk","surreyworld.co.uk","suzuki-forums.com","suzuki-forums.net","suzukicentral.com","tabele-kalorii.pl","taifood-blog.asia","tamaratattles.com","tamilbrahmins.com","tamilsexstory.net","tattoosbeauty.com","tautasdziesmas.lv","techadvisor.co.uk","techlog.ta-yan.ai","technewsrooms.com","technewsworld.com","techsolveprac.com","teenpornvideo.sex","teenpornvideo.xxx","testlanguages.com","texture-packs.com","thaihotmodels.com","the-gazette.co.uk","theadvertiser.com","theandroidpro.com","thecelticblog.com","thecubexguide.com","thedailybeast.com","thedigitalfix.com","thefreebieguy.com","thegamearcade.com","thehealthsite.com","theismailiusa.org","thekingavatar.com","theliveupdate.com","theouterhaven.net","theregister.co.uk","theresident.co.uk","thermoprzepisy.pl","thesprucepets.com","thousandbabes.com","tichyseinblick.de","tiktokcounter.net","times-gazette.com","timesnowhindi.com","timesreporter.com","timestelegram.com","tippsundtricks.co","titfuckvideos.com","tmail.sys64738.at","tomatespodres.com","toplickevesti.com","toptenreviews.com","torrent-pirat.com","torrentdownload.*","trannylibrary.com","trannyxxxtube.net","truyen-hentai.com","truyenaudiocv.net","tubepornasian.com","ultimate-catch.eu","ultrateenporn.com","umatechnology.org","undeadwalking.com","unsere-helden.com","uptechnologys.com","urjalansanomat.fi","url.gem-flash.com","utepathletics.com","vanillatweaks.net","venusarchives.com","vide-greniers.org","video.gazzetta.it","videogameszone.de","videos.remilf.com","vietnamanswer.com","viralitytoday.com","virtualnights.com","visualnewshub.com","vitalitygames.com","voiceofdenton.com","voyeurpornsex.com","voyeurspyporn.com","voyeurxxxfree.com","walesfarmer.co.uk","wannafreeporn.com","watchanimesub.net","watchfacebook.com","watchsouthpark.tv","websiteglowgh.com","weknowconquer.com","welcometojapan.jp","wirralglobe.co.uk","wirtualnemedia.pl","wohnmobilforum.de","worldfreeware.com","worldgreynews.com","worthitorwoke.com","wpsimplehacks.com","xfreepornsite.com","xhamsterdeutsch.*","xnxx-sexfilme.com","xxxonlinefree.com","yesdownloader.com","zeenews.india.com","zeijakunahiko.com","zeroto60times.com","zippysharecue.com","1001tracklists.com","101soundboards.com","123moviesready.org","123moviestoday.net","247footballnow.com","7daystodiemods.com","adblockeronstape.*","addictinggames.com","adultasianporn.com","advertisertape.com","afasiaarchzine.com","airportwebcams.net","akuebresources.com","allureamateurs.net","alternativa104.net","amateur-mature.net","androidcentral.com","angrybirdsnest.com","animesonliner4.com","anothergraphic.org","antenasport.online","arcade.buzzrtv.com","arcadeprehacks.com","arkadiumhosted.com","arsiv.mackolik.com","asian-teen-sex.com","asianbabestube.com","asianpornfilms.com","asiansexdiarys.com","asianstubefuck.com","atlantafalcons.com","atlasstudiousa.com","autocadcommand.com","badasshardcore.com","baixedetudo.net.br","ballexclusives.com","barstoolsports.com","basic-tutorials.de","bdsmslavemovie.com","beamng.wesupply.cx","bearchasingart.com","bedfordtoday.co.uk","beermoneyforum.com","beginningmanga.com","berliner-kurier.de","beruhmtemedien.com","best-xxxvideos.com","bettingexchange.it","bidouillesikea.com","bigdata-social.com","bigdata.rawlazy.si","bigpiecreative.com","bigsouthsports.com","bigtitsxxxfree.com","birdsandblooms.com","birminghamworld.uk","blisseyhusband.net","blogredmachine.com","blogx.almontsf.com","blowjobamateur.net","blowjobpornset.com","bluecoreinside.com","bluemediastorage.*","bombshellbling.com","bonsaiprolink.shop","bosoxinjection.com","bridportnews.co.uk","burnleyexpress.net","businessinsider.de","calculatorsoup.com","camwhorescloud.com","captown.capcom.com","cararegistrasi.com","caseyseemavoid.com","casos-aislados.com","cayenneevforum.com","cdimg.blog.2nt.com","cerbahealthcare.it","cheshirelife.co.uk","chiangraitimes.com","chicagobearshq.com","chicagobullshq.com","chicasdesnudas.xxx","chikianimation.org","cintateknologi.com","clampschoolholic.*","classicalradio.com","classicxmovies.com","climaaovivo.com.br","clothing-mania.com","codingnepalweb.com","comeumamao.monster","comicspornoxxx.com","comparteunclic.com","consejosytrucos.co","consentmanager.net","contractpharma.com","cornwalllife.co.uk","cotswoldlife.co.uk","couponscorpion.com","cr7-soccer.store>>","cravenherald.co.uk","crimsonscrolls.net","crm.urlwebsite.com","cronachedibirra.it","cronachesalerno.it","dallasobserver.com","datapendidikan.com","dawgpounddaily.com","delawareonline.com","denverpioneers.com","derehamtimes.co.uk","descargaspcpro.net","desifuckonline.com","deutschekanale.com","devicediary.online","dianaavoidthey.com","diariodenavarra.es","digicol.dpm.org.cn","dirtyasiantube.com","dirtygangbangs.com","discover-sharm.com","diyphotography.net","diyprojectslab.com","donghuanosekai.com","doublemindtech.com","downloadcursos.top","downloadgames.info","downloadmusic.info","downloadpirate.com","dragonball-zxk.com","dramathical.stream","dulichkhanhhoa.net","e-mountainbike.com","elconfidencial.com","elearning-cpge.com","embed-player.space","embed.croconet.cam","empire-streaming.*","english-dubbed.com","ent.f-frontier.com","enterprisenews.com","ericeastweight.com","essexlifemag.co.uk","eugenemakedraw.com","evdeingilizcem.com","eveningtimes.co.uk","eveningtribune.com","exactlyhowlong.com","expressandstar.com","expressbydgoski.pl","familyhandyman.com","favoyeurtube.net>>","fightingillini.com","financialjuice.com","fireflix.pages.dev","flacdownloader.com","flashgirlgames.com","flashingjungle.com","foodiesgallery.com","foreversparkly.com","forum.cstalking.tv","francaisfacile.net","free-gay-clips.com","freeadultcomix.com","freeadultvideos.cc","freebiesmockup.com","freecoursesite.com","freefireupdate.com","freegogpcgames.com","freemockupzone.com","freemoviesfull.com","freepublicporn.com","freereceivesms.com","freeviewmovies.com","freevipservers.net","freevstplugins.net","freewoodworking.ca","freex2line.onlinex","friscofighters.com","fritidsmarkedet.dk","fuckhairygirls.com","fuckingsession.com","fullvideosporn.com","gamerevolution.com","games.arkadium.com","games.kentucky.com","games.mashable.com","games.thestate.com","gamingforecast.com","gaypornmasters.com","gazetakrakowska.pl","gazette-news.co.uk","gdrivelatinohd.net","geniale-tricks.com","geniussolutions.co","girlsgogames.co.uk","glasgowtimes.co.uk","go.bucketforms.com","goafricaonline.com","gobankingrates.com","gocurrycracker.com","godrakebulldog.com","gorro-4go5b3nj.fun","greeksubsmovies.me","grouppornotube.com","gruenderlexikon.de","gudangfirmwere.com","guessthemovie.name","guessthephrase.xyz","guiafinanceiro.top","hamptonpirates.com","hard-tube-porn.com","healthfirstweb.com","healthnewsreel.com","healthy4pepole.com","heatherdisarro.com","hentaipornpics.net","hentaisexfilms.com","heraldscotland.com","heraldseries.co.uk","hibsobserver.co.uk","highkeyfinance.com","hindustantimes.com","homeairquality.org","homebuilding.co.uk","homemoviestube.com","hotbabeswanted.com","hotxxxjapanese.com","hqamateurtubes.com","huffingtonpost.com","huitranslation.com","humanbenchmark.com","hyundaitucson.info","idedroidsafelink.*","idevicecentral.com","ifreemagazines.com","ilcamminodiluce.it","imagetranslator.io","indecentvideos.com","indesignskills.com","indianbestporn.com","indianpornvideos.*","indiansexbazar.com","infinitehentai.com","infinityblogger.in","infojabarloker.com","informatudo.com.br","informaxonline.com","insidemarketing.it","insidememorial.com","insider-gaming.com","intercelestial.com","investor-verlag.de","iowaconference.com","italianporn.com.es","ithinkilikeyou.net","iusedtobeaboss.com","jacksonguitars.com","japanesemomsex.com","jeepreconforum.com","jemontremabite.com","jeux.meteocity.com","johnfullwonder.com","jojolandsmanga.com","joomlabeginner.com","jujustu-kaisen.com","juliewomanwish.com","justfamilyporn.com","justpicsplease.com","kawaguchimaeda.com","keighleynews.co.uk","kellywhatcould.com","keralatelecom.info","kickasstorrents2.*","kilburntimes.co.uk","knowyourphrase.com","kobitacocktail.com","komisanwamanga.com","kr-weathernews.com","krebs-horoskop.com","kstatefootball.net","kstatefootball.org","laopinioncoruna.es","leagueofgraphs.com","leckerschmecker.me","legiongamesgod.com","leighjournal.co.uk","leo-horoscopes.com","letribunaldunet.fr","leviathanmanga.com","levismodding.co.uk","lib.hatenablog.com","lincolncourier.com","link.get2short.com","link.paid4link.com","linkedmoviehub.top","linux-community.de","literarysomnia.com","littlebigsnake.com","liveandletsfly.com","localemagazine.com","longbeachstate.com","loyolaramblers.com","luzernerzeitung.ch","lyricsongation.com","m.timesofindia.com","magazyn-kuchnia.pl","maggotdrowning.com","magicgameworld.com","maketecheasier.com","makotoichikawa.net","mallorcazeitung.es","manager-magazin.de","manchesterworld.uk","mangas-origines.fr","manoramaonline.com","maraudersports.com","mathplayground.com","maturetubehere.com","maturexxxclips.com","mcdonoughvoice.com","mctechsolutions.in","mediascelebres.com","megafilmeshd50.com","megapornfreehd.com","mein-wahres-ich.de","melaterevancha.com","merlininkazani.com","mespornogratis.com","mesquitaonline.com","miltonkeynes.co.uk","minecraftskins.com","minhasdelicias.com","mobilelegends.shop","mobiletvshows.site","modele-facture.com","moflix-stream.fans","montereyherald.com","motorcyclenews.com","moviescounnter.com","moviesonlinefree.*","mygardening411.com","myhentaicomics.com","myneobuxportal.com","mypornstarbook.net","nadidetarifler.com","naijachoice.com.ng","nakedgirlsroom.com","nakedneighbour.com","nauci-engleski.com","nauci-njemacki.com","netaffiliation.com","neueroeffnung.info","nevadawolfpack.com","newarkadvocate.com","newcastleworld.com","news-geinou100.com","newyorkupstate.com","niestatystyczny.pl","nightdreambabe.com","nlab.itmedia.co.jp","nontonvidoy.online","noodlemagazine.com","nudebeachpussy.com","nudecelebforum.com","nuevos-mu.ucoz.com","nyharborwebcam.com","oceanbreezenyc.org","officegamespot.com","omnicalculator.com","onemileatatime.com","onepunch-manga.com","onetimethrough.com","onlineradiobox.com","onlinesudoku.games","onlinetutorium.com","onlinework4all.com","onscreensvideo.com","openchat-review.me","pakistaniporn2.com","passeportsante.net","passportaction.com","pc-spiele-wiese.de","pcgameshardware.de","peachprintable.com","peliculas-dvdrip.*","penarthtimes.co.uk","penisbuyutucum.net","pestleanalysis.com","pinayviralsexx.com","plainasianporn.com","play.starsites.fun","player.euroxxx.net","player.vidplus.pro","playeriframe.lol>>","playretrogames.com","pliroforiki-edu.gr","policesecurity.com","policiesreview.com","polskawliczbach.pl","pornhubdeutsch.net","pornmaturetube.com","pornohubonline.com","pornovideos-hd.com","pornvideospass.com","powerthesaurus.org","premiumstream.live","present.rssing.com","printablecrush.com","problogbooster.com","productkeysite.com","progress-index.com","projectfreetv2.com","projuktirkotha.com","proverbmeaning.com","psicotestuned.info","pussytubeebony.com","racedepartment.com","radio-en-direct.fr","radio-hrvatska.com","radioitalylive.com","radionorthpole.com","ratemyteachers.com","realfreelancer.com","realtormontreal.ca","recherche-ebook.fr","record-courier.com","redamateurtube.com","redstormsports.com","replica-watch.info","reporter-times.com","reporterherald.com","resultadostris.com","rightdark-scan.com","rincondelsazon.com","ripcityproject.com","risefromrubble.com","royston-crow.co.uk","sabornutritivo.com","samurai.rzword.xyz","sankakucomplex.com","scarletandgame.com","scarletknights.com","schoener-wohnen.de","sciencechannel.com","scopateitaliane.it","scramblerforum.com","seacoastonline.com","seamanmemories.com","selfstudybrain.com","sexiestpicture.com","sexteenxxxtube.com","sexy-youtubers.com","sexykittenporn.com","sexymilfsearch.com","shadowrangers.live","sheboyganpress.com","shieldsgazette.com","shipseducation.com","shipsnostalgia.com","shrivardhantech.in","shropshirestar.com","shutupandgo.travel","sidelionreport.com","sidexsideworld.com","siirtolayhaber.com","simpledownload.net","siteunblocked.info","skyscrapercity.com","slingshotforum.com","slowianietworza.pl","smithsonianmag.com","snowplowforums.com","sooeveningnews.com","sosyalbilgiler.net","southernliving.com","southparkstudios.*","spank-and-bang.com","spoiledmaltese.com","sportbikeworld.com","sports-arena.space","sportstohfa.online","stapewithadblock.*","starbikeforums.com","starnewsonline.com","stevesnovasite.com","sthelensstar.co.uk","stingrayforums.com","stirlingnews.co.uk","stormtrakforum.com","stream.nflbox.me>>","streamelements.com","streaming-french.*","strtapeadblocker.*","sturgisjournal.com","subarubrzforum.com","subaruforester.org","sunderlandecho.com","surgicaltechie.com","sweeteroticart.com","syracusecrunch.com","tapeadsenjoyer.com","tauntongazette.com","tcpermaculture.com","technicalviral.com","telefullenvivo.com","telexplorer.com.ar","theblissempire.com","thecalifornian.com","thecelticbhoys.com","theendlessmeal.com","thefirearmblog.com","thegardnernews.com","thegoldendaily.com","thehentaiworld.com","thelesbianporn.com","thepewterplank.com","thepiratebay10.org","theralphretort.com","thestarphoenix.com","thesuperdownload.*","thetimesherald.com","thiagorossi.com.br","thisisourbliss.com","tiervermittlung.de","tiktokrealtime.com","times-series.co.uk","times-standard.com","timesandstar.co.uk","tiny-sparklies.com","tips-and-tricks.co","tonpornodujour.com","topbiography.co.in","torrentdosfilmes.*","torrentdownloads.*","totalsportekhd.com","traductionjeux.com","trannysexmpegs.com","transgirlslive.com","traveldesearch.com","trendyol-milla.com","tribeathletics.com","trovapromozioni.it","truckingboards.com","truyenbanquyen.com","truyenhentai18.net","tuhentaionline.com","tulsahurricane.com","turboimagehost.com","tuscaloosanews.com","tv3play.skaties.lv","tvonlinesports.com","tweaksforgeeks.com","txstatebobcats.com","ucirvinesports.com","ukrainesmodels.com","uncensoredleak.com","universfreebox.com","unlimitedfiles.xyz","urbanmilwaukee.com","urlaubspartner.net","venus-and-mars.com","vermangasporno.com","verywellhealth.com","victor-mochere.com","videos.porndig.com","videosinlevels.com","videosxxxputas.com","vintagepornfun.com","vintagepornnew.com","vintagesexpass.com","waitrosecellar.com","washingtonpost.com","watch.shout-tv.com","watchadsontape.com","wblaxmibhandar.com","weatherzone.com.au","web.livecricket.is","webloadedmovie.com","websitesbridge.com","werra-rundschau.de","wheatbellyblog.com","windowscentral.com","windowsmatters.com","winteriscoming.net","wohnungsboerse.net","woman.excite.co.jp","worldofpcgames.com","worldstreams.click","wormser-zeitung.de","www.cloudflare.com","www.primevideo.com","xbox360torrent.com","xda-developers.com","xn--kckzb2722b.com","xpressarticles.com","xxx-asian-tube.com","xxxanimemovies.com","yify-subtitles.org","youwatch-serie.com","yt-downloaderz.com","ytmp4converter.com","zxi.mytechroad.com","aachener-zeitung.de","abukabir.fawrye.com","abyssplay.pages.dev","academiadelmotor.es","adblockstreamtape.*","addtobucketlist.com","adultgamesworld.com","agrigentonotizie.it","aliendictionary.com","allafricangirls.net","allindiaroundup.com","alloaadvertiser.com","allporncartoons.com","almohtarif-tech.net","altadefinizione01.*","amateur-couples.com","amaturehomeporn.com","amazingtrannies.com","androidrepublic.org","angeloyeo.github.io","animesonlineshd.com","annoncesescorts.com","anonymous-links.com","anonymousceviri.com","app.link2unlock.com","app.studysmarter.de","aprenderquechua.com","arabianbusiness.com","ardrossanherald.com","arizonawildcats.com","arnaqueinternet.com","arrowheadaddict.com","artificialnudes.com","asiananimaltube.org","asianporntube69.com","audiobooks4soul.com","audiotruyenfull.com","bailbondsfinder.com","baltimoreravens.com","beautypackaging.com","beisbolinvernal.com","berliner-zeitung.de","bestmaturewomen.com","bigcockfreetube.com","bigsouthnetwork.com","blackenterprise.com","blog.cloudflare.com","bluemediadownload.*","bordertelegraph.com","bracknellnews.co.uk","brentwoodlive.co.uk","businessinsider.com","calculascendant.com","cambrevenements.com","canuckaudiomart.com","celebritynakeds.com","celebsnudeworld.com","certificateland.com","championpeoples.com","chawomenshockey.com","chicagosportshq.com","chubbypornmpegs.com","citationmachine.net","civilenggforall.com","classicpornbest.com","classicpornvids.com","clevelandbrowns.com","clydebankpost.co.uk","collegeteentube.com","columbiacougars.com","columbiatribune.com","comicsxxxgratis.com","commande.rhinov.pro","commsbusiness.co.uk","comofuncionaque.com","compilationtube.xyz","comprovendolibri.it","concealednation.org","consigliatodanoi.it","couponsuniverse.com","courier-journal.com","coworkingczerska.pl","crackedsoftware.biz","creativebusybee.com","crossdresserhub.com","crosswordsolver.com","crystal-launcher.pl","custommapposter.com","daddyfuckmovies.com","dailycommercial.com","dailyjobposting.xyz","dailymaverick.co.za","dartmouthsports.com","der-betze-brennt.de","descargatepelis.com","deseneledublate.com","desktopsolution.org","detroitjockcity.com","dev.fingerprint.com","developerinsider.co","diariodemallorca.es","diarioeducacion.com","dichvureviewmap.com","diendancauduong.com","digitalfernsehen.de","digitalstudiome.com","divinelifestyle.com","divxfilmeonline.net","dktechnicalmate.com","download.megaup.net","dubipc.blogspot.com","dynamicminister.net","dziennikbaltycki.pl","dziennikpolski24.pl","dziennikzachodni.pl","edmontonjournal.com","elamigosedition.com","ellibrepensador.com","embed.tmp-url.pro>>","en-thunderscans.com","erotic-beauties.com","eveningnews24.co.uk","eventiavversinews.*","expresskaszubski.pl","fakenhamtimes.co.uk","falkirkherald.co.uk","fansubseries.com.br","fatblackmatures.com","faucetcaptcha.co.in","felicetommasino.com","fifaultimateteam.it","filmeonline2018.net","filmesonlinehd1.org","firstasianpussy.com","footballfancast.com","footballtransfer.ru","fortnitetracker.com","fplstatistics.co.uk","franceprefecture.fr","free-trannyporn.com","freecoursesites.com","freecoursesonline.*","freegamescasual.com","freeindianporn.mobi","freeindianporn2.com","freeplayervideo.com","freesexvideos24.com","freetarotonline.com","frustfrei-lernen.de","fuckmonstercock.com","fuckslutsonline.com","futura-sciences.com","gagaltotal666.my.id","gallant-matures.com","gamecocksonline.com","games.bradenton.com","games.dailymail.com","games.fresnobee.com","games.heraldsun.com","games.sunherald.com","gazetawroclawska.pl","gazetteherald.co.uk","gazetteseries.co.uk","generacionretro.net","gesund-vital.online","gfilex.blogspot.com","global.novelpia.com","gloswielkopolski.pl","goarmywestpoint.com","godrakebulldogs.com","godrakebulldogs.net","goodnewsnetwork.org","hailfloridahail.com","halesowennews.co.uk","hardcorelesbian.xyz","hardwarezone.com.sg","hardwoodhoudini.com","hartvannederland.nl","haus-garten-test.de","haveyaseenjapan.com","hawaiiathletics.com","hayamimi-gunpla.com","healthbeautybee.com","helpnetsecurity.com","hentai-mega-mix.com","hentaianimezone.com","hentaisexuality.com","heraldmailmedia.com","hieunguyenphoto.com","highdefdiscnews.com","hindimatrashabd.com","hindimearticles.net","hindimoviesonline.*","historicaerials.com","hmc-id.blogspot.com","hollandsentinel.com","home-xxx-videos.com","homesandgardens.com","horseshoeheroes.com","hotbeautyhealth.com","hqhardcoreporno.com","ianrequireadult.com","ilbolerodiravel.org","ilkleygazette.co.uk","independentmail.com","indianpornvideo.org","individualogist.com","ingyenszexvideok.hu","insidertracking.com","insidetheiggles.com","interculturalita.it","iptvxtreamcodes.com","itsecuritynews.info","iulive.blogspot.com","jacquieetmichel.net","japanesexxxporn.com","jessicaclearout.com","joguinhosgratis.com","journalstandard.com","justcastingporn.com","justsexpictures.com","k-statefootball.net","k-statefootball.org","kentstatesports.com","kingjamesgospel.com","kingsofkauffman.com","kissmaturestube.com","klettern-magazin.de","kreuzwortraetsel.de","kstateathletics.com","ladypopularblog.com","lawweekcolorado.com","learnchannel-tv.com","legionpeliculas.org","legionprogramas.org","leitesculinaria.com","lemino.docomo.ne.jp","letrasgratis.com.ar","limiteddollqjc.shop","lindalastattack.com","livetv.moviebite.cc","livingstondaily.com","localizaagencia.com","lufkindailynews.com","m.economictimes.com","m.jobinmeghalaya.in","marketrevolution.eu","masashi-blog418.com","maturepornphoto.com","measuringflower.com","mediatn.cms.nova.cz","meeting.tencent.com","meicho.marcsimz.com","miamiairportcam.com","miamibeachradio.com","midweekherald.co.uk","migliori-escort.com","mikaylaarealike.com","mindmotion93y8.shop","minecraftraffle.com","minhaconexao.com.br","minutemirror.com.pk","mittelbayerische.de","mobilesexgamesx.com","montrealgazette.com","morinaga-office.net","motherandbaby.co.uk","movies-watch.com.pk","multicanaistt.space","mycentraljersey.com","myhentaigallery.com","mynaturalfamily.com","myreadingmanga.info","norwichbulletin.com","noticiascripto.site","nottinghamworld.com","novelsparadise.site","nurparatodos.com.ar","octavestreaming.com","oldgrannylovers.com","onlinefetishporn.cc","opencrude.github.io","opisanie-kartin.com","orangespotlight.com","outdoor-magazin.com","painting-planet.com","parasportontario.ca","parrocchiapalata.it","pcgamebenchmark.com","peopleenespanol.com","petitegirlsnude.com","pharmaguideline.com","phoenixnewtimes.com","phonereviewinfo.com","pickleballclubs.com","picspornamateur.com","planetminecraft.com","platform.autods.com","play.dictionary.com","play.geforcenow.com","play.mylifetime.com","play.playkrx18.site","player.popfun.co.uk","player.uwatchfree.*","pompanobeachcam.com","poradyiwskazowki.pl","pornjapanesesex.com","pornocolegialas.org","pornocolombiano.net","pornosubtitula2.com","pornstarsadvice.com","portmiamiwebcam.com","porttampawebcam.com","pranarevitalize.com","procyclingstats.com","protege-torrent.com","psychology-spot.com","quest.to-travel.net","raccontivietati.com","radio-australia.org","radio-osterreich.at","radiosantaclaus.com","radiotormentamx.com","rangersreview.co.uk","redowlanalytics.com","relampagomovies.com","reneweconomy.com.au","richmondspiders.com","ripplestream4u.shop","rojadirectaenhd.net","rojadirectatvlive.*","romanticlesbian.com","rundschau-online.de","rysafe.blogspot.com","samurai.wordoco.com","santacruzforums.com","santoinferninho.com","savingsomegreen.com","scansatlanticos.com","scholarshiplist.org","schrauben-normen.de","secondhandsongs.com","sempredirebanzai.it","sempreupdate.com.br","serieshdpormega.com","seriezloaded.com.ng","setsuyakutoushi.com","sex-free-movies.com","shogaisha-shuro.com","shogaisha-techo.com","shreveporttimes.com","silveradosierra.com","sixsistersstuff.com","skidrowreloaded.com","slingshotforums.com","smartkhabrinews.com","snowblowerforum.com","snowmobileforum.com","snowmobileworld.com","soap2day-online.com","soccerfullmatch.com","soccerworldcup.me>>","sociologicamente.it","somerset-life.co.uk","somulhergostosa.com","sourcingjournal.com","sousou-no-frieren.*","southcoasttoday.com","spa.center.ivof.com","sportitalialive.com","sportowefakty.wp.pl","sportzonline.site>>","spotidownloader.com","ssdownloader.online","standardmedia.co.ke","stealthoptional.com","stormininnorman.com","storynavigation.com","stoutbluedevils.com","stream.offidocs.com","stream.pkayprek.com","streamadblockplus.*","streamcasthub.store","streamshunters.eu>>","streamtapeadblock.*","summarynetworks.com","supermotojunkie.com","susanexpectcare.com","sussexexpress.co.uk","suzukiatvforums.com","svetatnazdraveto.bg","sweetadult-tube.com","tainio-mania.online","tamilfreemp3songs.*","tapewithadblock.org","teachersupdates.net","technicalline.store","tekniikanmaailma.fi","telecharger-igli4.*","thebalancemoney.com","theberserkmanga.com","theboltonnews.co.uk","thecrazytourist.com","thedailyjournal.com","theglobeandmail.com","themehospital.co.uk","themepluginblog.com","thenorthwestern.com","theoaklandpress.com","therecordherald.com","thesaltysoldier.com","thesimsresource.com","thesmokingcuban.com","thetorquereport.com","thewatchseries.live","throwsmallstone.com","timesnowmarathi.com","timesrecordnews.com","timmaybealready.com","tiz-cycling-live.io","tophentaicomics.com","toptenknowledge.com","totalfuckmovies.com","transexuales.gratis","trendsderzukunft.de","trucs-et-astuces.co","tubepornclassic.com","tubevintageporn.com","turkishseriestv.net","turtleboysports.com","tutorialsduniya.com","tw-hkt.blogspot.com","uktvplay.uktv.co.uk","ultimate-guitar.com","urbandictionary.com","usinger-anzeiger.de","utahstateaggies.com","valleyofthesuns.com","vickisaveworker.com","vinylcollective.com","vip.stream101.space","virtualdinerbot.com","vitadacelebrita.com","wallpaperaccess.com","watch-movies.com.pk","watchlostonline.net","watchmonkonline.com","watchmoviesrulz.com","watchonlinemovie.pk","wearesunderland.com","webhostingoffer.org","weneverbeenfree.com","weristdeinfreund.de","windows-7-forum.net","winit.heatworld.com","wintools.poziel.dev","witneygazette.co.uk","woffordterriers.com","worcesternews.co.uk","worldstarhiphop.com","worldtravelling.com","www2.tmyinsight.net","xhamsterdeutsch.xyz","xn--nbkw38mlu2a.com","xnxx-downloader.net","xnxx-sex-videos.com","xxxhentaimovies.com","yaoimangaonline.com","yellowblissroad.com","yeovilexpress.co.uk","yorkshirelife.co.uk","yorkshirepost.co.uk","your-daily-girl.com","youramateurporn.com","youramateurtube.com","yourlifeupdated.net","youtubedownloader.*","zeeplayer.pages.dev","25yearslatersite.com","2adultflashgames.com","acienciasgalilei.com","adult-sex-gamess.com","adultdvdparadise.com","akatsuki-no-yona.com","allcelebritywiki.com","allcivilstandard.com","allnewindianporn.com","aman-dn.blogspot.com","amateurebonypics.com","amateuryoungpics.com","analysis-chess.io.vn","androidapkmodpro.com","androidauthority.com","androidtunado.com.br","angolopsicologia.com","animalextremesex.com","apenasmaisumyaoi.com","aquiyahorajuegos.net","aroundthefoghorn.com","aspdotnet-suresh.com","augustachronicle.com","ayobelajarbareng.com","ayrshire-today.co.uk","badassdownloader.com","bailiwickexpress.com","banglachotigolpo.xyz","bestmp3converter.com","bestshemaleclips.com","bigtitsporn-tube.com","birmingham-now.co.uk","blackwoodacademy.org","bloggingawaydebt.com","bloggingguidance.com","boainformacao.com.br","bogowieslowianscy.pl","bollywoodshaadis.com","boxofficebusiness.in","br.nacaodamusica.com","broncosportforum.com","browardpalmbeach.com","bucksfreepress.co.uk","bustyshemaleporn.com","cachevalleydaily.com","canberratimes.com.au","captcha-delivery.com","cartoonstvonline.com","cartoonvideos247.com","centralboyssp.com.br","centralfifetimes.com","charlestoughrace.com","chasingthedonkey.com","climbingtalshill.com","commercialappeal.com","consiglietrucchi.com","coolmath4parents.com","crackstreamshd.click","creators.nafezly.com","cumnockchronicle.com","dailygrindonline.net","dairylandexpress.com","davidsonbuilders.com","decorativemodels.com","deliciousmagazine.pl","demonyslowianskie.pl","derbyshirelife.co.uk","derricknationtop.com","descargaseriestv.com","diglink.blogspot.com","divxfilmeonline.tv>>","djsofchhattisgarh.in","docs.fingerprint.com","donna-cerca-uomo.com","dorsetmagazine.co.uk","downloadfilm.website","dunfermlinepress.com","durhamopenhouses.com","ear-phone-review.com","edivaldobrito.com.br","educationbluesky.com","embed.hideiframe.com","escort-in-italia.com","essen-und-trinken.de","eurostreaming.casino","eveshamjournal.co.uk","exmouthjournal.co.uk","extremereportbot.com","fairforexbrokers.com","falmouthpacket.co.uk","famosas-desnudas.org","fastpeoplesearch.com","filmeserialegratis.*","filmpornofrancais.fr","finanznachrichten.de","finding-camellia.com","fitbook-magazine.com","fle-5r8dchma-moo.com","football-ukraine.com","foreverconscious.com","forexwikitrading.com","forge.plebmasters.de","forum.lolesporte.com","forum.thresholdx.net","fotbolltransfers.com","fr.streamon-sport.ru","free-sms-receive.com","freebigboobsporn.com","freelistenonline.com","freemagazinespdf.com","freemedicalbooks.org","freepatternsarea.com","freereadnovel.online","freeromsdownload.com","freestreams-live.*>>","freethailottery.live","freshshemaleporn.com","fullywatchonline.com","funeral-memorial.com","gaget.hatenablog.com","games.abqjournal.com","games.dallasnews.com","games.denverpost.com","games.kansascity.com","games.sixtyandme.com","games.wordgenius.com","gardeningknowhow.com","gearingcommander.com","gesundheitsfrage.net","getfreesmsnumber.com","giuseppegravante.com","giveawayoftheday.com","givemenbastreams.com","googledrivelinks.com","gourmetsupremacy.com","greatestshemales.com","greenvilleonline.com","griffinathletics.com","hackingwithreact.com","hackneygazette.co.uk","halifaxcourier.co.uk","hampshire-life.co.uk","harboroughmail.co.uk","hartlepoolmail.co.uk","hds-streaming-hd.com","headlinepolitics.com","heartofvicksburg.com","heartrainbowblog.com","heartsstandard.co.uk","heresyoursavings.com","hexham-courant.co.uk","highheelstrample.com","historichorizons.com","hodgepodgehippie.com","hofheimer-zeitung.de","home-made-videos.com","homehobbiesdaily.com","homestratosphere.com","hornyconfessions.com","hostingreviews24.com","hotjapaneseshows.com","huffingtonpost.co.uk","hypelifemagazine.com","ilfordrecorder.co.uk","immobilienscout24.de","inkworldmagazine.com","intereseducation.com","irresistiblepets.net","italiadascoprire.net","itpassportgokaku.com","jemontremonminou.com","jessicayeahcatch.com","jlwranglerforums.com","johnbeyondnation.com","juliaeachsomeone.com","k-stateathletics.com","kachelmannwetter.com","karaoke4download.com","karaokegratis.com.ar","lacronicabadajoz.com","lancashirelife.co.uk","laopiniondemalaga.es","laopiniondemurcia.es","laopiniondezamora.es","largescaleforums.com","latinatemptation.com","laweducationinfo.com","lazytranslations.com","lemonsqueezyhome.com","lempaala.ideapark.fi","lesbianvideotube.com","letemsvetemapplem.eu","letsworkremotely.com","link.djbassking.live","linksdegrupos.com.br","live-tv-channels.org","liveonlinesports.net","lostcoastoutpost.com","main.sportswordz.com","malverngazette.co.uk","maps.blitzortung.org","maryspecialwatch.com","maturepornjungle.com","maturewomenfucks.com","mauiinvitational.com","medicalstudyzone.com","mein-kummerkasten.de","milforddailynews.com","milfordmercury.co.uk","monkeyanimalporn.com","morganhillwebcam.com","motorbikecatalog.com","motorcitybengals.com","motorsport-total.com","movieloversworld.com","moviemakeronline.com","moviesubtitles.click","mujeresdesnudas.club","mustardseedmoney.com","mylivewallpapers.com","mypace.sasapurin.com","myperfectweather.com","mypussydischarge.com","myuploadedpremium.de","naughtymachinima.com","newhamrecorder.co.uk","neworleanssaints.com","newsonthegotoday.com","nibelungen-kurier.de","northernfarmer.co.uk","notebookcheck-cn.com","notebookcheck-hu.com","notebookcheck-ru.com","notebookcheck-tr.com","nuovo.vidplayer.live","nutraingredients.com","odkrywamyzakryte.com","onechicagocenter.com","online-xxxmovies.com","onlinegrannyporn.com","oraridiapertura24.it","pandadevelopment.net","pasadenastarnews.com","pcgamez-download.com","peeblesshirenews.com","pembrokeobserver.com","pesprofessionals.com","petbook-magazine.com","pipocamoderna.com.br","plagiarismchecker.co","planetaminecraft.com","platform.twitter.com","play.doramasplus.net","player.amperwave.net","player.smashy.stream","playstationhaber.com","popularmechanics.com","porlalibreportal.com","pornhub-sexfilme.net","portnassauwebcam.com","presentation-ppt.com","prismmarketingco.com","pro.iqsmartgames.com","psychologyjunkie.com","pussymaturephoto.com","radiocountrylive.com","ragnarokscanlation.*","ranaaclanhungary.com","readcomicsonline.lol","redensarten-index.de","relogioonline.com.br","remotejobzone.online","reviewingthebrew.com","rhein-main-presse.de","rinconpsicologia.com","rockpapershotgun.com","roemische-zahlen.net","rojadirectaenvivo.pl","roms-telecharger.com","salamanca24horas.com","savespendsplurge.com","schoolgirls-asia.org","schwaebische-post.de","scoutmotorsforum.com","securegames.iwin.com","sexypornpictures.org","sidmouthherald.co.uk","silveradoevforum.com","slateownersforum.com","sloughobserver.co.uk","socialmediagirls.com","socket.pearsoned.com","solomaxlevelnewbie.*","southbendtribune.com","sportstohfa.online>>","springfieldforum.com","starkroboticsfrc.com","statesmanjournal.com","steamunderground.net","stevenfamilyedge.com","stream.nbcsports.com","streamingcommunity.*","strtapewithadblock.*","sudburymercury.co.uk","superfastrelease.xyz","superpackpormega.com","swietaslowianskie.pl","switchbacktravel.com","tainguyenmienphi.com","tasteandtellblog.com","telephone-soudan.com","teluguonlinemovies.*","telugusexkathalu.com","the-daily-record.com","thedailyreporter.com","thefappeningblog.com","thefastlaneforum.com","thegatewaypundit.com","thekitchenmagpie.com","theleafchronicle.com","theoldhamtimes.co.uk","thepublicopinion.com","thescottishsun.co.uk","thesimplifydaily.com","tinyqualityhomes.org","tomb-raider-king.com","totallysnookered.com","totalsportek1000.com","toyoheadquarters.com","tracylocalschool.com","trueachievements.com","tutorialforlinux.com","udemy-downloader.com","unblockedgames.world","underground.tboys.ro","utahsweetsavings.com","utepminermaniacs.com","ver-comics-porno.com","ver-mangas-porno.com","videoszoofiliahd.com","vintageporntubes.com","viralviralvideos.com","virgo-horoscopes.com","visualcapitalist.com","wallstreet-online.de","watchallchannels.com","watchcartoononline.*","watchgameofthrones.*","watchsuitsonline.net","watchtheofficetv.com","weekendletters.store","wegotthiscovered.com","weihnachts-filme.com","whats-on-netflix.com","whitehavennews.co.uk","wife-home-videos.com","wiltshiretimes.co.uk","wirtualnynowydwor.pl","worldgirlsportal.com","www.digitalocean.com","yourhomemadetube.com","youtube-nocookie.com","yummytummyaarthi.com","zakupy-czterykaty.pl","1337x.ninjaproxy1.com","3dassetcollection.com","3dprintersforum.co.uk","ableitungsrechner.net","ad-itech.blogspot.com","airportseirosafar.com","airsoftmilsimnews.com","allgemeine-zeitung.de","ar-atech.blogspot.com","arabamob.blogspot.com","arrisalah-jakarta.com","banburyguardian.co.uk","banglachoti-story.com","bibliotecadecorte.com","bigbuttshubvideos.com","blackchubbymovies.com","blackmaturevideos.com","blasianluvforever.com","blog.motionisland.com","bournemouthecho.co.uk","branditechture.agency","brandstofprijzen.info","broncathleticfund.com","brutalanimalsfuck.com","bucetaspeludas.com.br","business-standard.com","calculator-online.net","cancer-horoscopes.com","cantondailyledger.com","celebritydeeplink.com","charlessheimprove.com","chesterstandard.co.uk","collinsdictionary.com","comentariodetexto.com","community-scripts.org","conselhosetruques.com","coolmath4teachers.com","cotswoldjournal.co.uk","courierpostonline.com","course-downloader.com","daddylivestream.com>>","dailyvideoreports.net","daventryexpress.co.uk","davescomputertips.com","derbyshiretimes.co.uk","desitab69.sextgem.com","desmoinesregister.com","destakenewsgospel.com","deutschpersischtv.com","diarioinformacion.com","dirtyyoungbitches.com","disneyfashionista.com","download.yasir252.com","downloadcursos.gratis","dragontranslation.com","dragontranslation.net","dragontranslation.org","dunmowbroadcast.co.uk","easyworldbusiness.com","elcriticodelatele.com","electricalstudent.com","ellwoodcityledger.com","embraceinnerchaos.com","envato-downloader.com","eroticmoviesonline.me","errotica-archives.com","essexcountynews.co.uk","exchangeandmart.co.uk","expressilustrowany.pl","filemoon-59t9ep5j.xyz","filemoon-nv2xl8an.xyz","filmpornoitaliano.org","fitting-it-all-in.com","foodsdictionary.co.il","forestryjournal.co.uk","free-3dtextureshd.com","free-famous-toons.com","freebulksmsonline.com","freefatpornmovies.com","freepikdownloader.com","freepressseries.co.uk","friedrichshainblog.de","froheweihnachten.info","gadgetguideonline.com","games.bostonglobe.com","games.centredaily.com","games.dailymail.co.uk","games.greatergood.com","games.miamiherald.com","games.puzzlebaron.com","games.startribune.com","games.theadvocate.com","games.theolympian.com","games.triviatoday.com","gbadamud.blogspot.com","gemini-horoscopes.com","generalpornmovies.com","gentiluomodigitale.it","gentlemansgazette.com","giantshemalecocks.com","giessener-anzeiger.de","girlfuckgalleries.com","glamourxxx-online.com","gmuender-tagespost.de","googlearth.selva.name","goprincetontigers.com","greatfallstribune.com","greenwichmeantime.com","guardian-series.co.uk","hackedonlinegames.com","halsteadgazette.co.uk","heraldtimesonline.com","hersfelder-zeitung.de","higherorlowergame.com","hillingdontimes.co.uk","hochheimer-zeitung.de","hoegel-textildruck.de","hollywoodreporter.com","hot-teens-movies.mobi","hotmarathistories.com","howtoblogformoney.net","html5.gamemonetize.co","hungarianhardstyle.hu","iamflorianschulze.com","imasdk.googleapis.com","impartialreporter.com","indiansexstories2.net","indratranslations.com","inmatesearchidaho.com","insideeducation.co.za","jacquieetmicheltv.net","jemontremasextape.com","jessicachoosemake.com","journaldemontreal.com","journey.to-travel.net","jsugamecocksports.com","juninhoscripts.com.br","kana-mari-shokudo.com","kstatewomenshoops.com","kstatewomenshoops.net","kstatewomenshoops.org","labelandnarrowweb.com","learnodo-newtonic.com","lebensmittelpraxis.de","ledburyreporter.co.uk","lesbianfantasyxxx.com","lincolnshireworld.com","lingeriefuckvideo.com","live-sport.duktek.pro","loritrainingstate.com","lycomingathletics.com","majalahpendidikan.com","malaysianwireless.com","mangaplus.shueisha.tv","mavericktruckclub.com","megashare-website.com","meuplayeronlinehd.com","midlandstraveller.com","midwestconference.org","mimaletadepeliculas.*","mmoovvfr.cloudfree.jp","motorsport.uol.com.br","musvozimbabwenews.com","mysflink.blogspot.com","nationalgeographic.fr","niederschlagsradar.de","nobledicion.yoveo.xyz","note.sieuthuthuat.com","notformembersonly.com","oberschwaben-tipps.de","onepiecemangafree.com","onlinetntextbooks.com","onlinewatchmoviespk.*","ovcdigitalnetwork.com","paradiseislandcam.com","partner.nonamejose.sx","pcmap.place.naver.com","pcso-lottoresults.com","peiner-nachrichten.de","pelotalibrevivo.net>>","petersfieldpost.co.uk","philippinenmagazin.de","photovoltaikforum.com","pickleballleagues.com","pisces-horoscopes.com","platform.adex.network","portbermudawebcam.com","primapaginamarsala.it","printablecreative.com","prod.hydra.sophos.com","providencejournal.com","quinnipiacbobcats.com","qul-de.translate.goog","radioitaliacanada.com","radioitalianmusic.com","redbluffdailynews.com","reddit-streams.online","redheaddeepthroat.com","redirect.dafontvn.com","revistaapolice.com.br","romfordrecorder.co.uk","salzgitter-zeitung.de","santacruzsentinel.com","santafenewmexican.com","scotlandrugbynews.com","scriptgrowagarden.com","scrubson.blogspot.com","scrumpoker-online.org","sex-amateur-clips.com","shortgoo.blogspot.com","showdownforrelief.com","silveradocheyenne.org","sinnerclownceviri.net","skorpion-horoskop.com","smartcarofamerica.com","smartwebsolutions.org","snapinstadownload.xyz","snowboardingforum.com","softwarecrackguru.com","softwaredescargas.com","solomax-levelnewbie.*","solopornoitaliani.xxx","sonymobilityforum.com","southsideshowdown.com","southwalesargus.co.uk","southwestfarmer.co.uk","soziologie-politik.de","stablediffusionxl.com","startupjobsportal.com","steamcrackedgames.com","stourbridgenews.co.uk","stratolinerdeluxe.com","stream.hownetwork.xyz","streaming-community.*","streamingcommunityz.*","studyinghuman6js.shop","supertelevisionhd.com","survivalistboards.com","symboleslowianskie.pl","tapeadvertisement.com","tarjetarojaenvivo.lat","tarjetarojatvonline.*","taurus-horoscopes.com","taurus.topmanhuas.org","tech.trendingword.com","techbook-magazine.com","texteditor.nsspot.net","thecakeboutiquect.com","thedigitaltheater.com","thefightingcock.co.uk","thefreedictionary.com","thegnomishgazette.com","thenews-messenger.com","thenorthernecho.co.uk","theprofoundreport.com","thesavvyexplorers.com","thetruthaboutcars.com","thewebsitesbridge.com","thisiswiltshire.co.uk","thurrockgazette.co.uk","timesheraldonline.com","timesnewsgroup.com.au","tipsandtricksarab.com","torrentdofilmeshd.net","towheaddeepthroat.com","translate.zolatau.com","travelingformiles.com","tudo-para-android.com","ukiahdailyjournal.com","unsurcoenlasombra.com","vdl.np-downloader.com","virtualstudybrain.com","visaliatimesdelta.com","voyeur-pornvideos.com","walterprettytheir.com","warwickshireworld.com","watch-movies.com.pk>>","watch.foodnetwork.com","watchcartoonsonline.*","watchfreejavonline.co","watchkobestreams.info","watchonlinemoviespk.*","watchporninpublic.com","watchseriesstream.com","watfordobserver.co.uk","wausaudailyherald.com","weihnachts-bilder.org","wetterauer-zeitung.de","whisperingauroras.com","whittierdailynews.com","wiesbadener-kurier.de","wirtualnelegionowo.pl","wisbechstandard.co.uk","worksopguardian.co.uk","worldwidestandard.net","www.bankofamerica.com","www.dailymotion.com>>","xn--mlaregvle-02af.nu","yoima.hatenadiary.com","yoima2.hatenablog.com","zone-telechargement.*","123movies-official.net","1plus1plus1equals1.net","45er-de.translate.goog","acervodaputaria.com.br","adelaidepawnbroker.com","aimasummd.blog.fc2.com","allevertakstream.space","allisonargueworker.com","androidecuatoriano.xyz","anguscountyworld.co.uk","appstore-discounts.com","arbitrarydecisions.com","arianathankspecial.com","automobile-catalog.com","batterypoweronline.com","best4hack.blogspot.com","bestialitysextaboo.com","bicesteradvertiser.net","biggleswadetoday.co.uk","blackamateursnaked.com","blackpoolgazette.co.uk","borehamwoodtimes.co.uk","brunettedeepthroat.com","buxtonadvertiser.co.uk","canadianunderwriter.ca","canzoni-per-bambini.it","cartoonporncomics.info","caseyimpactstation.com","celebritymovieblog.com","chillicothegazette.com","clixwarez.blogspot.com","cloudorchestranova.com","comandotorrentshds.org","conceptoweb-studio.com","cosmonova-broadcast.tv","cotravinh.blogspot.com","cpopchanelofficial.com","currencyconverterx.com","currentrecruitment.com","dads-banging-teens.com","databasegdriveplayer.*","dewsburyreporter.co.uk","digitalbeautybabes.com","digitalcameraworld.com","discover.futureplc.com","downloadfreecourse.com","drop.carbikenation.com","dtupgames.blogspot.com","eastlothiancourier.com","ecommercewebsite.store","einewelteinezukunft.de","electriciansforums.net","elektrobike-online.com","elizabeth-mitchell.org","enciclopediaonline.com","eu-proxy.startpage.com","eurointegration.com.ua","exgirlfriendmarket.com","expatexplorer.hsbc.com","ezaudiobookforsoul.com","f150lightningforum.com","filmeserialeonline.org","finanzasdomesticas.com","freelancerartistry.com","freepic-downloader.com","freepik-downloader.com","ftlauderdalewebcam.com","games.besthealthmag.ca","games.heraldonline.com","games.islandpacket.com","games.journal-news.com","games.readersdigest.ca","garylargeavailable.com","gazetteandherald.co.uk","gdl.freegogpcgames.xyz","gewinnspiele-markt.com","gifhorner-rundschau.de","golink.bloggerishyt.in","greatbritishlife.co.uk","hentai-cosplay-xxx.com","hentai-vl.blogspot.com","hiraethtranslation.com","hockeyfantasytools.com","hopsion-consulting.com","housethathankbuilt.com","hucknalldispatch.co.uk","illustratemagazine.com","imagetwist.netlify.app","incontri-in-italia.com","indianpornvideo.online","insidekstatesports.com","insidekstatesports.net","insidekstatesports.org","internetradio-horen.de","irasutoya.blogspot.com","islingtongazette.co.uk","jacquieetmicheltv2.net","jamespatterncamera.com","jeepgladiatorforum.com","juegos.eleconomista.es","juneauharborwebcam.com","k-statewomenshoops.com","k-statewomenshoops.net","k-statewomenshoops.org","lagacetadesalamanca.es","lecourrier-du-soir.com","links.totalsportekl.is","livefootballempire.com","living-magazines.co.uk","livingincebuforums.com","llanfairpwllgwyngy.com","lonestarconference.org","lowestoftjournal.co.uk","ludlowadvertiser.co.uk","m.bloggingguidance.com","marissasharecareer.com","marketplace.nvidia.com","masterpctutoriales.com","megadrive-emulator.com","megankiddifference.com","meteoregioneabruzzo.it","metrowestdailynews.com","mini.surveyenquete.net","moneywar2.blogspot.com","muleriderathletics.com","nathanmichaelphoto.com","newbookmarkingsite.com","news-journalonline.com","nicolehappyoutside.com","nilopolisonline.com.br","northamptonchron.co.uk","northnorfolknews.co.uk","obutecodanet.ig.com.br","oeffnungszeitenbuch.de","onlinetechsamadhan.com","onlinevideoconverter.*","opiniones-empresas.com","oracleerpappsguide.com","originalindianporn.com","osint-info.netlify.app","paginadanoticia.com.br","palmbeachdailynews.com","philadelphiaeagles.com","pianetamountainbike.it","pittsburghpanthers.com","plagiarismdetector.net","play.discoveryplus.com","pontiacdailyleader.com","portstthomaswebcam.com","poweredbycovermore.com","praxis-jugendarbeit.de","principiaathletics.com","puzzles.standard.co.uk","puzzles.sunjournal.com","radioamericalatina.com","readingchronicle.co.uk","redlandsdailyfacts.com","repositoratacadao.cyou","republicain-lorrain.fr","rubyskitchenrecipes.uk","salisburyjournal.co.uk","salmonfishingforum.com","saturnoutlookforum.net","schwarzwaelder-bote.de","scorpio-horoscopes.com","sexyasianteenspics.com","shannoncoldalready.com","smallpocketlibrary.com","smartfeecalculator.com","sms-receive-online.com","snowmobilefanatics.com","southendstandard.co.uk","stornowaygazette.co.uk","strangernervousql.shop","stuttgarter-zeitung.de","supermarioemulator.com","tastefullyeclectic.com","tatacommunications.com","techieway.blogspot.com","thatballsouttahere.com","the-military-guide.com","thecartoonporntube.com","thehouseofportable.com","thewestonmercury.co.uk","tipsandtricksjapan.com","tipsandtrickskorea.com","totalsportek1000.com>>","turkishaudiocenter.com","tutoganga.blogspot.com","tvchoicemagazine.co.uk","unity3diy.blogspot.com","universityequality.com","wakefieldexpress.co.uk","watchdocumentaries.com","watchthematch.online>>","webcreator-journal.com","welsh-dictionary.ac.uk","westerntelegraph.co.uk","whitchurchherald.co.uk","winprivacy.nx1xlab.dev","xhamster-sexvideos.com","youfiles.herokuapp.com","yourdesignmagazine.com","zeeebatch.blogspot.com","aachener-nachrichten.de","adblockeronstreamtape.*","ads-ti9ni4.blogspot.com","adultgamescollector.com","andoveradvertiser.co.uk","aquarius-horoscopes.com","arcade.dailygazette.com","architecturaldigest.com","asianteenagefucking.com","auto-motor-und-sport.de","barranquillaestereo.com","battlecreekenquirer.com","bestbondagevideos.com>>","bestpuzzlesandgames.com","betterbuttchallenge.com","bikyonyu-bijo-zukan.com","brasilsimulatormods.com","bridgwatermercury.co.uk","buerstaedter-zeitung.de","burlingtonfreepress.com","c--ix-de.translate.goog","careersatcouncil.com.au","claireguessthousand.com","cloudapps.herokuapp.com","columbiadailyherald.com","creditcardgenerator.com","currently.att.yahoo.com","dameungrrr.videoid.baby","destinationsjourney.com","dokuo666.blog98.fc2.com","dumbartonreporter.co.uk","edgedeliverynetwork.com","elperiodicodearagon.com","encurtador.postazap.com","entertainment-focus.com","escortconrecensione.com","eservice.directauto.com","eskiceviri.blogspot.com","examiner-enterprise.com","exclusiveindianporn.com","fantasysports.yahoo.com","fightforthealliance.com","footballtransfer.com.ua","fourchette-et-bikini.fr","freepornhdonlinegay.com","gamersdiscussionhub.com","games.mercedsunstar.com","games.pressdemocrat.com","games.sanluisobispo.com","games.star-telegram.com","giessener-allgemeine.de","greenocktelegraph.co.uk","hattiesburgamerican.com","heatherwholeinvolve.com","historyofroyalwomen.com","homeschoolgiveaways.com","ilgeniodellostreaming.*","influencersgonewild.com","insidekstatesports.info","integral-calculator.com","investmentwatchblog.com","iptvdroid1.blogspot.com","jefferycontrolmodel.com","juegosdetiempolibre.org","julieseatsandtreats.com","keysbrasil.blogspot.com","keywestharborwebcam.com","knutsfordguardian.co.uk","kutubistan.blogspot.com","lancasterguardian.co.uk","lancewhosedifficult.com","lansingstatejournal.com","laurelberninteriors.com","legendaryrttextures.com","linklog.tiagorangel.com","lirik3satu.blogspot.com","matthewhotelscience.com","megaplayer.bokracdn.run","metamani.blog15.fc2.com","miltonfriedmancores.org","ministryofsolutions.com","mobile-tracker-free.com","mobileweb.bankmellat.ir","morrisvillemustangs.com","mountainbike-magazin.de","mrfreemium.blogspot.com","myhomebook-magazine.com","naumburger-tageblatt.de","news-und-nachrichten.de","northdevongazette.co.uk","northwalespioneer.co.uk","northwichguardian.co.uk","nudeblackgirlfriend.com","nutraceuticalsworld.com","okuyami-information.com","onlinesoccermanager.com","osteusfilmestuga.online","pamelachangemission.com","pandajogosgratis.com.br","paradehomeandgarden.com","patriotathleticfund.com","pcoptimizedsettings.com","pepperlivestream.online","peterboroughtoday.co.uk","phonenumber-lookup.info","player.bestrapeporn.com","player.smashystream.com","player.tormalayalamhd.*","player.xxxbestsites.com","portaldosreceptores.org","portcanaveralwebcam.com","portstmaartenwebcam.com","poughkeepsiejournal.com","pramejarab.blogspot.com","predominantlyorange.com","premierfantasytools.com","prepared-housewives.com","privateindianmovies.com","programmingeeksclub.com","publicopiniononline.com","puzzles.pressherald.com","rebeccacostthousand.com","rebeccapracticeloss.com","receive-sms-online.info","rppk13baru.blogspot.com","searchenginereports.net","sexyteengirlfriends.net","sexywomeninlingerie.com","singlehoroskop-loewe.de","snowman-information.com","spacestation-online.com","standard-freeholder.com","stevenspointjournal.com","stowmarketmercury.co.uk","streamtapeadblockuser.*","swindonadvertiser.co.uk","talentstareducation.com","tech.pubghighdamage.com","texviewer.herokuapp.com","the-voice-of-germany.de","thechroniclesofhome.com","thehappierhomemaker.com","theinternettaughtme.com","thescottishfarmer.co.uk","thisisoxfordshire.co.uk","tips97tech.blogspot.com","traderepublic.community","travelbook-magazine.com","tutorialesdecalidad.com","valuable.hatenablog.com","verteleseriesonline.com","watchseries.unblocked.*","wiesbadener-tagblatt.de","wiltsglosstandard.co.uk","wimbledonguardian.co.uk","windowsaplicaciones.com","xxxjapaneseporntube.com","yourlocalguardian.co.uk","youtube4kdownloader.com","zonamarela.blogspot.com","zone-telechargement.ing","zoomtventertainment.com","720pxmovies.blogspot.com","abendzeitung-muenchen.de","advertiserandtimes.co.uk","afilmyhouse.blogspot.com","altebwsneno.blogspot.com","anime4mega-descargas.net","aspirapolveremigliori.it","ate60vs7zcjhsjo5qgv8.com","atlantichockeyonline.com","aussenwirtschaftslupe.de","basingstokegazette.co.uk","broadbottomvillage.co.uk","businesssoftwarehere.com","canonprintersdrivers.com","cardboardtranslation.com","celebrityleakednudes.com","childrenslibrarylady.com","cimbusinessevents.com.au","cle0desktop.blogspot.com","cloudcomputingtopics.net","cybertruckownersclub.com","democratandchronicle.com","dictionary.cambridge.org","dictionnaire-medical.net","dominican-republic.co.il","doncasterfreepress.co.uk","downloadtwittervideo.com","dsocker1234.blogspot.com","einrichtungsbeispiele.de","ellenpoliticalfollow.com","enfieldindependent.co.uk","fid-gesundheitswissen.de","freegrannypornmovies.com","freehdinterracialporn.in","ftlauderdalebeachcam.com","futbolenlatelevision.com","galaxytranslations10.com","gamershit.altervista.org","games.crosswordgiant.com","games.idahostatesman.com","games.thenewstribune.com","games.tri-cityherald.com","gcertificationcourse.com","general-anzeiger-bonn.de","greenbaypressgazette.com","hampshirechronicle.co.uk","hentaianimedownloads.com","hilfen-de.translate.goog","hormuz.data-tracking.net","hotmaturegirlfriends.com","inmatefindcalifornia.com","insurancebillpayment.net","intelligence-console.com","jacquieetmichelelite.com","jeanprofessorcentral.com","jennifereconomicgive.com","juegos.elnuevoherald.com","jumpmanclubbrasil.com.br","katherineschoolphone.com","lampertheimer-zeitung.de","largsandmillportnews.com","latribunadeautomocion.es","lauterbacher-anzeiger.de","lespassionsdechinouk.com","liveanimalporn.zooo.club","majorleaguepickleball.co","mansfieldnewsjournal.com","marshfieldnewsherald.com","mediapemersatubangsa.com","meine-anzeigenzeitung.de","minecraft-serverlist.net","moalm-qudwa.blogspot.com","montgomeryadvertiser.com","multivideodownloader.com","my-code4you.blogspot.com","northantstelegraph.co.uk","northernirelandworld.com","northsomersettimes.co.uk","nutraingredients-usa.com","nyangames.altervista.org","oberhessische-zeitung.de","personality-database.com","philly.arkadiumarena.com","photos-public-domain.com","play.mercadolivre.com.br","player.subespanolvip.com","polseksongs.blogspot.com","portevergladeswebcam.com","programasvirtualespc.net","puzzles.centralmaine.com","quelleestladifference.fr","redditchadvertiser.co.uk","renierassociatigroup.com","riprendiamocicatania.com","roadrunnersathletics.com","sandiegouniontribune.com","senaleszdhd.blogspot.com","shoppinglys.blogspot.com","smithandwessonforums.com","smotret-porno-onlain.com","socialanxietysupport.com","softdroid4u.blogspot.com","southwalesguardian.co.uk","stream.googleapiscdn.com","streetfighterv2forum.com","teresapoliticallearn.com","the-crossword-solver.com","thebharatexpressnews.com","thedesigninspiration.com","therelaxedhomeschool.com","thescarboroughnews.co.uk","thunderousintentions.com","tirumalatirupatiyatra.in","tivysideadvertiser.co.uk","tricountyindependent.com","unityassetcollection.com","upscaler.stockphotos.com","ustreasuryyieldcurve.com","verpeliculasporno.gratis","virginmediatelevision.ie","wandsworthguardian.co.uk","warringtonguardian.co.uk","watchdoctorwhoonline.com","wharfedaleobserver.co.uk","workproductivityinfo.com","www.youtube-nocookie.com","actionviewphotography.com","arabic-robot.blogspot.com","blog.receivefreesms.co.uk","braunschweiger-zeitung.de","bucyrustelegraphforum.com","burlingtoncountytimes.com","businessnamegenerator.com","caroloportunidades.com.br","christopheruntilpoint.com","constructionplacement.org","convert-case.softbaba.com","cooldns-de.translate.goog","ctrmarketingsolutions.com","depo-program.blogspot.com","derivative-calculator.net","devere-group-hongkong.com","devoloperxda.blogspot.com","dictionnaire.lerobert.com","fantasyfootballgeek.co.uk","fifties-beat.blogspot.com","fitnesshealtharticles.com","footballleagueworld.co.uk","fotografareindigitale.com","freeserverhostingweb.club","freewatchserialonline.com","game-kentang.blogspot.com","games.daytondailynews.com","games.gameshownetwork.com","games.lancasteronline.com","games.ledger-enquirer.com","games.moviestvnetwork.com","games.theportugalnews.com","gloucestershirelive.co.uk","harrogateadvertiser.co.uk","koume-in-huistenbosch.net","krankheiten-simulieren.de","lancashiretelegraph.co.uk","lancastereaglegazette.com","latribunadelpaisvasco.com","mega-hentai2.blogspot.com","messengernewspapers.co.uk","northwaleschronicle.co.uk","nutraingredients-asia.com","oeffentlicher-dienst.info","oneessentialcommunity.com","onepiece-manga-online.net","percentagecalculator.guru","peterboroughmatters.co.uk","pickleballteamleagues.com","pickleballtournaments.com","portclintonnewsherald.com","printedelectronicsnow.com","programmiedovetrovarli.it","projetomotog.blogspot.com","puzzles.independent.co.uk","realcanadiansuperstore.ca","receitasoncaseiras.online","rotherhamadvertiser.co.uk","sataniabatch.blogspot.com","schooltravelorganiser.com","scripcheck.great-site.net","searchmovie.wp.xdomain.jp","sentinelandenterprise.com","seogroup.bookmarking.info","silverpetticoatreview.com","softwaresolutionshere.com","sofwaremania.blogspot.com","storage.googleapiscdn.com","telenovelas-turcas.com.es","thebeginningaftertheend.*","thesouthernreporter.co.uk","transparentcalifornia.com","truesteamachievements.com","tucsitupdate.blogspot.com","ultimateninjablazingx.com","vercanalesdominicanos.com","vintage-erotica-forum.com","whatisareverseauction.com","xn--k9ja7fb0161b5jtgfm.jp","youtubemp3donusturucu.net","yusepjaelani.blogspot.com","a-b-f-dd-aa-bb-ccyh5my.fun","arena.gamesforthebrain.com","audiobookexchangeplace.com","avengerinator.blogspot.com","barefeetonthedashboard.com","barryanddistrictnews.co.uk","basseqwevewcewcewecwcw.xyz","bezpolitickekorektnosti.cz","bibliotecahermetica.com.br","bromsgroveadvertiser.co.uk","chelmsfordweeklynews.co.uk","collegefootballplayoff.com","cornerstoneconfessions.com","cotannualconference.org.uk","cuatrolatastv.blogspot.com","dinheirocursosdownload.com","downloads.sayrodigital.net","eastlondonadvertiser.co.uk","elperiodicoextremadura.com","eppingforestguardian.co.uk","flashplayer.fullstacks.net","former-railroad-worker.com","frankfurter-wochenblatt.de","funnymadworld.blogspot.com","games.bellinghamherald.com","games.everythingzoomer.com","greatyarmouthmercury.co.uk","helmstedter-nachrichten.de","html5.gamedistribution.com","interestingengineering.com","investigationdiscovery.com","jilliandescribecompany.com","kidderminstershuttle.co.uk","mailtool-de.translate.goog","motive213link.blogspot.com","musicbusinessworldwide.com","noticias.gospelmais.com.br","nutraingredients-latam.com","photoshopvideotutorial.com","puzzles.bestforpuzzles.com","quesonlosvaloreseticos.com","recetas.arrozconleche.info","redditsoccerstreams.name>>","ripleyfieldworktracker.com","riverdesdelatribuna.com.ar","sagittarius-horoscopes.com","skillmineopportunities.com","stroudnewsandjournal.co.uk","stuttgarter-nachrichten.de","sulocale.sulopachinews.com","thelastgamestandingexp.com","thetelegraphandargus.co.uk","tiendaenlinea.claro.com.ni","todoseriales1.blogspot.com","tokoasrimotedanpayet.my.id","tralhasvarias.blogspot.com","watchimpracticaljokers.com","whowantstuffs.blogspot.com","windowcleaningforums.co.uk","wisconsinrapidstribune.com","wolfenbuetteler-zeitung.de","wolfsburger-nachrichten.de","yorkshireeveningpost.co.uk","buckscountycouriertimes.com","chardandilminsternews.co.uk","charlottepilgrimagetour.com","choose.kaiserpermanente.org","cloud-computing-central.com","cointiply.arkadiumarena.com","constructionmethodology.com","cool--web-de.translate.goog","denbighshirefreepress.co.uk","domainregistrationtips.info","download.kingtecnologia.com","dramakrsubindo.blogspot.com","elperiodicomediterraneo.com","embed.nextgencloudtools.com","evlenmekisteyenbayanlar.net","flash-firmware.blogspot.com","games.myrtlebeachonline.com","ge-map-overlays.appspot.com","happypenguin.altervista.org","helensburghadvertiser.co.uk","iphonechecker.herokuapp.com","kathyinformationwhether.com","leightonbuzzardonline.co.uk","littlepandatranslations.com","lurdchinexgist.blogspot.com","newssokuhou666.blog.fc2.com","northumberlandgazette.co.uk","optionsprofitcalculator.com","parametric-architecture.com","pasatiemposparaimprimir.com","practicalpainmanagement.com","puzzles.crosswordsolver.org","redcarpet-fashionawards.com","redhillandreigatelife.co.uk","richardquestionbuilding.com","runcornandwidnesworld.co.uk","rupertisdivingintoocean.com","saffronwaldenreporter.co.uk","somersetcountygazette.co.uk","sztucznainteligencjablog.pl","thewestmorlandgazette.co.uk","timesofindia.indiatimes.com","watchfootballhighlights.com","watchmalcolminthemiddle.com","watchonlyfoolsandhorses.com","your-local-pest-control.com","zanesvilletimesrecorder.com","barkinganddagenhampost.co.uk","centrocommercialevulcano.com","conoscereilrischioclinico.it","correction-livre-scolaire.fr","economictimes.indiatimes.com","emperorscan.mundoalterno.org","games.springfieldnewssun.com","gps--cache-de.translate.goog","imagenesderopaparaperros.com","lizs-early-learning-spot.com","locurainformaticadigital.com","mimaletamusical.blogspot.com","net--tools-de.translate.goog","net--tours-de.translate.goog","pekalongan-cits.blogspot.com","publicrecords.netronline.com","skibiditoilet.yourmom.eu.org","springfieldspringfield.co.uk","teachersguidetn.blogspot.com","tekken8combo.kagewebsite.com","theeminenceinshadowmanga.com","watchonlinemovies.vercel.app","wattonandswaffhamtimes.co.uk","www-daftarharga.blogspot.com","youkaiwatch2345.blog.fc2.com","bayaningfilipino.blogspot.com","beautypageants.indiatimes.com","becclesandbungayjournal.co.uk","braintreeandwithamtimes.co.uk","counterstrike-hack.leforum.eu","dev-dark-blog.pantheonsite.io","dumfriesandgallowaylife.co.uk","educationtips213.blogspot.com","fun--seiten-de.translate.goog","hortonanderfarom.blogspot.com","jeremyparticipantanything.com","panlasangpinoymeatrecipes.com","pharmaceutical-technology.com","play.virginmediatelevision.ie","pressurewasherpumpdiagram.com","thefreedommatrix.blogspot.com","thetfordandbrandontimes.co.uk","thetottenhamindependent.co.uk","walkthrough-indo.blogspot.com","web--spiele-de.translate.goog","wojtekczytawh40k.blogspot.com","bordercountiesadvertizer.co.uk","clactonandfrintongazette.co.uk","comousarzararadio.blogspot.com","coolsoftware-de.translate.goog","hipsteralcolico.altervista.org","kryptografie-de.translate.goog","maldonandburnhamstandard.co.uk","mp3songsdownloadf.blogspot.com","noicetranslations.blogspot.com","oxfordlearnersdictionaries.com","pengantartidurkuh.blogspot.com","photo--alben-de.translate.goog","readgraphicnovels.blogspot.com","rheinische-anzeigenblaetter.de","thelibrarydigital.blogspot.com","touhoudougamatome.blog.fc2.com","watchcalifornicationonline.com","wwwfotografgotlin.blogspot.com","bitcoinminingforex.blogspot.com","cool--domains-de.translate.goog","pickcrackpasswords.blogspot.com","safeframe.googlesyndication.com","sozialversicherung-kompetent.de","utilidades.ecuadjsradiocorp.com","akihabarahitorigurasiseikatu.com","darlingtonandstocktontimes.co.uk","deletedspeedstreams.blogspot.com","freesoftpdfdownload.blogspot.com","games.games.newsgames.parade.com","insuranceloan.akbastiloantips.in","richmondandtwickenhamtimes.co.uk","situsberita2terbaru.blogspot.com","such--maschine-de.translate.goog","games.charlottegames.cnhinews.com","loadsamusicsarchives.blogspot.com","pythonmatplotlibtips.blogspot.com","ragnarokscanlation.opchapters.com","tw.xn--h9jepie9n6a5394exeq51z.com","hollywoodhinditracks2.blogspot.com","papagiovannipaoloii.altervista.org","softwareengineer-de.translate.goog","harwichandmanningtreestandard.co.uk","rojadirecta-tv-en-vivo.blogspot.com","thenightwithoutthedawn.blogspot.com","burnhamandhighbridgeweeklynews.co.uk","tenseishitaraslimedattaken-manga.com","wetter--vorhersage-de.translate.goog","wymondhamandattleboroughmercury.co.uk","hardware--entwicklung-de.translate.goog","sharpen-free-design-generator.netlify.app","a-b-c-d-e-f9jeats0w5hf22jbbxcrpnq37qq6nbxjwypsy.fun"];
+    const collectArglistRefIndices = (out, hn, r) => {
+        let l = 0, i = 0, d = 0;
+        let candidate = '';
+        while ( l < r ) {
+            i = l + r >>> 1;
+            candidate = scriptletHostnames[i];
+            d = hn.length - candidate.length;
+            if ( d === 0 ) {
+                if ( hn === candidate ) {
+                    out.add(i); break;
+                }
+                d = hn < candidate ? -1 : 1;
+            }
+            if ( d < 0 ) {
+                r = i;
+            } else {
+                l = i + 1;
+            }
+        }
+        return i + 1;
+    };
+    const indicesFromHostname = (out, hnDetails, suffix = '') => {
+        if ( hnDetails.hns.length === 0 ) { return; }
+        let r = scriptletHostnames.length;
+        for ( const hn of hnDetails.hns ) {
+            r = collectArglistRefIndices(out, `${hn}${suffix}`, r);
+        }
+        if ( $hasEntities$ ) {
+            let r = scriptletHostnames.length;
+            for ( const en of hnDetails.ens ) {
+                r = collectArglistRefIndices(out, `${en}${suffix}`, r);
+            }
+        }
+    };
+    const todoIndices = new Set();
+    indicesFromHostname(todoIndices, scriptletGlobals.origins[0]);
+    if ( $hasAncestors$ ) {
+        for ( const entry of scriptletGlobals.origins ) {
+            if ( entry.i === 0 ) { continue; }
+            indicesFromHostname(todoIndices, entry, '>>');
+        }
+    }
+    // Collect arglist references
+    if ( todoIndices.size ) {
+        const arglistRefs = /* 13433 */ ["2048","-2049","1962,1963","536","1119,1862","1860","1797","60","223","588,730","60,128","3133","128,492,612,893,1214,1215","265","1220,2308","1862","1390,2702,2703","60,612,924,3897","1863,2388","265","60,1576","265","265","265","2962","-61,-2049","3624,3625","62,521,622,630,2183","551,2904,2905","536,622","2141","1457","676,1864","265","3399","1146","2302","265,560,1976","243","646,1215,1280","1039","265","265","265","-264,-2956,-2957,2962","265","-2049,3204,3205,3206,3207,3208,3209,3210,3211,3212,4160,4161,4162,4163,4164,4165,4166","60","60,521,571,575,576,577,578,1862","128,1087,1088,1089,1090,1091,1092","265","3156","1119","521","1860","128,830","784","3414,3415","1862","1119","2073","60,128,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,237,521,1796,1797,1798,1864","518","237,238","60,2570","1962","243","543","243,550","543,571,706,929","237,558","128,2129","2147,2148,2149,2150","327,850","1576","734","4179","1119","508","265","60","60,563,1119,1863,2016,2017","-2049","-2049","128,612,893,1306,1861","3801","60,622","1962","60,893,1307","60,511,521","740,830","265","518","1064,1380","262,276,687,821,1962,1963","2938","-243,1452","265","60","62,1865","265,1962","128,536,543,645,893,1483","243","62,63,535","354,355","2662","3701","63","771,1885","62,771,3942,3943,3944,3945,3946,3947","1797","1863,2388","2005,3752","1863,2388","1866,3059","262","1254,3801","491,4068","265","793","550","492,622","60,1162","2436","3845","518","265","2070","237","237","265","2071","265","-243,1452","60,3977","265","60,128,1119,1653,1654","60,128,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,237,1796,1797,1798","734","128,536,543","1863","521,536,766","60,571,1797","933","265","60","2074,2075","265","3062","128","265,1387,2775","265","60,61,62,63,2018","866","4111","265","521,589,617","265","1962,1963","1379","1297","1797","-2049","1119","2302,2303","2314","60,128,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,237,1796,1797,1798","1391","2403","265","1242,1816","60,492,-493,521,890","60,113,1686","1119","265","3066","60,61,62,63","265,1165","687","60,924,940,2347,2844","265","275","1390","2417,2418,2419,2420","2280","714","60,830,2715","60","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","60,563","3282","521,956","543","243","1576","1028","3330","600","963","1220,1462","1971","1345","1864","60,128,536,689,729","1263,1301,1576,2827","590","734","544,1119,2923","60","913","1220,1540,1864,2458","60,3325","1699,2913","1936","1119","623","1964","1962","232","1962,1963","3731","1962","515,516,1962","563,564","4170","-2049","734,762,1830","526","-2049","237,1942,1943,2624","2440,3250","265,488,1386","848,2628","543","3098,3099,3100,3101,3102,3103,4205,4208","3941","558","3859","255,2244","265","63,734","1962,1963","2319","1962","3382","2584","2592,2723,2794","1936","1485","60,563,2016,2017","60","-2049","532,736,949,950","1556","511","60,128,612,893,1306,1861","128,1304,1305,1862","4127","1609","265,527","1576","1862","3522","558,2653,2654","602,750","265,518","262,276,518,687,755","1362","543,643,1119,1797","265,1383","-243,1452","1822","60,1437,1861","1797","734,1392,2560","1862","-243,1452","1448","-243,1452","1277","1962,1963","521,536,644,766,977","1316","243","1943","1576","60,3293","1576","63,691,734","734","1980","1264","1264","1264","734","63","60,760,1369","707","565,1223","3408","1220,1755,2458","3414,3415,3776","421,422","597","521,597,622","2153,3362","2754","265","1797","265","3033","853,854","60,1576","128","3830","60,128","617,734,1300","983","734,1797,1830,2037","830","265","1576,1578,1579,1580","-2049,3735,3736","3973,3974","1797","1864","1119,1246,1247","265,1962","265","2261","237","1962,1963","60,963,1863,2346","1943","1036,1861","265,1387,1811","823","3093,3094","60,924,2347","265","255,842,2302,2526,3110,3111,3112,3113","265","3623","1797","622","60,3977","60,1710","2749","304,305","267,268,2716","543,597,622,988","-2049","243","521,536,766","60","-552,-2905,-2906","60","60,553,622,718,766,848,888,902","3527","3723,3724","1439","1936","60,1021","265,916,1293","63","1576","659,1233","691","1936","1413","-2049","265","60","569","60,1119,1863,1875","3772","622,1797,1863","265","2213,2214","622","1962,1963","60,565,1867,2034","1119","1797","304","226,1755,1962","128,1861","1538,1539","1894","1962,1963","60,571,603,604,605","621","3070,3071","1861,1862,1863,1866","1962,2845","1962,2845","3274,3275","60,62,740,1242","60","916","113","60,1862","734","60,64,65,66,67,68,69,1119,1797","605","521,536,622,766","1863","60,646,1280","63,734,3719","646,1215","2283","241","2111,2112,2113,2114,2115,2116","1224,1225","1861","255,3407","1943","2071","1894","1863","940,2347","940,2347","74,75,265,1382,1389,1962,1963,2660","2481","538","526,1962,1963","750,1309","518,1936","636","3983,3984","60","60","60","265","243","1576","70,71","60,1119","2320","63","1797","1797","361,518","830,1863,1868,2024,3105","1576","1884","734,1844","1863","734,1695","1576","70,71","60,734","734,760,1002","1962,1963,3622","3997","1797","1119","622,689,3298,3300","793","1894","588","1220","60,128","1175","514","3117","1246","1398","610,734","265","-2049","60","1462","265","265","771","63,262,734,2488,2489,2490,2491","1962,1963","1980","1301","1646,1662,1663","2675,2676","734","60,622,1864","1576","1576","265","518","-2049","60","734","518","265","1975","1860","1021,1198","60,734","643","1576","-2049","2986","63,734","1659,1708,1728,1759,1760,1761,1762,1763,1764,1765,1766,1767","1659,1708,1728,1759,1760,1761,1762,1763,1764,1765,1766,1767","1826","60","60,1894","3025","965","1863","1894","60,1894,1895","1864","2811","60,128,1220","1278","1943,4125","4098","4098","60,3935,3936,3937,3938,3939,3940,3983,3984","4098","60,622,1861,1863","558,1925","1367","1932,4031,4032","1710,2993,2994,2995","1576","842,2301,2342","3366","265","3346","-2049","60,716","563","60,1797","60,64,65,67,68,69,1797","60","60,563,1119,2016,2017","617","1207","535,543,623","1367","3199","1962","1255,3801","1439","1576","222","128","60,1797,3321","771,1703,1704","60,553,740,830","622","2298","563,1073","1862","265","128,830","4047","1119,1872","1860","488,528,1386,1806","3763,3764","970","558","798,1858","1863","60,1797,3321","1962","521,867","4047","1828","1797,3515","3180","543,2693","521","1119","1119","-243,1452","265,512,513,514,1379","1576","265","237","2363","60,1864","597,1861","617,691,1150","265","265","3422","3422","1576","1962,2010","60","3173","1959","1906","1060","991","3589,3590,3591,3592,3593,3594,3595,3596,3597,3598","571","612","734","578","-2065,2065,4124","60,536,694,713,714","582,713","582,713","60,716","1755,1962,1963","-2049","491","2355,2356","734,3052","1860","1576","63","734","60","-2049","1119","1863,2388","308","2511","60,1861","4204,4205","-2049","2768","2511","1962","2511","774","2511","3715,3716","2511","2511","733","60","1576","2511","70,71","70,71","1962,1963","1805","255,2107,4200","804,1962","265","243","128,543,893","60","-2049","547","855,856,857","738","1932","1609,2701","60,716","622","1894","4198","3969","60,2720","128,543,553,612,644","60,2028,2030","2908","1864","60,2085","2560","237,2624","2526,3110","-264,-2952,-2953,-2954,-2955,2962","60","571,1865","60","1861","70,71","128","1862","2903","237","103,771,3199,4029","2349","60","3072","491,1519,1520","518","60","1862","543","4110","2913","1310,1608,1659,1774,1775,1776,1777,1778,1779,1780,1781,1782,1783,1784,1785,1786","734","643","553,622,1140,1141,1142,1863,1864","-2049","1980","60,716","128,536,543,622,729,988","867","706,1908,1909","3174,3175","802,803,1863","60,1862","1105","265,1962","60,616","597","60","70,71","1582,1583","265","1864","521,536,1864","265","265","265","265","265","265","265","265","265","1913","730,771,1659,1708,1711,1716,1717,1718,1759,1760,1761,1762,1763,1764,1765,1766,1767","619","2913","2245","582","771,1659,1708,1712,1713,1714,1715,1759,1760,1761,1762,1763,1764,1765,1766,1767","734,1576,1823,1824","734","565","2592","1963","740,830","740,830","740,760,830,2466","740,830","558","1874","550","1596","1198","2862","2052,3773,3774","581,1233,1234","1797","643","243,1591,1592","1082","1936","4126","1962,1963","1100,1110,2602","1755,3965","265","2052","1962,1963","265","1175","265,518,1380","936,1545,1658,1659,1660","60,565,1867,2034","793","1439","128,893","1962,1963","63,563,659,691,734,2361,3631","1863","1862,1872","880","610","265","1316","1863,2388","622,1061","60","60,128,622,893","1160","1510","1384,3349","1962,1963","3122","265","60","60","1862","63","1962,1963","-264","1522","3516","93","1367","906,2809","60,128,893,1710","1203","1119","1797,1863","528","1026","521","1862,1867","60,2347","1868","1861","60,1896,1899","550,2332,2333","1962,1963","60","571,1861","1865,1866","60,565,622,740,1119,1797,-1798,1861,1894,3248","1894","638,639","816,817,818,819","60","547,816,817,1035,1797,1863","2614","2322","60,61,62,63,2018","262,276,1962,1963","511","60","255","60,1310,2623,2629","1217","1819","1861","1797","696,1291","308","622","60,659,691,1894,2050,2877,2878","2160","1808","1959","820","265","113,1768,1769,1770,1771,1772,1773","3777,3778","1576","128","1328","1962,1963,4057","2578","521,956","2862","60","70,71","1067,1068","734","734","734","60,830,1797,2715","103","-304,-2049","3872,3873,3874","1339","548,571,750","734","1861","2565","237,956","565,1797,1894","70,71","597,992","1576","274,3392","521,1123","128","128","60,3321","359,360,2438,2439,2440,2441","1605","60,734","128,243,591,592,593,594,595,596","565","-2049","60,3410,3803","2448","547,576,643,1119","70,71","1865","70,71","1119","1025,2357","262,1016,1022,1023","623,749,750","3623","60,617","60,1862","581,607","1576","70,71","830,1119","771","70,71","691","60","60,1119,1797,2183,2245","1576","1119","1432","60","60,1862","787","3299","558,4101,4102","1905","231,3988","550,856,3285,3286,3287,3288","128,644,893,1864","-2049","60","60,128,536,1861","128,893","1021,1618","2819","3819","543,629","1959","4138","518","1980","1797","1862","521","2390","714,1054,1404,1797","771","63","2163","60,2710","771","60","771","1576","-2049","1861","3461","1797","2154","1525","3846","532","-2049","1871","547,1139,1862","1545,1749,1750,1751,1752","3775","243,1591,1593","2361","734","514,1452,1576","-2049","763","-2049","243","581,727","60,1797","1862","554,556","60,1272,1797","1860","1877","128,543","265","2167","1576","645,1861","265","543,1104","1425","3265,3266","4201","265","2979,2980","70,71","878,997","558","3528","491,1905","60,3003","798,1079,3576","3533,3534","226,1755,1962","-2049","1864","622","60,63,1797","1487","1021,1618","734","1295","-2049","728,748","265,1165","766,1217,1860","128,830","1021","-2049","60,128,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,237,1796,1797,1798","1797,1863","1863","3623","265","825","893,1034","128,893","1710,2993,2994","924","60,563,1119,2016,2017","60,563,1119,2016,2017","565","1576","3244","536","1861","265","60","1576","70,71","734","60,563,1119,2016,2017","60,563,1797,2016,2017","-2952","3037","1119","60","60,563,1797,2016,2017","1797","1962","1135,1399","60","510","60","2623","62,1928,1929","492,733","771","1943","1912","543,730,871","243","1119","1873","265,528","60,1119,2742,3319,3320","1846","1119","1119","1797","3265","610","727,2708,2709","1861","237,3638","518","128,1583","2066","549","60,1797,2791,3321","771","734","2507","598","734","1119,1863","60","-2049","1214","698","528","734","1797","957,958,1797","60,1659,1700,1759,1760,1761,1762,1763,1764,1765,1766,1767","1862","842","60,1119,2742,3319,3320","1797","1861","1894","1576","1862","1865","2319","60,61,830,1863,3256","128","2663","370,371","2413","609,1936","2571","1797,1823","628,734","2271,2272","582,694,714,734","1576","535,543,623","60","1576","1576","750","659,691,734","659,691,2044","1962,1963","4140","1864","3180","548,551,906,1844,3805","1797","-2049","1891,1893","1576","1863","3635","1364","1576","1862,1863","3715","3715,3853,3854","60","581,734","60","1868","1367","1797,3543,3544,3545,3546","128,1549","-264,-2952","1576","70,71","1576","3602,3603","1014","1576","237","60,582,734","1797,1864","818","60,830,1119,1797","3015,3016","1861","1021","60,1119,2742,3319,3320","734","1863","1576","1797","724","63,492,543,1827","70,71","1797","265","1576","1498","1862","1316","1220","734","60,1863","1108","2442","945","60","1576","1392","943","579","1862","2482","597","60,536,694,714,715","60,536,623,713,715,941","60,536,694,713,714,715,716","2382,2383,4131","60,536,694,713,714","1962,1963","1908","265","913","1364","532","3167,3168","2459,2460,3171","549","60","1962,1963","1861","265","734","691,734,1576","734,1362,1457","2733","63,691","63,716","734","63,691","3768","63,1906","734","3980","691","622","734","60,1861","-266","-266","549","1576","1301","60,1073,1172,1710,3269","60,1861","738","1863,2388","1863,2388","265,331,488,1807","4074,4075","60,740,1119","734,1830","63,734,1863,2361","1119","734,1576,2085,3332","2085,3815","70,71","60","70,71","265","1109","798","1962","511","128","597","610,734","60,622","60,128,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,237,1796,1797,1798","3644,3645","543","-2049","1861","1936","1328","2576","234,235,237,238","1185","60,1797","521,829,830,940","107,108,109,110,3913","1962","1331","521,3296","734","1157","1797,1823","1360","60,62,553,740,830,1242","2770,2771","514","1576","60,1072,1864","2301,4104","265,560","265","60","1797","93","60,691,760,998,2055","128,893","1252","60,2029,2030","521,1862","1862","691,1119,1797,3477","518","913","352,353","1576","734","532","536","761","1861","60","60,620","734","3155","1975","1576","2790","1959,2238","265,1184","1223,3702","740","63,849,3315","1863","1576","265","734","1119","3651","1862","1576","4184","237","1797","2361,2623","2071","60,3803","60","3007","1576","2160","1936","2056,2062","1576","518,1962","643","60,521,1281,1862","1367","548,610,734","60","1576","2513","3930,3931","60,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,893,1119,1777,1778,1781,1787,1788,1789,1790,1791,1792,1793,1794","1959","734","2207","1932","265,757,1064","60,1217,1866","1576","265","1364","60","1959,1962","734","1797","2088,-3629,3629,3630","1962,1963","60,1861,1862,1863","63","734","734","60","610,734","605,879,3902,3903,3904,3905","543","60","714","734","734","60","385","265","-2049","536","1962,1963","1355","60","1576","2519","2978","128","1330","936","265","3738","60,2130","1865","3179","740,1598,3744,3748,3749","60,605,879","1822","60,597","691","656","2372","1672,1673,1674","469","3542","3418,3419","491","3641,3642,3643","2151","60,1605","128,893","265","1863","1864","1830","-2049","2437","1962","3219,3220","740,830","740,830","933","514,734,982","254","3726","3257,3258,3259,3260,3261","1862","128,830","734","734","60,3768,3769,3770,3771","2052,3773,3774","1576","1862","1962","1576","2913","60,622,893,1307,1860","771,2616,2899,2900","1208","128,893,1650","543,688","1576","689","1797","789,790,791,1755","1868","623,647,1298","916","1869","1962,1963","1797","265,489","60,128,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,237,1796,1797,1798","959","558","2969","936,1545,1658,1659,1660","376,1678,1679","60","60,1797,3655","60,1797","60,565,1867,2034,2035,2036","4189","492","3961","1098","63","1173,2177","265","1861,1862,1863","521,689","1085","691","1550","1067,1068","1569","128,1745","1367","2350","1475","1263","647,648,2421","2144","60,3104","-243,1452","1933","60,1119","63,734,2284","60,243,706,1862","734","521,547","612","1581,1582,1583","70,71","349,350","1852","734","771,3448,3449","1392","1116","265","1457","563,714,734","-2049","93","1067,1068","60","1306","607,1128,1129","1493","265","1868","771,2027,3989","1864","1982","1927","563,734","1316,1817,1818","1861,1868","2444","544","707,1860","-298","543,686","60,706","60","70,71","1864","2762","1053","-2049","528,531","60","60,63,103,1797,2038","60,63,103,1797,2038","1861","771,842,1755","771,842,1755","60,63,563,1797,2016,2017","60,62,553,740,830,905,1242","1823,1894","2315,2316,2317","4045,4046","60","3583","1797","265","-2049","128,543,893,894,895","60,1797,2750","128","60,966","1576","550","578,817,1223","128,956","1894","60","1409","-1897,-1899","1365","3074","4159","1905","60","1119,1221","1381","1861","60","934,1583,1585,1586,1589","3581,3582","237","549,2386","1576","1576","-2958,-2959,-2960","63,1822","3553","2862","4005","610,623,1332","582","70,71","943","543","734","771,1839","750,1309","3257,3258,3259,3260,3261","1864","1048","60,548","2417,2418,2419,2420","734","734","60","-2049","60","1861","1562,1576,1657","1864","3584","60,924,2347","605","1863","60","1021","1861","1119","734","1368","1943","2494","2982,4122","4121","740","2024","771","128,1659,1709,1710,1759,1760,1761,1762,1763,1764,1765,1766,1767","678","1863","1963","62","60,905,1394","1119","382,383,1706,2083","60,1802,1905","650","2587","2255","1861,1863","1864","60","830,1864,2514","60,1119","1576","689,1863","1928,1929","1118","1119","1670,1797","265","492","1079","734","678","60,3803","913,2273","1862","1119,1797","548,582,694","734","1894","60","3833","60,1797","605","1797","558","1119,1862","265","60","617,1862,2245","60,3517","1253","550,856,3285,3286,3287,3288","60,2820,2821","128,558,691,734,1119,1797,2180,3283,3284","2034","1431","3871","830","1861","60,563,1797,2016,2017","60","3976","456,457","1576","906","63","1576","1894","60,1862","2706","739,1797","1862","1861","60,691,1797","1797,3543,3544,3545,3546","1119","2565","4097","1576","877,878","1797","691","265","62,581,597,610,706,942","514,2508","558,1531,2686","1862,1863","571,1874","4201","4201","4201","4201","4201","4201","734,1891","265","2690","842","1067,1068","842","691,734","1864","1119","553,1142,1863","547","3142,3143","3768","1576","734","1576","1827,3928,3929","597","2456","1862","63,60","3352","2758","1096","128","4054","1576","620","617,1865,2245","1576","60","1056,1057","60,1896,1899","734","1367","1626","1301,1576","2071","3898","2643","60,582,734","63","1576,1928,1929","1912","1576","550,1962","643","1863","571","237,558,2790,3473","2139","1962","605","1936","1576","647","597","226,1755,1962","1064","1962,1963","1576","265","1971","1223,3702","675,676,677,1864","1085","734","1928,1929","1962","1962,1963","3623","-2049","60,766","237,3034,3198,3199,3200,3201,3202","842,1755","3999","810","1237","2795","-2049","1079,2520","913","403","1576","2921","558,1925","265","1439","-2049","1576","1328","1863,2556","3826","1861","536","734","1252","2575","734","60","597,869,870,1864","128,1608,1609,1610,1611,1612,1613","530","60,563,1119,2016,2017","2894,2895,2896,2897","544,943","60","63","734","265,1384","676,677,1864","1497","237","2913","842,3199","-61,-1798,-1881,-1882,-1883,-2049","237","1672,1673,1674","792","1962","492,889","893,1864","691","734","1052","518","755","237","1217,1344","1755","3081","1868,2573","226,1755,1962","1328","341,342,468","1862","3106","1162","1967","893","893,1425,1864","128","452","647,2396","733","734","3119","1863","1360","60,1896,1899","2795","3305,3306","1543","1862","543,622","610","2725","581","1428","1905","1576","128,1608,1609,1610,1611,1612,1613","265","547","1861,1862,1863,1864","622","491,771","2319","1864","1442","128","265","295,296,1962,1963,3893,3894","60","643","62,63","734","86,1576,2883","-61,-62,-63,-64,-2019","1108","1862","1861,1862,1863,1864","676,677,1864","60,1350","1576","1342","1927","2930,2931","60","60,734,1108,1797,1863,2739,2740,2742,3321","60,62,734","771","63","-264,-2952","734","1655","60,61,62,63,2018","1861","3217,-3219","1797","1119","1862","1866","60","265","1962","-2049,2159","1822","3806","1119","1119","1797,3552","265","734","1864","265","3692","1367","4112","60","128,243,707","1181","1861","1861","3257,3258,3259,3260,3261","60,1308","734","641,761,815","1220,1864,2308","696,2357","1550,1576","1576","265","1962","788","809","818","1921","60","60","1736","1862","1962","675,676,677,1864","1963","3623","1220,2467","1755","1429","-2049","-2049","2700","1576","1576","3662","77,78,79,80,81,82,83,84,85","1962,1976","822","2328,2331","906","2582","1367","1576","1936","1862","771","2022","1861","1367","60,690,830,1119,1894","1962,1963","-61,-1224,-1798,-2049,-3822","1367","690","1367","1367","1367","1865","1576","521,872","3368,-3370","1054","265","2913","265","60,2973,2974","4064","2043","1392","265","2805","2798,2799,2800,2801","734","1316","1026","543,1119","599,600","62,1894","1861","1962","1576","62,734","532","3187,3188","60,63","60","60","734","3342","1351","1797","1962","1864","1862,1863","605","734","1220","701,1556,1557","650","3975","3975","3975","1576","774","60,774,1801","3852","1865","1439","734","1576","1928,1929","818,3159","1822,1861","1016","2354","706,1908,1909","63","2404","229","3656","60","771","1576","2636,2637","2922","2057","1860","1921","2131","1959","1576","1576","1959","526","103","1241","1864","63","63,1906","740","734","734","734","1928,1929","734","3768","60","63,1906","60,62,63,3493,3494,3495","3768","2452,2529,2530","734","63","776","740","734,1905","1458","734","734","63","659","597","734","734","63,691,866","3474","1931","128","1862","1576","265","734","1905","691","265","60","60","1862","2511","2511","2511","1328","734","60,734,1119,2742","1576","1021,2208","1755","1863,2388","1863,2388","1863,2388","103,4034","544","1945","1112","1113","521","2080","2511","1863,2388","2511","1670","265","971","1576","233","734","734","2511","1563,1564,-1566,1566","1576","325,326","1962","1936","691","60,1576,3760,3761","243","60","2323","1576","2066,4124","2796","597","1576","2737,2738","128,893,2410,2411","60","1864","1862","2810","1863","1962","1351","521","1863,2794","1605","1576","1367","60,2877","563","239,319","265","2140","565,829","265,1064","3753","3818","4093","4093","440,441","63","63,691,1119,1863,2361","1522","1367","2394","770","237","771","60,1797,3321","2913","1119","734","60","128,893,1369","1864","3257,3258,3259,3260,3261","1223,3702","771","1962","1962","3334","60","60,1076","-2049","558,676,1246,1830,1842","60","1797","3579,3580","771","563","60,1057,2025","2838,2839","793","3073","-2952","536,645","1335","691,1085","60,2351","60","656","1119,1862","60,1119,1576,1797,2367,2883","60,1861","60,645","60","3911","1864","608","536","60","1936","1119","60,532,1371","1438","597","1468","3883","771,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,3883","1894","2911","2850","1078","1959,1982","610,706","3825","514,1576","2078","1863","1861","1188","1864","1301,1364","1331","972,973,1962","103,4078,4079","936,1545,1658,1659,1660","1962","-2049","1797","1419","518","1004","1976","3700","1008","60,718,766,848,888,902","1395","486,1812,1980","60,1797","1962,1963","1797","990","1861,1862","2691,2692","265","1223,3702","63","1861","1576","734,1576","60","60,1495","1576,2599","-61","2915","265","734,1308","1576","2477","963,1862,2180","1866","1919","1698","526,2350,4130","63","1014","1576","1020","610","1246","60","2184,2185,2186,4169","-2049","558,1472,1576,1925","913","60","734","1928,1929","578","536","265","1864","1861,3160,3270","1439","1427","771","1021,1618","1576","2913","1954,1955,1956,1957,2006","632","1837","-2049","622","1576","2515","265","553,622,1140,1141,1142,1863,1864","265","1609","563,714","1962","1962","734","650,727,734,848","913","1576","-129,-537,-544,-623,-730,-989","1967","1861","691","265","771","1936","2912","1962,1963","237","265,526","-2049","938","1609","63,691,1576","1576,1797","60,64,65,66,67,68,69,1119,1797","3436","1576,3153","-243,1452","60,691,734","597","706,798,1332","60,622","60,535,623,655,656","734","714","610","734,1002,2434","60,946","3442,3443","1827","548,622,691,734","622,734","624,625","60,536,553,3607,3608,3609,3610,3611","60,536,553,3607,3608,3609,3610,3611","60,536","60,536,553,3607,3608,3609,3610,3611","60,536,553,3607,3608,3609,3610,3611","1954,1955,1956,1957,2006","60","60,536,553,3607,3608,3609,3610,3611","60,536,553,3607,3608,3609,3610,3611","60,536,553,3607,3608,3609,3610,3611","60,536,553,3607,3608,3609,3610,3611","711,1544","1638","740","60,830,2313","867","1943,1952","265,1609","4049","2962","1268","1576","893","1510","2493","1959,2895","1410","4140","508,916,1946,1947,3054,3887,3888,3889","60,659,691,1894,2877","1606","526","-2049","1175,1576","734","1576","1255,3801","549","60","1119","1576","842","3766","552","3468","878","2724","2097","60,61,62,63,2018,3768","1936","2913","734","534","63","1827","2229","60","1891","1119","549","1936","1274","1576","1021,1618","740,830","3564,3565,3566,3567,3568,3569,3570,3571","1962,1963,3823,3824","1213","549","1797","1862","1864","1301,1364","535","2803","734","1079,1425","1485","691","734","734","734,3037","2415","60,243","60","1119,2190","2884","734","1954,1955,1956,1957,2006","128,543,553,893,1328,2299,2300","128,763","60,128,893,1147,1220","1576,1734,1797","128,521,543,612,701,893","128,893,1650","128,543,553","2394","582,2043","518","63,1831","1962","2424","128,893,1119,1661","558","3844","1797","1797,1861","1576","1905","535","1609","1576","1406","550","265","265","265","60","1865","3082,3083","514","3173","1797","1862","60,1242","1055","558,1925","60,565,1119,2034,2035,2036","60,740,830,2465","60,565,1867,2034,2035,2036","1576","-2049","1598,1599,1600,1601","2401","1963","1954,1955,1956,1957,2006","265","1370,2181","3395,3396","63","1936","993","-264,-2952","1550","1007","60,532,953","1462","2274","597,734","1367","2430","1797","60,1031,1866","521,766","1576","734","1861,1862,1863","818,3160","-2049,4171,4172,4173,4174,4175,4176,4177","2797","1936","2767","771,3447,3449","1576","1231","720","521,547","571","543,548,623","678","2492","1005","3784","492,889","610,762","798","2052","543","1706","-2049,2521","3271","63","547","1364","60,243","1576,2916","2913","526,1962,1963","2499,2500","265,487,1386","610,694","1886","1862","3708","610","259","311,312,313,314,315","492,734,761,1862","1119","712,796","1797","237","1894","734","1868","60,1148,1860","60,701,2552","610","2203","63,1608,1797,1878","734","958,1862","710,1863","243,569","60,1861","60,571,2501","251","1797","60,1119","1868","1119","1868","1797","1936","1119","1797","128,1558","128,543,893,1861","1734","1187","2024","63","1868","771,842,1755","60,597,645,689,740,793,940","1861","1861","842,956,3860","3427,3428,3429","1220,1367,1484","3712,3713,3714,3715,3716","1864","60,492,1860","60,563,1797,2016,2017","60,1797","771,2764","128","565,817,1035,1863,1891","1913","1035","60","622,3583","842","60,611","2739","-2049","3768","60,563,1797,2016,2017","60","793","1576","60,2120","1441","1797","543,1862","256","1797","237,3076","1861","265","1246,3172","842,2526,3110,3111","491,1696","2574","566","3400","60","1862","1891","60,578","3972","265,1962","60,1797","3810,3811,3812,3813","659","650","535,714","243,843","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","2851","632","3843","1067,1068","60,690,752,1861","734","734","60,1576","4042","563","597","734","60","734","734","63,597","597","1074,2291","734","569","3037","1067,1068","2935","734","2735","543","60","2913","597,1797,1863","543","511,845,846","1576","1864","1862","60,1797,3321","553,734,1864,2255","610","771","1862","547","1367","1797","1299","60,1119,2742,3319,3320","60,1072,1073","771","103,1769,2107","1609","229,375","1119","1894","795,906,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,1864","734","622,1119","1863","1232","3006","1861","1119,1797","622,905","543,1119","1367","734,1905","60,963","414","63","1119","1861","323,3502,3503","691","60","734","1531","1569","1576","265","691,734","1149,1860","1576","763","60","60,734,776","1364","1119","1576","741","1863","1119","2309","734","1863,1907","255,416","60,3652","923","3796","63,659","1576","543,763","623,905","1576","643","514","793","1663","771,1659,1688,1708,1731,1759,1760,1761,1762,1763,1764,1765,1766,1767","1083","1576","793","1576","514,1452,2913","750,1309","1862","1962","969","761","60","60,61,62,63,2018","771","761","1067,1068","60","2137","1864","558","543,558,569,570,1861","734","1797,3543,3544,3545,3546,3548","4061","1863","243,1220","2427","740,1217","60,624,2862,2948","1067,1068","574","2236","1576","2163","1862","793","2425","793","718,766","1576","734","3982","1301","610","622","2913","1962,1963","1928,1929","1342","659","1864","1862","60,622,1797","63","772","1963","536,617,919","265","265,882,1962","-264,-2952,2962","237","265","2196","1576","1962,1963","1097","1364,1576","691","1576","1646,1662,1663","1521","2456,2457","60","610","265","695","573","610","63","1576","734","734","1860","1862","1119","563,714,734","237","60","3623","1301","2468","60","558,806,1220,2932","558,1364,1576","60","691","60","734","1954,1955,1956,1957,2006","1864","982,1107,1301,1576,1586,1619,1620,1621,1622,1623","1962","1576","60","558,1301","734","4115,4116","1119","1906","1609","842,1119,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,1875,2533,2534,2535,2536","691,3979","60","1868","265,1380","373,374","103,3964","793","934,1583,1584,1585,1587,1589,1590","237,558,2790","763","734,2608","265","265","1862","565","237","1576","656,706,750,878,1298,2293","798","63,878","60,582,602,647,878,1002,1031,2293,3155,3886","1025,1576","237,1943,2624","1861,1862,1863","1576","-2049,3952,3953,3954,3955,3956,3957,3958,4196,4197","518,1808","932,933","1048","1872","1702,3926","2102","1962,1963","237,4167","237","2296","2493","1721,1754","771,1648,1753","3440","1576","1757","514","1144","3663,3664,3665","2840","1049","63,3032,3033,3034","689,1860","691","676,677,1864","2716","243,521,563,693","243,1593,1624,1625","3255","514","237,2776","1962","1367","1367","1797","1981","558,1392","60,128","128,543,893","1614","60,1797","60,521,622,832,2715","734,3794","63","3750","1576","1962","1576","3981","1655,1928,1929","-2049","536,840","2350","491","243","1214","1938","1541","2977","60","4148","128,237,2523","1586,1627,1628","754","612","1576","2835","1223","1576","74,75,1958","1576","3636","1576","792,881","536","588,707","1861","521","1864","2651","128,893","-2049","60,563,1119,2016,2017","3338","3967,3968","1894","1797","60,128,536","-3318","653","543","1586,3186","1125","243,555,557","952","691","-243,1452","265","1576","1967","1962,1963","833","1797","1797","60,734,2742","1797,2108","60,682,683,684","842","2232","128,543","612","1962,1963","778,779","734","4084","60","582,610","1927","734","511","978","60,532,622,623","3232,3233","1827,1840","511","128","734","771","70","-2952","3010,3011","2548","734","4103","2730","1797","532,2556","3173","1223","1797","1576","1962","2021,2022","1576,2240","1861","610","1048,1659,1709,1711,1759,1760,1761,1762,1763,1764,1765,1766,1767","1725","1797,3543,3544,3545,3546","1879","60","1870,3562,3563","740","1119","1863,2736,2875","771","1746,1747,1748","1031","60","60","1085,1884,1885,2384","62,740","1119","60","60","60","2167","93","3722","763","508","521","60,1609,3283","1797","1576","237","1797","1609","1936","880,1861","60","842","521","2869,2870","1576","543","558,1925,1926","1067,1068","691","476,477","1119","60","2162,2908","60,776","1119","842,1864,1891,2452","963","1576","730,963,1364,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,1885,2990,2991,2992","1797,3552","2013,2014","1930","265","265","1200","1962,1980","265","1962,2262","1462","650,998","316","1415","62","265","2962","103,4004","60,610,714","612,1861","3136,3137","-2049","265","1962","734","60","610","93","243,1591,1592","233","1962","3915","771,1647,1648,1649","60,1659,1708,1759,1760,1761,1762,1763,1764,1765,1766,1767","1367","1367","1367","1329","916","1367","1863","1367","1576","60,61,689,690,691,1863","1367","1367","1576","1367","1797","60","1863","1576","691","2091","543,911","581,619,734","3397","1576","2647","1367","622,1864","1983","3713,3932,3933","60,4096","237,785,786,787","793","418,419","551,3805","265","737","1576","774,830","865","532,622,623","794","2039,2040","1861","734","581,606","1797","581,1233","2750","734","734","734","650","3129","1119,1797","1862","1894","1576","1576,1875","3115,3117,3118","734","880","1576","1223,3702","691","60,63,734,3199","2679","582,1031","237,2624","2880","734","734","734","60","60,2377","734","3038","1936","1797","3975","-61,-775","1367","60","1144","60,1863","1367","691","792","3000","1576","1367","1755,3789,3790,3791,3792,3793","1861","60,740","1576,3375","1531","243","60","623","706,1908,1909","60,536,713,714","581,582,583,584,585,586","734,1692","2197","1748,2867,2868","536,563,622,718,766,868","1962","1962","1908","1288","549","1962,1963","543,1863","1146","1962","518","763","3623","612","1067,1068","1067,1068","1067,1068","1119,2976","734","491,659,734","535,548","63,659","659,734,1576","734","734","692,1827","734","60","549,734","60,63,691,734,1827","740","63","63","734","734","63,1576","60","1576","514,2778","2089","1217,1862","2379,2380,2381","233","1894","960","936,1545,1658,1659,1660","2274","1373","734","1797","2315","1699","714","396,432","-2049","1576","734","1863,2388","1862","830","60,558,1861,1865","830,848","60","691,716","1861","910","265","691","2167","1576","1198,1408","543,544,1867","714","923","2511","1367","691","819","1246","1980","526,1407","393","2295","514","1962,1963","2613","2715","734","2311","226,1755,1962","1576","3024","1860","-2049","265","1862","265","128","60,154,155","243,763","1797","128,543,640","544","543,1862","1861","1861","128,893,2318","265","1220","612,830,1861,3857","1861","60,535","2908","563","1246","60,1797,1830,2037","60","3318","2461","60","60","1213","2946","63","790","1576","1962,1963","2003","1863,3036","63,1863,2361","734,1861","945","691","548,734","237","734","1867","740","1797","1861","2171","771,1797","2634","265","1404","1065","60","265","1862","2926","4152","644,1862","1175,1576","1367","1119,3334","1576","60","622,623,985","771,1659,1724,1759,1760,1761,1762,1763,1764,1765,1766,1767,3552","1861,1862,1863,1864","1576","60","734","103","63","60","597","60,1119,2742,3319,3320","60","1331","1686","1119","3806","1797","60","1119","60","60,1863","60,622,1863","1864","60,1119,2883","1119","1863","1865","60,830,1119,1797","60","1864","543","1862","60,1119,1797","543,1864","-2049","1862","60,2546","1862","60","1014","2341","1962","2455","265","1069","734","3883","518","2443","60,551,2968","1119","734","60","1429,2558","1576","2319","689","734","1069","1223,3702","1861,1862,1863,1864","1864","916","963","3063,3064","60","63","60","1975","63","-2049,3557,3558,4199","734,1928,1929","771","740","265,1969","923,2706,3020,3021,3022,3023","1496","3397","1860","1861,1862,1863,1864","60,3604,3605,3606","1861,1862,1863,1864","3128","1559","631","1576","1576","2432","622","622,734","-243,1452","1864","1191","63,1576","-2049","734","1367","60","63,1906","1467","60","1119","60","687","1367","93,237","98,99,100,101","521","243,1866","771,2027,3989","1576","3009","1513","380,381","2910","1417","60","564,1198","63","60,716","237,1597","3360","558,1925","2039","3623","2350,4130","237","1576","793","265","1962","2256","1576","63","128,588,644,937","2109","518,1962,1963","3914","543","60,553,622,718,766,767,1877","1364","2297","60,1119","128,893,1865,1866","734","3433","734","706,1908,1909","2094","734","622,867","1576","1908,1909,1910","1863","1119","2644","2644","2644,2645","4062","929","1861","60","1385,3963","1634","1021","547,1863,2180","237,1943,2624","-243,1452","60,4158","60,734,776","734","734","734","734","1130","668,669","543,581,899,900","734","760","734","734","605","2866","734","60,548","734,1827","610,734","734","3691","597,734,994","693,798","734,1039","734,1021","623,3626","610,734","734","63,734","734","60,631,714,1262,1263","60,547,1862,1863","60","60","60","1962","60,771,3910","691,771,1861,3910","425","265","745,746,747","734","1576","3650","552,553,645,1119,1797,1860","734","1744","2080","237,2604","617,2512","1962","1119","1962,1963","3623","1283","-2049","691","1862,1895,2471","63,1894","691","1576","265","1342","1755,1962","1936","3490,3491","3215","535","60,3803","1822","1822","650,734","128","702","1866","60","1866","734","1485","2450","-2049","1576","265","1039,1962,1963","1797","265","923,3161","1576","265","128","549","1861,1864","543","543","963","63,722,3540","63,722,1797,3540","265","734","243","-2049","1964","2100","1022,1359","1576","265","1963","720","558","565","1576","265","813,1576","60,532,1885","60","543","740,830","740,830","3119","237","1576","1962,1963","1172","1936","2623","408","514","734","543,1366","1170","63,3896","1576","687","2653,3235","60","1864","793","563","563,691","602,2746","597","1844","734","597","644,2371","734","1119","1561","1119","1198,3398","60,565,1119,1864,2036","63","128,543,622,1865","1865","1963","60,1094,1861","543","543,1863","842","4156","60,610","2843","544","243","1576","3785","1475","1576","643,906","536","3072,3095,3096,-3098","3430","60,3585,3586,3587,4141,4142","1963","60,548","1396","916","265","2319","1863","588","1119","-2049","60,536,610,734","1748","4047","1119,1861","60,1862","2237","1119","521,696","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","60,536,553,631,706,1242,4180","60,1242,3891","60,565,1223,3702","1439","63,722,3540","1797","543,622","1797","1863","543,988","60,734,1119,2361","60","521,622","691,1797,3709,3710,3711","547,569,801","2039","734","1214","1827","1533","771,4088","1576","60","1576","2493","1963","549","1936","265,1809","734","1179","2054,2228","569","3339","701","2232","1160","3840","2747","1962","1576","1346","243","265","678","1094,1567,1568","1094,1567,1568","265","1472","1576","2350","1399","3623","233","1954,1955,1956,1957,2006","3130,3131,3132","1962,1963","1755,1962","2614","602","734","734","4123","4123","1982,3213","1962","2586","-2064","3359","650,685","60","1033","4090","734,1863","1894","404","60","1576","842,2526,3110,3111","1576","734","734","1576","2907","1175","2913","128","1543","806","650","2043","1316","2378","2039,2040","1962","1270,1500","2481","1797","265","771,3333","2308","2191","542","-61,-62,-63,-64,-1798,-2019,-2049,3204,3205,3206,3207,3208,3209,3210,3211,3212","1367","60","1861,1862,1863,1864","60","3401","3061","1367","547","1576","1609,3253","878,2613","60,491,1119,2168","1119,1649,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,1862","63","1080,2233,2313","1576","2504","62,543","1439","521,536,1236","1367","898","1576","1936","60","60","60,1896,1899","1962","1239,1962,1963","490,4144","237","1119","60,563","244","63,691","1865","1865","1862","508,1248,1249","60,103,2038","1119,1864","3668,4149","60","60,990,1362,2518","563,714,734","63","237","3695,3696","578,771,1223,3497,3498,3499","622","3715,3716","1868","1860","1119","1894","1275","1119,1797","3551","3623","771","1925","547,1797,1891","622,792","128","1862","60","1576","491,1439","417","1971","63","1119,1797,1894","622","243","60,689,766","1316","911,2165,2166","4095","1303","2176","60,924","1202","1959","714,2472","1866","734","4190,4191","60,550,3627","128,2180,2837","1943","1576","265","60","771","1962","491","734","1220","612","2172","-264,-2952","1864","1982","265","60","734","2721","1862","60,1576,3559","3572,3573,3574,3703","1962,1963","63","734","1913","610,734","60","734","734,3307","2949","691,2043","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","1002,1079,3078,3155","1860","734,3423,3424,3425,3426","2562","659","734","128,1402","571,692,706,1864","2655","60,3251","734","1067,1068","734,1576","60,1797","1862","3740","1576","60,521,622,1861,1863","1858,1859","1576","2531","830","1863","492","543","22,-61,-1798,-2049","60,3134","1862","2563,2564","1576","62","62","60","2862,2944","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","255","1980","1861,1875","795","1894","1576","690,830,1865","60,73","1070","60,1797","1576","1569","1576","1861","1864","1894","830,1861","819,1071","689,2313","2511","1124","1863","1844","521,671,672","1863","1863","1844","60,73","60,73","1863","60,1797,3321","734","963","3497","734","60,1797","60","265","60,73","3758","571,1119","1119","60,576,1862","1797,1862","535","60,73","734","1576","624","148,1863,2020,2021,2022","1462,1755","565","1021,1618","1026","-61,-62,-63,-64,-2019,-2049","2080","1576","60","1962,1963","2319","60,73","60","1962","1894","265","1963,1973","771,1659,1688,1708,1731,1759,1760,1761,1762,1763,1764,1765,1766,1767","917","830,1223,3702","761","766,848,888,1217,1393,1822,1860","1576","491","3339","610,640,706,734","1797","535,543,582,598","1183","1936","647,2396,2699","1936","1576","1576","793","963","1962","3890","1797","63,1825","62","1862","60,3987","1862","1797","1576","1119","771","691","763","1576","518","63","60","60,565,2034,2036","1581,1582,1583","734","1067,1068","2772","2922","2685","3243","565","691","3189","771","1586,1627,1628","558,2599","497","1982","243,2015","128,956","2218","1962,1963","3759","63","1861","1962","128,1294","1576","2107,2247,2248,2249,2250,2251,2252","1576","1932","1954,1955,1956,1957,2006","1576","60,622,3467","1943","265","265","2913","1576","63","650,694","514","237,2624","2795","1576","1576","2624","1861","1177","1510","3058","597","793","1367","734","128,893","2962","734","60","1962","3177","521,-2059,2059","1532","936,1545,1658,1659,1660","60,128,734,1861","558,3634","934","2400","3657","2879","1980","514","508,1248,1249","734","774,1710,1797,3655","1864","1962,1976","691","2288","1364","3529","695","2321","1797","771","3730","1576","1889","1962,1963","1576","1367","1797","830,1861","1576","963","549","3053","913","60","60,1797,3321","60,1797,3321","60,1797,3321","1576","1962","1367","492,889","1962,1963","3575","1002","997,998","798","602,647,1002,3886","1223,3702","963,1927","1608","1246","1576","60,1223,3702","1797","1962,1976","2270","2553","771","1004","597","526","3276,3277","3623","-61,-1224,-1798,-2049,-3703","1484,4085,4086","1962,1963","1962,1976","3239","104,105","1860","1827","678","1936","1108","2240","771","734","678","1576","1249","582,610","-2049","1576","1402,1607","612,904","237,1301","237,1943,2624","2175","1684","1119","491","1119,1120","4139","2217,2218","60,128,893,1220,1864","1223,3702","2345","60","128,893","1576","63","60","1367","1576","734","265","1119","1462","1409","63,610","4155","543,622,1048","1368","1119","1021,1618","1048,1719,1720,1721","63","610","521","1962,1963","233","1962,1963","1980","3157","707,708","659","265","622,644,766","1112","597,610,734","773,774,2245","610","597","3079","734","1576","60,1863,2544","597,734","563,714,734","1936","1862","1119","754","237","60,1865","60","2423","1100","734","60,563,2016,2017","1021","733,734,1451","514,2650","3028","792,963,1250,1251,3445","1576","622","3338","1699","1223,3702","60","734","1576","60,563,1119,2016,2017","435","4188","128,963,1121","1576,2553","1864","3181,3182","755","1641","1576","1865","734","1576","492,889","2369","771,2042","2117","1255,3801","4119","1576","1119","4094","300,301,302","734","60,2706,2707","734","696","734","1119","553","255","1576","518,1328","528","528","528","528","1962,1963","60","128","565","521,543,734,893","2906","1962","1646,1662,1663","1576","1021","-61,-62,-63,-64,-2019,-2049","269","1364","1600,1602,1603,1604","1962,1976","60","543,610","63","1862","2319","740,2968","2769","659","265","543,798","1576","1840","1707","1862","60,1797","551","60","1748","128,543,893","1803,2054,2055","1861","60,2051,2052,2053","243,3190,3191,3192,3193,3194","1864","60","1864","1863","1576","734","1797","1865","265,1386","237","2712,3521","1826","1863","1637,2474,2475,2476","255","1576","578","60","3326","1119","619,1119","1562,1576,1657","913","237","549","1119","60","982,2732","2807","237","265","610","1822","734","771,1589","1861","243","492,1523","1797","691","514","549","842","543,1863","804,1161","522","237,1942,1943,2624","1576,1608,2883","2013,2014","1421,1422","1862","1085","913","1654","549","1576","734,1309","734,2044","622,734","4140","1367","1921","63,734","687","2081","2080","1962","2161","771,3329","734","918","2187,2188","1085","2815","1576","237","1797,3543,3544,3545,3546","1367","1863","60,532,1864","1367","1367","691","563,714,734","1367","610,1315","610","1367","1246,3195","1576","771,3715,3716","734","2313","1367","255,3762","558","696","237","558,3005","1576","691","1132","650","734","1576","1576","687,1962,1963","-2049","384","1801","1119","1119","1863","1863,1868","1861","2284","2446","60","2862","2588","63,650,1822,3601","734","63","582,731","734","2681","2312","734","1862","1600,1602,1603,1604","60,73","716,734,1188","734","1547,1560","1734","1576","470","2764","1964","237,1328","734","-61,-775","1970,1974,2635","1894","2920","1576","3788","548","734","128,543,1029,1030","1822","1368","1576","2556","1223","1408","1510","1786,3245","70,71","581,582,583,584,585,586","706,1908,1909","492,536","734","706,1908,1909","614,615","1862","1475","535,571,610","612","2067,2068","734","1936","2307","546","60","733","558,1576,3222","692,2855,2856","1812","514","612","2556","3539","1959","3147","1265","1576","233","563,2507","734","1827","60,61,62,63,2018","63,691","60","740","63,691","3768","734","734","740","60","60","734","60","734","63,569,597,691,716,1543,1822","60","1936","610","1007","60,73","255,842,3537","1175,1576","543,1119,1862,2997","2132","2913","3779,3780","1936","1294","734","265","2962","60","3768","734","1007","2613","1863,2388","1576,1920","-2049","243,617,771,1439","626,848,1085,2180","2511","1863,2388","1576","563,714,734","773","521,1861","1337","1119,1863","1936","612","1167","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,2536","2774","1827","265","521,536,1860","1246","1885","1119","622","788,2365,2366,2367","1107","265","733","63,734","1576","763,1625","691","508,1248,1249","543,650,1856","597,647,2396","734,1830,3577,3578","1576","842,2526,3110,3111","1962","1119","734","4022,4023,4024","2212","-2049","128","1462","128,543,1865","532,689","436,437","1235","265","243,617,771,1439,1649,1681,1682","60,582,734","3858","3858","1962","1656","2614,3507,3508","1119,1797","2237","1797","63,1797,1894","60,1830,2037","63","60,706,734,1478,1479,1827","828","657,658,659","1822","842","543","1605","734","734,1861","771,3983,3984","659,1894","2717","63","938","1180,1865","60,63","2503","63,1863,2361","1861","60,548","643,1079","1670","1862","691,1863","734","1517","734,1439","597","1586,1627,1628,1629,1630,1631,1632","526","63","1861","1147","518","2678","511","610","622","2055","514","1891,1921","613","1119","60,982,2031","734","237,262,1737","3014","1576","734","795,831,1861","543,1861","2913","940","710,1119","1576","1962,1963","518","1439","734","536","1576","2033","734","280,281,3697,4146","255,1439,1827","1959","1576","622,733","1119,1894","563","691","691","1497","243","60,1863","265","521","1862","755","2055,2447","734","734","1576","1115","1862","-243,1452","622","771,3518","63","1862","1797","60","60","1797","1894","1797,1894","1861","62","622,740,1862","1883","60,1119","491,1864","563,714,734","237,1943,2624","563,714","763,867,931","1862","734","959","558","610,734","1576","1367","3110","1797","1172","1576","60","1551","563,734","763","4135,4136","563","1364","1569","60,1894","368,369","60","1962,1976","2061","491,4060","624","492","2581","3372,3373,3374","588,1153","1797,1862","1223","1576","265","1980","707","1576","2901","1367","1887","1936","1367","60,597","4036","733","1576","622","622,734","1119","996","60,1797","734","740","558","734","734","63","2361,2816","1367","1962,1976","1367","265","3080","858","60,73","563","1980","60,73","2184,2185,2186,4169","1462","1913","2528","4185","128,543,1034","4013","722","563,714,734","963,2481,3445","734,940,2347,2733","1576","265","1906","-2952","734","1174","1861,1862,1863","1962","2165,3230,3231","1059,1325","734","514","60","1164","1576","1004","1861","1826","847","1936","4192","60,548","3623","1926","2962","1355","558,1925,3033","766","60","3623","60","1576","1962","571","4028","543,1199","691","691","1797","1217","617,767,1444,1445,1446","765,1877","518,1229","2170","734","1964","1894","1205","2975","2687,2688","492,543,571,582,1827","2829","265","1067,1068","1827","691","532","1510","1367","1576","265","243","3998","2798","3262,3263","543,1863","2024","2913","265","60,563,2016,2017","1263,1301,2827","543,1199","1576","1576","1864","714","-264,-2952","1213","246","2962","3323","1576","1858","610,734","734","734","734","1576","1342","543,1199","60,776","1827","1067,1068","535,543,734","1819","695,697","543,610","1246,3033","543","734,3828,3829","605","734","610,798","492,889","691","543,650,1856,2446","734","543,650,1856,2446","581","2548","734","1425","734","60,548","734","610","734","1119","128,558,1147,1576,1605","93","3612,3613,3614,3615","1576","1959","1576","3934","-2049","1353","518,1962,1963","265","1266","734","458","2745","1927","3364","543","536,1861","60","1861,1862","-2049","2962","2199","1514","491","70,71","2675","3412","1576","771","1962,1963","1962,1963","2623","2045","1576","622","1273","1976","1576","1514,2936,2937,3044","1576","265","532,543,734","740,985,3741,3742,3743,3744,3745,3746,3747","691","60,1797","1866","3151","3346","1576","940","549","535","1301","1367","1510","2002","1862","1066","1982","1214","265","1962","265","963","734","637","3110","1963","1963","3378","2612","1021,1962,1963,2983,2984,2985","2224,2225","1576,1699","60","1015","1013","1962","3623","3466","1256","1424","622","1316","255,842,3671,3672,3673,3674,3675,3676","3241","1864","734","2557","734","1342","60,734","734","1367","2634","1576","60","696","691","1962,1963","597","936,1545,1658,1659,1660","1576","548,582,694","1581,1582,1583","543","543,1863","734","755","1576","1963","60,3609","610,1342","2361","3492","4195","1367","963,1472,2852,2914","1085","60","1962,1976","771","60,622,1860","2553,2776,3224,3225,3226,3227","647,2396","643,906","60,1862","696","1576","3176","265","1576","1576","1962,1963","60","597","826","237,558,2883,2884,3638","237,262,514,558,1133,2881,2882,3638","1863,2556","1963","771","2550","1863,3966","755","3623","508,1248,1249","1576","60,3892","63,1894","1860","1862","521,565,1219,1220,1221,1222,1797","63","60","60,565,1119,1797,1867,2034,2035,2036","721,722,740","1797","4080,4081","1962","1827","1524","548,694,1822","543","558,1655,1928,2572,2601","622","60,61,62,63,2018","1962,1963","2638,2639,2640,2641","60","514","255","740","1506,1507","960","1119,1797","1328","518","1576","1301","691,734,830","4118","1962,1963","1586,1733,2863","1864","1862","1861","933","1133,1134,1135","60,565,1797,1867,2034,2036","1861,1862,1863","1576","1555","1576","2173","1363","936,1545,1658,1659,1660","1576","265","1576","1372","1175,1576","60","2913","1067,1068","610","843","1252","2072","1936","60","558","1094,1567,1568","771,3432","1094,1567,1568","1576","1576","691","1967","1576","60,1797","60,1168,1169","237,1942,1943,2624","103,4063","1156","1863,2388","1861","128,771,893,1650,1651","233,332,333","60","3869","1576","549","2350","2511","1943","1497","1095","944","265","4020","2575","3906,3907","3056","-2049","734","343,344","1067,1068","349,350,351","2039,2040","60,532,571,622,623","1863,2388","237,2624","521,547,1372","734","734","63","4133,4134","1919","464","514","734","543,548","734","734","581,967","2862","714","761","543,563,623","60,1057,2025","622","2206","60,536,643,1863,1875","2913","1913","2076","265","3923","1119","102,103","4113","543","70,71","1476","72","549","4039","3337","734,2394","1576","734","913","1962","237","60,1119,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,1797","63","1065","1862","1862","4030","128,1554","1119,1797","1860","518,1936,1937","734","1576","265","1367","1576","3510","1367","1576","571,1862","1497","1576","1862,2402","740","2548","734","3519,3520","3712,3713,3714,3715,3716","1864","1894,3717","2742","1119","1600,1602,1603,1604","597,650","1576","734","1576","2077","701,1556,1557","62","565,817","2152","-611","60,4037","2527","2119","1962","1862","492,543,602,705","2913","1119","563,714","691,1858","547","1797","1433","734","719","60","1962","986","1562,1576,1657","1962,1963","-2049","3670","1037","1497","1962,1963","265","265,1959,1962,1979,3304","-2049","237","722","4009,4010,4011","913","265","60","772","610,734,872","923,1085,2873,2874","1755","4109","1962,1963","1822,3488","734,1822","734","734","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","4206,4207","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","2968","656,734","548","60,734","60,3251","1342","622","597","563,714,734","63","60,582,734","60,548,750","60,548","1513","734","536","2622","1576","1844","605","535,650","1863","2723","656","734","1699","582","3133","535,1844,1854","60","521,543","2051","861,862","1864","60","1864","359,360,2438,2439,2440","2668,2669","2669,2682","3497","1864","1862","1864","830,2374","1861","597,1862","1119","1670","1863","1863","60,61,62,63,2018","1119","492,889","1944","691","1576","113,774","558","734","243,1026","1576","1861","1576","771","60,1119","1962,1963","734","60","1119","1223,3702","60,243,612,1246","60","60,1119","262,1737","60","1576","-264,2962","265","265","1367","889","60,1119,2034,2036","558,1925","60,565,1797,2034,2036","3990,3991,3992,3993,3994,3995","1439","1576","3322","1644","1576","1576","883","521","1364","2263","2528","793","2722","650,694,1324","1119","549,734","558","60","558","936","771,1797","543","1797,3543,3544,3545,3546","734","63","63","1861","1797,3543,3544,3545,3546","1797,3543,3544,3545,3546","60","3548","60,61,62,63,2018","1576","734","1576","1815","4201","63","-2049","2485,2777","691","265","1246","514","1655","60,1861","237,243","610","1959","2647","2227","1576","1292,2679","3725","1119","582","548,734","63,262,734,842,2488,2489,2490,2491","3704","492,889","1576","265","567","1099","1576","1511","806","2090","526","1609,4019","265","1962","1964","3236","2853,2854","265","1962,1963","1962,1963","1550","2726","1936","1861","1576","582","597","597","2334","1576","610,734","60","636","2338,2339","1576","518","265","1962,1963","1287","2146,3678,3679","1962,1963","1576","1119","128,237,963,2939","1576","1576","1576","-2049","514","734","1214","1026","1576","1246","1119","1861","582","734,1301","549","734,1576","2864","2862","2196","3377","1472","2258,2259","1835","1835","1576","1891","1119,1891","1962","1962","734","549","734","1440","1822,2222","1558","999,1000","997,998","60,582,878,1031,2293","997,999","2135,2136","1936","1223,3702","265","1417","2052","1364,1576","1959","1862","63,734","227,228","3061","508","1103","1576","4186","2532","1576","1922,3469","2429","1301","711","711,1021","711,1220,1609","1576","1936","1576","1576","237,1085","1962,1972","1862","2405,2406","771,3927","1978","1119","3454","237","3335","3831,3832","1576","233","60,830,1106,1875","3768","771","1439","492,656,1323,1858,2126,2127,2128","535,610,1844","2605","2694","1576","788","1576","521,849,1876","128,543,893,1108,1333","1119","2634","2913","511","558","1236","564","1342","3017","1962,1963","1576","1861,2469","543,1863","734","800","1342","1576","734,3795","3797","2862","1246","923,1583,1585,1588,1589,1667","1071,1576","3379,3380","1962,1963","728","1928,1929","4048","1962,1963","60,1797","547,1119,1221,2794","872","933","1962","1439","521","3350","1659,1700,1701,1702,1759,1760,1761,1762,1763,1764,1765,1766,1767","1962","1367","1927","63,691","1863","265","734","258","1954,1955,1956,1957,2006","518","63,734,2665,2666","1576","913","1936","1223","63","734","610,1827","1755","1187","1980","1962,1963","60","1576","775,878","1576","1865","571,905","3807","643","1223","237","963,1914,2657,2658,2659","60,704","2946","60,563,1797,2016,2017","2290","1797","734","1576","60,1119","60,1466,1467","3343,3344","1576","60,963,1439,1797","1223","1133,1134","691","62,913,1797","1609","1576","60,988","904","265","1962,1976","60","553","543","558,1405","1576","1962","1126","1797","1863","60","1119","60","771,2039","740","1576","1367","1680","128,830","492,889","1576","2674","611","265","734","1576","492,1847","582","1576","528,531","1962,1963","1360","1962,1963","265","1962,1963","622,760","265","1377,1378","771","60","612","1255,3801","1576","60,740","563","60,536,707,1727","2913","696","60,2741,2742,3319,3320","103","1868","1982","1863","60","734","1797","-2952","1576","1576","103","558,2384,2656","2596,2597","-264","612","1342","565,1609","1246","60","1119","2134","1576","1576","1468","1510","376,379","1962","2898","-264,-2952,2962","1576","2653,2654","3163,3164","1827","1576","1576","543,1863","3798","1497,2510","569,734,1220","647,2396,2699","734,3435","2561","610","734","582","565,1223","237,1822","1119","1797","1067,1068","1067,1068","1659,1675,1676,1677,1759,1760,1761,1762,1763,1764,1765,1766,1767","691","60","60,581,631,1310,1311","265","612","265","1797,2309","1936","1347,1348","517,1270","896","2941","2013,2014","2013,2014","1962,1963","543,1863","1562,1657,1733","959","1119","1054","734","610,734","60","1086","2080","265","1327","696","1220","60,610","237,1925","265","734","1576","1223,3702","964","651","1026","237","1693","1367","60,622,692","1862","1862","1367","60","526,1962,1963","1462","1894","1936","1367","622","532,536,563,617,835,836,1822","788","734","734","339","763","2398","3986","1362,1962","1197","-264,-2952","1367","785,786,787","1367","610","1967","3472","128","1429","1119,1863","265","1962,1963","734","1863,2592","1861","1865","1868","734","518","1342","543","1576","2862","734","3985","3863","60,2925","3292","63,3069","659,691","734","1967","1849","1576","536,1863","3511","265","1119,2021,2022","288,426,463","558,1436","1936","1862","1576","1576","1756","543","563,659,1535","1119","60","1576","2342,4066,4067","734","1863","734","734","60,1799,1800","1576","734","761","237,1942,1943,2624","492,889","734","492,889","782","884","1119,1894","1936","2268","744","1484","345,346,347","549","915","878","1119","492,889","873,874,875","3588","1576","265","1510","60,1352","1352","714","706,1908,1909","580,581,582,583,584,585,586","3836","3062","526,1962,1963","1578","60,1864","558,3229","827","-2049,2773","1119,1797","-2049","1198,1270,1531","1021,3899,3900,3901","430","1691,2846","103,3868,3869,3870","2679","544,963","1576","1576","1119,1576","1220","128,893","1067,1068","691,734","734","771","60,1896,1899","734","734,2278","740","734","63,4052","734,2389","734,1905","734","740","1827","550,1220","3133","768","582","582","-2049","1547","514","650","1576","1175,1576","4006","2237","1563,1564,-1566,1566","1971","1862","617","2013,2014","582","508","2913","3908,3909","1576","2353","1576","1576","1439","2138","243,550","774","60,1169","1246,2591","1931","1962,1976","1576","597,691","1095","793","1576","1962,1963","60","1936","610","734","2511","-264,1368,-2952","1962,1963","940","1576","1576","1080,1303","-2952","1367","-2952","1861","1576","1962","691","1962,1963","2387","1342","1576","913","1098","1576","3404","2580","1510","1510","691","265","571,581","1411","734","4110","1874","1797","1863,1921","1119","128","128","128","1004,1046","3680","2292","1193","1896,1897,1898,1899","1439","237,1670","2542","771","1062","1962,1963","60,1576,1799,1800","1797","60,582","553","3857","1962","128","763","1079","60","1331","1367","1367","1528","3351","734","1862","1079,2704","610","1312","12,22,479,480,481,482,483,484,485","1508","536","842,4087","1301","1864","1220","582,694","60","734","237,1943,2624","734","265","548,734,2408","691,4076","60,63","2785","1928,1929","734","60,797","736,1283","691","1362","3837","543","60,610,626,627","1576","1576","691,771","691","1586,1588","2086","-2049","3922,3970","1576,1925","265","237","734","265","3505","60,2032","60","60","1147","533","842","4153","1004","1240","831","1340","237","766","913","1806","265","3162","265","265","1962,1963","558","1965","60,237","549,1861","1797,3543,3544,3545,3546","1133,1134,1135","1119","1119","-2049","2033","60","2124,2125","2335","2183","60,2720","60,2720","243,60","60","60","60","3240","578,1119","2618,2619","544","1862","1178","1829","1368","1962,1963","940","1510","1155","255","582","734","771","265","1576","1862","1576","265,1980","265","265","1862","526","543","265,926","771,1836,3530,3531","262,265,541","1576","1861,2412,2759","1862","543,1863","1119,1862","1067,1068","1861","1119,1862","2547","532","553,565,1119","734","1576","1021","3845","1119","543,1863","265","1962,1963","1962,1963","1962","1861,1862,1863","1119","1246","1962","1576","1962","1543","1240","701,1556,1557","60,63,1797","3178","734","1864","4002,4003","610","1516","610","2486","60,63","943","407","2634","963,1861","3787","1901,1902,1903,1904","2913","60","1962","514,1452","3199","2309","285","265","320","2695","1586","1936","1936","491","550,2254","1246","771,2085","3154","547,1119,1891","1576","3849","60,659,691,1894,2877","60,2877","1576","63,659,691,1576","60,565,1119,1875,2034,2036","1576","1021","265","916","2237","1962","1861","63","1862","1797","734","1342","605","492,610","1367","63","60,61,62,63,2018","4043","1576","1967","1367","1936","1576","691","249,250","1797","2194","891","623,905,2179","1936","1453,1454","1959","3670","265","60","103,4015,4016,4017,4018","-2049","1861","734","1962","226,1755,1962","1367","1367","1021","-2049","1510","532,2317","2245","60,2317","1862","63,659,691","691,963,1832,2891,2892","1576","1576","1510","230","691","543,1863","60","1933","265","2802","597","766,903","62","766","1861","1866","60,553","1866","2130","-2049,4143","597","1468","60","793","536","581","3847","1670","-2049","60,1031,1866","521,536,867,938,939","550","514","2118","4038","3116","2505","60","60","1259,1260","612","237,2624","1576","2311","1024","1863","63,798,1858","734","734,784","1822","1827","734","543","582","650,734","543,650,1856","1822","734","734","734","543,650,1856","1342","656","543","610","2446","543,650,1856","492,889","581,1849,1850","597,623,650,703","563,714,734","492,889","60,532","60,532","1342","63,771","582","563,714,734","1576","790","734","60,558,897","1959","1864","1797","1797","265","60,2122","2039,2040","3898","678","1576","535","1576","1228","3146","1127","597,734","60","1058","87,88,89,90,91,92","734","1581,1582,1583","1220","2221","610","-2049","1576","1576","3620,3621","1864","535","1962,1963","3110","-2049","265","1936","659","1616,2860,2861","1067,1068","3535","1866","2237","3681","793","1962,1976","1576","3133","60,717,718,1864","2724","911","622","60,819","1215,2021,2022","734","1962,1976","1576","243","1963","3215","597,2606","1963","60,610","63,1797,3540,3707","734","2805,3403","963","255","558","3196","734","291","543,1863","128,1639","734","610","63","60","734","610","3340","610","740","243","548,694,1242","376,377,378,379","612","1203","1861","691","128","1861","1962,1963","128","1864","1576,2615,2616","3414,3415","3126","128","2462,2463,2464","558,771","60","543,1863","1868","1963","558","3765","1963","237","691","1576","1021","622","1863","1364","1962","392","60","60","1963","734","841","1963","3864","1963","2634","1349","3345","1863","597","597","-243,1452","771","547","565","1959","1021,1618","60","508,1248,1249","1963","1963","60,1863","2319","1864","521","1936","4000,4001","1963","1576","734","60,3892","734","763","578,1797,3682,3683","60,112,113,114,115","1119","842,936,1797","1119","2142,2143","63","60,571,1862","1797","578","60,63,4007","60,62,1100,1119,2989","-243,1452","-2049","582","283","547","492,521,623,835,887,888","935","1119","622","558,897,930","1963","2847,2848","963","1576","1576","610","734","1428","3556","63,691","2206","3842,4025","1862","1863","60,565,1119,2034,2036","1576","720,822,1175,1198,1645,1646","60,1799,1800","1221","1576","1373","237","518,1962,1963","1864","1368","1576","550","1576","3107","2764","1044","2981","3475","1510","2232","2082","1367","1936","60","1522,1962","1936","808,809,1862,1863","1459","1962","1962","1954,1955,1956,1957,2006","491","237,2624","237,2624","1705","518","1982","2779","128","734","1962","386","933","1797","60","1481","535,734,1238","1550","734","3383,3384,3385,3386,3387,3388,3389,3390,3391","771,3446,3449","1962,1963","571","265","563,905,906","103,1092,1603,1659,1738,1739,1740,1741,1742,1743,1759,1760,1761,1762,1763,1764,1765,1766,1767","771","720","492,889","1246","1482","60,1057,2025","822","4100","3688","691","1820","1962","1367","1367","963","1962","-2049","1962","1576","492,889","60","1172,3151","1101","1862","1894","1576","1834","761","60,4091,4092","1531","734","-2049","-264","1797","1316","60","2585","1576","1510","1367","1367","1963","3257,3258,3259,3260,3261","265","265","1608,1878","128,1608,1611,1613,1614,1615,1616,1617","60","1862","734","1367","1367","1472","63,1576","2487","734","2506","771,1369","582","60,1119,1896,1899","340","1119","1797,1894","1863","1872","790","1367","1067,1068","60,582","63","1223,3702","733","237","734","1576","1576","1866","1098","2967","1576","514","514","1962,1963","734,1862","543","2426","647,1002,1079,3155","771,1821","1119","60,521,565,645,646,1797,1827,1894","543","3004","1797","1982","1965","60","871","60","734","2178","3221","1967","610","-2049","1355","1576","2357","2841","1367","265","550","1861","1891","1962","571,963,1862","60","1223","424,1943","491","265","1367","3616,3617,3618,3619","2885","799","1997","63,1822","734","734,1220","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","3257,3258,3259,3260,3261","753","1119","60,521,536,867","1119","734","569","492,543,564,1104,1301,1302","60","734","63","1067,1068","60,548","1067,1068","535","1797,2824","265","60","1361","1576,1928,1929","1896,1898","1119","60","60,1864","1289","1067,1068","1576","535,650,734,1844","60,734","1864","1862","3754,3755","1576","1119","1962,1963","544","908,909","3554","1704","582","1797","2668,2669","2669,2682","771,2567","1861","1894","1863","60","1862","830","819,1119,1872","1576","60","597,1844","60,1119,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,2536,2540,2541","1367","1864","1471","1864","1576","1576","2543","1861","610","148,1215,2020,2021,2022","610","610","1417","1576","60,128,893","492,889","492,889","963","734","1223,3702","1081","1844","1576","734","1861","1862","963","1962","563","2479,2480","1409","581,760,2862","1021","734","696,734,1079","622,867","1510","1355","1040","1576","2167,2235","1797,3543,3544,3545,3546","237","1864","571","491,1755,3656","1863","1860","3635","563","1576","771,1647,1648,1649","1026","2481","734","1748","1928,1929","549","1576","558,1583,1633,1634,1635,1636","847","597","1862","237,492,558,2593,2594","1576","734","1962","1367","2962","1346","103","733","1576","1962,1976","237","1861","550,1053","734","1576","1576","535,693,734","1576","1067,1068","93,3367","4051","548","1576","511","1368","804","1576","265","558,2600","544","1263,1522,1576,1579,1586,2806","1021,1618","1576","734,2376","1755","1845","1346","265","734","734","550","521","582","3536,3653,3654","626,1187","1576","1576","1223,3702","2862","1067,1068","1576","2617","237,558,2790","3623","1962","1962","734","548,582","60,1797,3321","60,1797,3321","60,1797,3321","60,1797,3321","60,1797,3321","60,1797,3321","2634","264","1086","226,1755,1962","878","982,1858","598","581","-2049","237,238","514","1175","1510","82,83,84,85","775","1576","734,1079","3012,3013","1510","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,2129","1576","1576","1576","1887,4080,4081","62,711,1576,3252","1510","-2049","1936","553,734,767,2407","3454","60,622","1576,2553","1864","923,2950","60,1114","1863","617","-61,-62,-63,-64,-1798,-2019,-2040,-2041,-2049,-2123","1576","60,1107,1875","550","1576","1936","3646,3647","734","1984","643","3623","1021","265","60","958,2752","3341","1226","60","830","1980","3471","819,1223,3702","3421","875","1576","1797","1223,3702","1962,1963","543,2626,2627","2996","1486","3007","1220","1576","243","60,1002,1003","2769","734","-833","2396","1650","1936","1936","933","1936","851","1205","3356","2634","60","738,2871,2872","116,117,118,2302,3199,3457,3458,3459,3460,3461,3462,3463,3464,3465","3397","933","2823","2823","1797","1797","1814","571,1210","2161","707","4182","1545,1583,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","740","793","265","558","1119","734","2917,2918","1576","1962,1976","822,3687","1962","1324","916","492,889","492,889","1921","2634","880,1861","1576","60,720","549","1928,1929","1080","1861","1576","1962","549","1367","265","1864","2276","1586","842,1147","3801","963","543","553","1962","983","3912","2397","819,1119,1875,2397","1985","1092,1603,3045,3046,3047,3048,3049,3050,3051","60,1057,2025","1367","1576","60,1799,1800","916","550","4120","2307","691","624","518","3402","913","553","553,819","1576","3822","1936","1301","549","3166","60,2715","1434,1435,1861","734","1119","1576","243","1962","1862","1863","508,1248,1249","2260","963","563,714,734","1119","3807","734","1372","1367","610,734","265","4105","1576","60,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","3538","1243","1671","771","1861","60,61,62,63,2018","734,1863","60","1175,1576,1637","1147,1928,1929,1930","2360","265","734,2376","734","1576","550,1290","1962,1963","1563,1564,-1566,1566","1576","565","60,128,734,913,1402,1685","1119","1576","1562,1657,1733","265","582","809","3898","492,889","1246","963,3445","1576,3123","2697","543,1863","2689","1576","914","3169","3119","610","70,71","734","626,1067,1068","775,3078","793","491","1962,1963","610,1848","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","948","948","916","771","1962,1963","734","734,822,3222,3721","734","916","2435","622,1423,1797","1962,1963","94,3513,3514","1510","1576","237,2756,2757","2913","-2049","60,565,1863,2034,2036","1576","558,1583,1633,1634,1635,1636","1223,3702","1223,3702","2919","1367","771,3552","1367","550","1367","905","1982","3734","60,830","1364","2511","63","1367","1367","543","1367","597","1367","597","1367","1021","610","536,563,835","617","3197","936,1545,1658,1659,1660","542","1006","1672,1673,1674","1576","582","1547,1560","1861","1021","691","2913","610","1576","265","981","1576","1861","1863","2842","60","492,889","1016","1550","734","734","3069","691,734","734","734","734","734","650","582,734,2043,2370","734","734","650,734,2705","1936","508,1248,1249","612,1543","1862","1797,1863,3543,3544,3545,3546","734,1860,1863,1872","60,2652","492,889","1119","1008","1578","-264","3169","2445","734","3561","1936","1576","569","-2049","1576","774,1694","1861","558,1531,1699,2719","558","243","549","734","1051,1352","1967","237","1936","710,711","1959,1968","60","1576","1576","888","3801","2549","916","1342","771,2859","60,1797","691","1786","1198","806,1119,1576,1823","1576","1367","1936","1373","2245","1576","1576","544","647,876,2283,2284,2285","60,1057,2025","1364","734","60","734","691","650,734","734","60,3054,3055","1861,1862,1863","872,1074,1104","622","565,1797","558,691,1119,1663,1797,1890,1914,2756,3280,3281,3282","617","1531","60","659","610","691","1223","60","714","549","582","1576","1119,3347","1863,2388","128,1462,1586","265","544","1531,2384","1576","913","60","63","1449","2301","1424","1576,1840","1576","1962","1576","793","1255,3801","237","1510","60,61,62,63","1246","1936","226,1755,1962","734","237","1576","508,1248,1249","1936","734","265","571,581","1417","233","126,127,1374,1375","60,532,544,571,645,951","549","1551","243","63","1301,2342","582","438,439","771","1861","2298","60,1369,1830,1894,2037","2630","1962,1963","265","265","983,1276","581","2624","1576","93,1987,1988,1989,1990,1991,1992,1993,1994,1995,1996,3278,3279","265","1912","1861","691","1862","691","691","691","1119","691","60,691","1863","771","1891,1892","734","1936","1526","690","265","1576","60","1175,1583,1733","1245","565","795","543,1863","795","265","521,1822","265","1962","265","1576","60,2033","1510","2481","543,650,1856,2446","2045","237,2174","1576","2940","508,1248,1249","795","734","1576","963","1510","1609","508","563","1067,1068","1936","4077","2913","1894","1861,1862,1863,1864","1964","4117","2853,2854","1959,1962","3768","543,1863","60,1797","60,237,1113,3076","1119","1802","1895","771,1797,2265","714,905","1576","1122","510","1576","1962,1963","1962,1976","1576","521","734","1980","1576","1962,1963","3117","237","734,1309,2509","582","2358","582,2395","128","1576","1861","691","2924","1936","-243,1452","1367","61,1215,1863,2019","1860","1736","1576","3018","2324","1118","1936","265","1576","1936","1936","2755","734","1576","3512","1962,1976","1576","1576","60","551,679","1367","1576","60","60","3806","1510","1576","60,691,2110","270,2783,2784","622","-243,1452","548,694","492","1351","852","514","1059,1531","558,1925","610","933","4110","2908","1862","1887","3314","1797","734","1576","936,3633","518","549","610","581,699,700,701","933","1367","2165,3230,3231","1912","734","1962,1963","793","1576","60,548","60,535,610,626,643","1576","691,3799","1954,1955,1956,1957,2006","771,3228","3107","694","1936","1862","3834","60,1445","1862","63","492,607,624,734","492,607,624","734","3838","1954,1955,1956,1957,2006","1576","2621","1004","1576,2180","1962,1977","60,581","252,2267","3361","1962","1862","1367","1367","1367","1576","1258","680,681","612","1085","1804","60,1870","61,1215,1863,2019,2021,2022","1388","60","2021,2022","60","61,148,1215,2019,2020,2021,2022","643","2096","-243,1452","3149,3150","1009","734","1342","581,607,609,610","793,1930","2557","3732","1301,1576","734,1002","691,963,2891","543,650,1856","581","543,650,1856","543,650,1856","581,1849,1850","734","734","543,581,734","543,650,1856","734","543,650,1856,2446","60,734","734","654","734","563","2371","1576","1576","1223","-2049","1576","237,2632","916","1576","60,2039","3620","4033","1576","412,413","3352","338","660,661,662,663,664,665,666","660,661,662,663,664,665,666","622","1862","1862","1671,4056","734","1861","1364,1576","548,582,694","1962,1963","518","3133","1119,1576","1962,1976","1462","963","558,1531","1894","610","535,581,623,640,641,642,643","3486,3487","1962","933","734","1223","740,985,3747","734","643","1510","1962","3214","759","265","1797","1576","1510","2319","60","2782","1367","2857","1962,1963","734","1367","2493","1576","2454","3353","60,63","2039","63,722,3540","1861,1862,1863,1864","916","1710","3015","734","3077","62,691,771,1797,3751","1962","913","916","933","237,1925","1982","60,622","60","1576","3029","237,1943,2624","1576","558","920","1962,1976","806","60","1576","916","1119","1119","1119","514,2913","734","734,1866","60","2043","1002,1079","2358","563","492,889","734","734","60,734,1827,2998,2999","734","694,1324","582,694","622","933","3523,4193","1797","892","734","647,1205","1576","1936","2396","2817","558","60,2393","1426","243,961","60,128,563,644,1522,1862","543","1833","1367","1963","1963","916","1962","734,788","1367","1912","1545,1546,1547,1548","1963","1980","771","1962,2928,2929","1576","691","60","1367","1963","2830,2831,2832,2833,2834","1439","1468,3814","2409","1963","2908","517","265","643","63","1963","308","963","547,2744","565,1119","324","734","1963","1963","1963","1963","1963","1576","1576","409,410,411","2630,2840","3216","62,1913","62","1576","3916,3917","734","60","60,3892","735,736,1864","771","63","1797","63,722,1797,3540","1894","1962,1976","1926","2391","492,521,623,835,887,888","60","582","1797,3543,3544,3545,3546","1963","60","60","1119","1963","1576","2583","2195","788","1576","1797","1119,1797","1797","1862","1246","1755,3786","265","1927","1439","1949,1950,1951","3008","1576","617,1862","634","2595","1862","1133,1134,1135","2196","1576","963","63","1067,1068","492,889","1067,1068","3237","60,154,155","-243,1452","-264,-2952","2927","2080","1119","1936","934","2526","1282","2422","1982","1936","1936","526,1967","508,1248,1249","734","1797,1894","1936","1797","1962,1963","617,726","1864","715,867,1074","647,648","237,2624","1576","233","2421","3019","1862","60,63,691","597,734,2893","1928,1929","2223","1119","262,514,524,963,1133,2881,2882","734","1510","553","226,1755,1962","4089","514,1875,2808","619,1119,1797","936,1545,1658,1659,1660","565,1797","1576","1962","734","103,842","1962","1655","734","1621","1342","1954,1955,1956,1957,2006","1962","933","1510","975","1586","265","-2049","2866","492,889","1576","60,1057,2025","1862","3720","14,22,479,480,481,482,484","265,1386","933","1367","1576","1367","243","1576","3274,3275","543,1104","1367","1367","1367","1367","1576,1863","2164","1547,3489","773","2200","1236","543,597","1962,1963","1367","1367","771,1112,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,3452","1367","1214","60","550","1119,2858","1862","1797","532","659,691,913","706,1908,1909","1797","820,2263","1933","262,1586","860,866","60","1576","60,1896","3444","740","711","1119","4194","734","1119,1862","60","-2049","1576","1576","1095","3370","734","-2049","610","1220","734","1862","771","60,521,645,646","760,1369,1894","1119,1862","60,610,626,1188","734,1119","830","-264,-2952","1016","696","696,1016","265","237,1572,2205","734","265,508","1172","364,365,1953","1576","1862","1962","1962,1976","3667","1367","1861","1962","1962","1576","1367","1367","734","1862","60,691,963,1609","734","734","-243,1452","1367","60","3616,3617,3618,3619","4137","4106,4107","3420","3125","60,63,1822","597","2362","1457,1699","1827","3257,3258,3259,3260,3261","1079","3257,3258,3259,3260,3261","1397","691,734,750","548","60,582,734","60","492,889","548","650","492,889","861,864","1822","734","750,2361","1067,1068","691","1576","2913","822,3687","558","734","605","60","733,793","1576","610","1576","582,777","550","2718","237","2446","572,3354,3355","861,864","60,-1881,-1882,-1883","1797","622,1119","60,1119,1862","645","1844","610","734","1844","1119","1119","734","1147","771","734,1827","148,1215,2020,2021,2022,2023,2024","3876,3877,4168","1021,1618","1576","549","1551","1021,1576,1641","1528","2711","2060","1576","1576","734","60","963","4082","734","1220,2304","1962,1976","734","1576","508","543,1863","543","2913","1862","1576,2367","558","1368","1119","1067,1068","819","734","813","963,1085","3040,3041","1928,1929","492,1416,1916","237,563,734","2909","1019","1936","550","3375","691","1862","1576","1576","1576","1576","255,2787,2788,2789","508","265","1576","1576","1576","1576","788","766","3623","622","548,582,610,694","543,582,610,734","508","3075","1367","1342","1181","610","1864","1439","508","691,1576,1670","1861,1862,1863","1576","4147","1220,2286","734","543","734","597","82,83,84,85","2101","1367","549","1367","734","647,2396","103","508,1248,1249","1962,1963","793","312,313,314","842","656,734","734","2524","492,889","1576","511","1962,1976","543,597","543,597","543,597","63,771","645,1871","734","535","1576","1797,1891","1576","1205,1469,1470","1576","1510","265","444,445","565","521,1339","558","2661","588,730","1967","1048,1621,1659,1708,1728,1729,1730,1759,1760,1761,1762,1763,1764,1765,1766,1767","1962,1963","60,582,998,1000","60,997,998,999","1002,2282","1576","3313","508","1510","1967","1583,1585,1586","3756,3757","734","1026","1576","1576","1934,1935","1324","3061","2319","1962,1963","558,1531,2477,2478","3454","310","1163","1576,1652","1699","558,1925","1797,1894","1576","1576","526,529","842","734","1576","1136,1137","265,1962","911","1962","2671","1342","2289","1576","1576","1284,1285","3144","1962,1976","535","734","128,1402","224,225,518,1962,1963","643","771,913,963,1840,1982,2101,2105,2106","518","610","933","1941","932,933","526,1967","1962,1976","872","-2049,3820","280,281","1936","280,281,4146","284","1962,1976","3238","1367","1367","1462","1328","1936","837,838,839","1860","1576","714","1576","1936","2448","1967","936,1545,1658,1659,1660","793","1868","734","2326,2327,2329","734","1576","4108","2634","60","927","265","558,1583,1633,1634,1635,1636","1220","1576","1367","3685","1797","2237","60","1748","3061","60","2753","856","60","1967","1576","226,1755,1962","491","1364","528,1936","3801","3919","1797","60,3971","565,1891","565","1576,1917","1092,1603,3045,3046,3047,3048,3049","565,1797","1670","1576","1576","1263,1583,1666,1667,1668,1669","1576","2045,2943","734,2394","553","2226","1576","792","1962","1119","103","1301","1936","1576,2046,2047,3302,3303","1936","1464","734","734","916","2237","1962","1726","1659,1709,1759,1760,1761,1762,1763,1764,1765,1766,1767","1696","3924","60,1797","60","1864","60,940,2262,2347","60","1797","1576","60,1605","60","1576","1962","1576","4119","103","265","1246","1962","1962","1119","1576","1797,3543,3544,3545,3546","389","1962,1976","1962","1962","1221","1576","1962,1963","128,1117","612,904","2408","521","2913","1912","1576","60,548","734","2180,2553","1555","60,2938","1147,2277","1797","2634","492,889","597","2308","60,63","1576","-264,-2952,2962","1936","4014","1047","415,2013,2014","265","2013,2014","2013,2014","265","532","1517","1497","265","734","1531","734","549,581,988","60","1959","354,358","265","558,1925","1367","2913","265","3358","265","1620","492,889","1827","237,2624","734","764","128","1367","1367","492,889","491,1822","578","1367","1576","1067,1068","770","1962,1963","1367","1367","1367","1936","492,889","3768","492,889","492,889","298,299","1576","2229","1576","1576","936,1545,1658,1659,1660","1962,1963","265","1439","1962,1976","1342","763","734","265","1733","492,889","650","734","1862","1576","602,4129","265","1301,1670","1079,1858","734","60,62,63,734,1822,1894,3599,3600","610,734","2817","3120","622,1710,2281,2282","491","597,2265,2266","2358","734","734","2825","60,1431,2974,3289,3290,3291,3292","1853","734,2325","624","734","544","492,889","60,61,62,63,2018","1367","1797","2239","1576","558","940","1244","1094,1567,1568","650,922,923,924,925","734","548,582,694","1067,1068","492,889","2384","1967","265","1102","2287","734","1962,1963","237,1576","1576","3500","1098","3500","2849","1119,1215,2021,2022","691","2936","1576","265","262,1737","605","60","1982","237","1967","610","558,1925","610","659,691","1067,1068","2962","734","3768","3768","734","734","734","610","2340","1962,1976","916","1576","1576","3475","1861,1862,1863","3183,3184,3185","916","1862","1576","2493","1067,1068","1967","755","1296,1576","3865,3866","3348","1583,3242","2237","691","740","1059","1576,1918","60,2084","-264,-2952,2962","60,103,1608,1688,1689,1690","265","2511","265","1301","1861,1863","1860","514","558","677","1962","842","3739","1576","631,1576","734","1255,3801","1908","1576","265","2753","128","128,893","1462,2275","128","60,1797","696,763,1570,1571,1572,1573,1574,1575","3827","1962,1963","547,565,1864","1861,1862,1863","237","518","1510","1962,1976","1962","1861","2616","1797","1962,1963","610,734,1067","63,1576","1576","1576","60,1369,1830,2037","1576","933","401,402,1189,1190","923","3411","2748","2680","1862","60,63","734","691","734","2052","734","267","1576","959","1962,1963","1576","733","2310","1576","237","237","93","734","60,1522,2484","60,734","1133,1134,1135","1301,1576,1797","1301,1576","558","60","1119","60,1797","521,1822","521,1822","521,1822","617","1954,1955,1956,1957,2006","1954,1955,1956,1957,2006","1962,1976,2202","1367","933","1510","265","60,2033","508,1248,1249","2253","793","2913","237","691","549","2913","4050","492,889","1896,1900","3406","734","734","647,648,750,1309","60,1894,2022","532,3699","60","1118","1894","532,571,1861","1863","706,2352","1119","1862","1050,1051,1052","1301,1576","1755","1576","1367","62,63","1865","1301,1576","265","4151","543,610","734","1204","582,694","521,734,1797","734","563","1119","2444","582,694,1324","734","1223,3702","60","734","2496","535,734","1797","1962","1962","1982","1349","518,1936","1576","3623","1962,1976","492,889","1962,1963","1119","734","237","2731","1936","60,1031","265,1212,1962","1576","1576","60","60,128,2804","551,650,3805","63","1755","659,691,1576","492,548,734","514","2446","734","1861","491","1797,3808,3809","1220","2052,3783","265","1504","2493","1217","2633","734","1576","243,659,691,734,1864","1462,1586,3959","1301","3152","1367","755","594,1962","1510","2753","60,691","2753","511","1512,1755","565","1608,1888,1923","1576","119,120,121,122,123,124,125","60,924,2844","521,805","70","1862","1543","1837","1962","734","1439","1510","233","1936","734","3456","582","3394","510","508,1248,1249","691","650,734","1342","4205,4208","60","1147","237,2624","4044","1498,1499,1860","1962","691,963,2891","543,650,1856","492,889","1153","2358","610,734","60,578,1223,3555","734,1576","734","734","543,650,1856","650,1855,2446","543,650,1856","734","734","1655,1928,1929","659","1531,2497,2776","62,571,1119,1861","1576","1046","650,734","492,889","1223,3702","1862","1982","1576","2357","1962","2368","2368","2368","1576","734","558,1417","1510","1576","622","1131","265","558,1925","1501","1959","3324","1067,1068","1962,1976","341,475","1405","718,1864","265","1576","1427","2679","3397","63","647","265","1735","1576","1963,1980","1510","1220,2273","1928,1929,1930,3678","558","1576","1963","1936","1504","1963","2054","734","732","1963","1246,1861","1963","734","1963","1862","2793","1962","1576","2616","492,889","734,3037","1067,1068","734","2520","491","1067,1068","734","734","1457,2886,2887","1458","1576","1862","2313","691","734,1928,1929","3043","1576","771","3181,3182","1576","783","62","733","617","543,1863","1963","1962,1976","1962,1963","597,647,648,649","403","1963","521","1039","74,75,76","1367","1367","60,521,1080","2219","1301","1342","1510","822,1797,3222","617,1962,2609","2636,2637","3431","1863","819","578","947","1959","2828","1861","558","1936","1936","491","1576","1936","1963","429","2643","60,565,1119,2034,2036","1223,3702","1963","-243,1452","897,1576,2572","1797","265,518,519,520","3961","1576","1576","1255,3801","60","2192","1963","103","3079","1220","1018","265,872","1936","1576","60,565,1119,2034,2036","60,565,1119,2034,2036","1962,1963","793,1576","1806","1576","237,1576,1663,2922,3138,3139,3140,3141","2279","1528","1576","1576","1576","1576","1576","128,963","548","734","610","734","239,240","243,1797","1576","1576","830,1861","578,1891","547,1861,1862,1863,1864,1891","3669","1367","3504","286,287","1576","508","2766","691,734","1576","93","226,1755,1962","1962,1976","771","1936","226,1755,1962","933","1936","521,1219,1220,1221,1223","1967","2319","1936","237","734,2375","243,1962","60","265","1511,2428","3485","1687","591","294","1936","433","514","1576","2039,2040","734,2361","734","558","788,1576","549","4117","549","928","3108","60,830,2715","1543","103","255","265,539,540","1962","1510","1510","3035","734","2153","2386","734","734","3085","1576,1928,1929","60,1057,2025","1576","-2952","771","255","1797","60","63,3925","734,2394","60,1797","1367","1962","912","243,1509","1367","491","1748","2664","1962,1963","1962","387,388","842,963","60","60","1510","3454","1962","963","1510","1576","1864","60","1576","734","60,565","771,1223,1659,1721,1724,1759,1760,1761,1762,1763,1764,1765,1766,1767","3254","1057","734","4072,4073","1291","582,610","1067,1068","601","3327","1797","63,734","1861","1758","60,734","60,548","1861","521","60,548","1600,1602,1603,1604","2004","1858","558","558,1925","265","1077","1962,1963","1576,3026,3027,3028","1576","610","1962,1963","265","1576","128,1402","226,1755,1962","226,1755,1962","514,1021","265","1962","1924,3996","514","1223,3702","610","1011","1921","60","1,2,3,4,5,6,7,8,9,10,11,12,13,15,16,17,18,19,20,21,22,23,479,480,481,482,484","492,889","93","707","1462","734","1830","237","734","1962,1963","714","60,548","1067,1068","492,889","492,889","889","1861","-2049","1962,1976","1576","1865","793","701,1556,1557","1862","526,1967","650,734","1576","535","2242","569,647,648","22,479,480,481,482,483,484","936,1545,1658,1659,1660","1862","2319","734","60,1864","3782","2493","1119","610","1844","734,3659","63","60","1439","535","1540","1576","1864","423","1936","265","459,460,461,462","535,1844","1104,1118","963","60,565,1867,2034","60,565,1867,2034","1198","734","734","1576","492,889","1576","265","2069","2069","1576,2876,3246,3247","714,1279","2559","2433","1576","1576","491","60","1067,1068","1517,1528,1576,2987,2988","1576","612","787,988,1860","1067,1068","1576","60","1119","-2049","1367","237","1649,1681,1682","2144","1576","963,1535","1510","1576","60,61,62,63","1967","1342","776","255","2133","1954,1955,1956,1957,2006","1576","1367","1143","1075","1962","-2049","2667","1510","271","265","237,2624","610","1967","1301","1962,1963","1367","1576","793","1576","734","60,128","543","734","60","734,1002","734","3962","1980","2052,3783","356,357","1962,1976","1010","60","1962,1976","913","492,889","1939","1576","543,1356,1357","368,369","1936","1417","1962","265","1861","734","465,466,467","734","103,4027","659","932,933","691,1002","4117","535","750,1309","2204","535","1962","3623","1962,1976","1576","1367","963","60,1797,3321","60,1797,3321","1429","1967","997,998,999,1000","288,426","1328","876","1962,1976","1936","60,601","1862","514","565","128,543,1610,1861","2826","3214","1576","3623","1576","514","734","1576","1733","265","1119,1797","1862","622,706","1367","1351,1576","610","1576","2554","1576","1576","597","734","1021,1576","60","521","1936","1223,3702","1223","1223,3702","1962,1963","3065","3223","963","1198","514","1962,1963","1643,1644","1364","1863","237","565,1223","1576","60,551","1962,1963","650,734","514","265","4115,4116","1797,3543,3544,3545,3546","1576","1220","1367","60","543","1342","734,1797,1894","1962","1962","60,1797","691","3623","-2049","1255,3801","610","1021","1880,1881,1882","1959","1331","2962,2963,2964","771,1576,1699","526,1967","1576","543","1409,1515","1576","755","237,1943,2624","1967","1041","63,1576,2553","2807","508,1248,1249","933","492,889","1797","341,342","2677","265","1576","1420","1862","1301","63,1369,2041","1092,1603,3045,3046,3047,3048,3049","543","1576","508","3686","734","2763,2764,2765","518","1962,1963","916","650,734","734","1797","237,921","128,1669,2696","694","691","1962,1963","1488","597","1576,2046,2047","1686","2913","2469,2470","1680","1576","60,1576,1799,1800","834","1175,1576","1959","1936","1962,1963","1797","1576","128","819,1223","514","807","1576","597","734","1962","492,889","543","2364","1576","1576","60,548","1576","265","1576","1936","60,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","514","1576","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2311","1748","1147","1576","650","265","549","-243,1452","1962,1976","1119","1576","1576","265","1862","508,1248,1249","2241","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","514","1576","1797","1962,1976","1962","1962","2327,2328","243,617,771,1439,1649,1681,1682","60,1697","1367","558,1583,1633,1634,1635,1636","1367","1576","1367","1367","1367","492,889","508,1248,1249","1980","2209","1962,1963","2446","1576","537","1962","492,889","734","1962,1963","1439,1440","963","610","60,1799,1800","1962","265","1962","1962","60,2385","963,1734","2215,2216","2216","1964","824","1052","986","734","1962,1976","431","1175","1576","1861","1552,1553","1352","1962,1963,2865","1576","1962","1576","1755,1962","4128","544","1962","1640,1641","1797,3543,3544,3545,3546","787","1936","1861","734","535","734","734","734","1368","1962,1976","940","1223,3702","508,1248,1249","771,1755","1531","532","1862","1797","1576","514","60","4181","1576","1576","734","2761","1424","1367","1367","3109","1119","1962,1976","1576","1026,1220,2240","1576","643,963","734,1217,2589","2302,2598","1576","1967","1894","1723","1367","734","521","1962","659","243","508","1642","492,889","1894","-3268","265","1576","265","701,1556,1557","1797","1576","1967","-3858","3840","1576","1962,1963","549","265","1962","1576","508","1059","842","734","763","734","1864","1887","60","963","1127","1576","734","518,1962","4117","70,71","734","1861","521,1822","1576","262","1962","237","1246","1067,1068","734","60","734","1576","2384","1576","1367","1119","60","60","1797","1797","1576","60","1119","128,771,893,1650,1651","2795","1367","265","1576","367","1891","1119","366","578","526","550","3234","623","1670","226,1755,1962","565","1367","1576","492,889","492,889","60,548","1119","1536","1962","1518","549","1576","2237","2825","2634","1962","518","265","63","1967","265","793","763","610,734","734","514","1936","913","600","1576","1936","563,734","734","734","694,734","714","4210,4211,4212,4213","622","1119","1269","1576","1367","1797,3543,3544,3545,3546","4055","1797","526,1967","4035","60","1576","1032","1576","3002","1576","1576","793","1198,1205","1576","1936","1962,1976","1576","558","4012","734","3114","60,61,62,63,2018","60","940","3149,3150","63,1369,2041","2343","548,582,694","610","734","1936","1576","93","60","610","1316,1322","492,889","693,1851","734","543","588","492,889","734","734","610","543,956","581,610,734","492,889","1822","1059","1962","1273","1936","2384","1223,3702","793","1926,2649","1198","-2049","558,1925","518,1962,1963","2913","265","1367","2294","2013,2014","221","3698","61","1962","2913","-2049","916,2160","1067,1068","1576","898,1936","1962,1976","237","1119,1659,1759,1760,1761,1762,1763,1764,1765,1766,1767,3552","1576","1936","1576","558,2386","916","1797","1962,1963","1576","1962,1963","3660","543","1576","1963","1576","793","3470","610,734","579","1576","60","508,1248,1249","93","1576,1922","2537,2538,2539","1963","1963","1962,1963","-2049","4114","1963","633","1326","1963","1497","610","1963","265","60,61,62,63,2018","1257","734","1342","2359","492,889","492,889","1067,1068","1342","734","709","694","62","3550","734","734","60,1198","60","1963","1119","734","1963","1862","128,893","1576","1980","2319","237,2624","518","2049","543,1863","3381","521","1963","755","1576","265","565","1963","1686","1963","2884","3959","543","60","1963","1367","643,906","3072,3096,-3098","610,650","1963","514","233","1510","1998,1999,2000","1797","1492","1797","4065","1026","60","1367","60,1119,3001","2097","1963","1963","548","610,734","1962,1976","2493","1862","1860","1223,3702","1863","1797","1223,3702","563,714,734","60,1223","536,622,689,1864","-243,1452","1963","1963","60,565,1864,1867,2034,2035,2036","398,399,400","1967","1220","362,363","734","1967","60,1659,1711,1759,1760,1761,1762,1763,1764,1765,1766,1767,2991,3481,3482","1059","793","514","60,565,1119,2034,2036","618","1198","2357","60,128,1119,1473","1547,1560","1962,1963","1576","963","581","1801","771,1647,1648,1649","1959","1912","755","1497,2566","63","1732","938","233","1962,1976","1862","755","734","1967","2011","842","60,1119,3104","549","536,714","1473","237,916,2624","1576","1936","1367","1175,1576","1962,1976","756","993","509,2502","1755,1962","1962","433,434","763","3623","1576","1133,1134,1135","1962,1963","243,787,3057","543","913,1246,1364","1905","1862","2913","288","1367","3541","3336","261","1119","1576","103","548","60","1004","734","60,1057,2025","60,2026,2027","491","1962,1963","2727","1576","1019","1367","1198","376,378","3949,3950,3951","511","273","128,1608,1611,1613,1614,1615,1616,1617","1962,1964","1964","622,1154","2913","1367","1367","226,1755,1962","3414,3415,3416","60","60,2734","1962","558,1583,1633,1634,1635,1636","60","714","771,1608,1722,1723","237","60","602,734,3536","1576","1862","60,691","1098","734","60","1936","60,2818","734","535,581,643,650,1186,1187,1188","60,1119","543,1863","1175","1967","24,25,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,498,499,500,501,502,503,504,505,506,507","1263","673,674","60","549","691,963,2891","237","265","1913","492,889","-264,2095,-2952","597,734","60","255","1576","1962,1963","1962","1962","1959,1980,1986","1962,1963","1933","1021","255,390,391,526,1943","1367","3616,3617,3618,3619","3616,3617,3618,3619","24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,498,499,500,501,502,503,504,505,506,507","1962,1963","1067,1068","3257,3258,3259,3260,3261","60","1067,1068","1067,1068","535","2230,2231","691","1864","771","63","913","2392","1576","1223,3702","1576","1576","1576","544","1868","582","1962,1976","543","543,631","734","1439","734","1962","1138","1502,1503","60,565,1863,2034,2036","1223","1962","1367","2913","2942","1576","610","734","2399","3365","1412","237,1942,1943,2624","1576","1576","1576","734","2605","1119","1797,3543,3544,3545,3546","806","1576","4083","3768","2013,2014","558,1583,1633,1634,1635,1636","1576","691","3848","518","1967","793","1059","1962,1976","265","394,395","508,1248,1249","1936","1962,1976","63,3689,3690","793","691,734","610","1962,1976","3199","492,889","60,492,667","734","1439,3145","521","893","2876","1246","3135","1576","532,1341","793","1367","734","1510","1576","565","1576","60,61,62,63","1962","1967","226,1755,1962","1240","1367","1576","2933","1576","2453","3086,3087,3088,3089,3090","1862","1936","1220","2554","1576","555","1936","1864","544","1936","920","372","1014","788","3547","1576","543,1863","1962","265","761","1367","582","1959","1966","243,260,1966,3878,3879,3880,3881,3882","1962","1962,1963","1967","1967","60","1797","514","1581,1582,1583","1576","1576","1967","1576,1797","1962,1963","771,1840,1923,2102,2103,2104","1936","933","933","886","635","923,1246","3623","442,443,508","237","1962,1976","514,842","508","265","543,650,1856","1576","842,3623","793","1576","2545","2623","427,428","1576","1255,3801","3801","1576","1962","714","1967","1865","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","734","1576","2180,2650","1863","492","2319","-243,1452","265","1967","1576","60,63,691,1369,2041,2042","734","1576","543,650,1856","2129","686","2129","1967","1092,1603,3045,3046,3047,3048,3049","2336,2337","128,1119,1351,1392","1912","610","492,889","1576","3069","508","1797","1367","1119,3393","763","643","543","3560","1094,1567,1568","1067,1068","2713,2714","1024","734","1489","1367","1367","1100","62,4157","936,1545,1658,1659,1660","226,1755,1962","128","492,889","492,889","478","60","2169","1367","1964","563","734","1002,1079,3155","558","255","4145","1021,3363","1576","610","558,1531","1226","822,963,1364,2180,2344","1576","723","563,714","535","2373","1067,1068","3308,3309,3310,3311","1310,3200,3201,3202,3203","610,734","1462","678","859","1510","1912","265","543","3632","1576","2013,2014","2013,2014","582","2371","1936","734,1576","265","3960","761","650,1854","734","492,889","1367","60","1576","678","985","985","1367","771,4069","492,889","734","2384","558,1925","1797","265","1576","237,2624","1914","1967","508,1248,1249","1067,1068","1576","793","1576","1324","336,337","734","734,2325","2312","1936","1967","1328","1862","1962,2673","792","237","1576","1962","3623","237","558,1928,3648","491","60","4203","644,691,1159,1206,1861","1220","255","643","771,3719","1963","3524,3525,3526","3524,3525,3526","3524,3525,3526","265","1376","60","1576","1962,1963","1967","2273","549","1936","60,61,62,63","1175,1576","63","2189","4040","3475","2013,2014","1367","1367","1367","1576","3895","1576","1576","1863,2388","734","60","2528","1576","1670","612","1576","1576","265","-243,1452","265","587","1455,1456,1457","738","1576","1576","1894","508","128,491","1576","1861,1862,1863","1962","1301,1576","793","128,771,1402","128","763","1962","508","1936","2361","1576","1797","1367","1962,1963","2246","60,63","1576","1962,1963","1962","650,734","60","2610","1962","2319","558,1925","3623","986","492,889","1576","913","1961","60","1926","492,889","237","734","1862","1962","265,550","3640","60,3530,3531","1863","1576","1576","22,479,480,481,482,483,484","987","1291,1328","261","508","734,1891","2634","3552","1962","1576","3784","1862","492,889","1962","1967","1967","1962","518","3414,3415","734","2634","1059","1576","597","473,474","1144","543","521","247,248","1576","1367","1706,3884,3885","1119,1223","652","492,889","226,1755,1962","1016","3705","793","2603","1806","226,1755,1962","265","2361","1936","128","2354","610","2440,3250","3454","1936","-2049","1462","63,1894","1576","1962,1976","2751","2021,2022","560,561","3999","1797","740","1339","1885","2892","2160","974,1962","1797,1894","734","1576","2446","734","1576","1576","60","1576","1178","1936","1936","933","916","1119","1863","1576","60,128,1594","60","2237","1576","1576","2590","2201","582","1223,3702","610","2368","2368","734","1962,1963","734","3637","1576","1473,1894,3272,3273","734","610","1964","1936","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","3649","1576","1067,1068","933","1967","558,1925","1147","571","1862","734","1367","916","1576","1963","549","1576,-1578","282","2319","1963","1576","1894","1576","1576","1963","2498","60","610","734","1869","60,61,62,63","734","63,691","1576","1963","1963","1683","1963","543,4178","1367","1645","1963","1576","734","1962","508","963","1861","1655","265","1963","60,597","1042,1043","1223,3702","1370","1963","1963","550","1576","1450","1576","2780,2781","1959","1962","1797","1223,3702","60,565,2034,2036","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","1223,3702","694","1963","514","236","2180","60,547,565,1119,2034","1860","1797","1797","1119","1223","558","243","1963","1963","1220,1576","2119","1984","1967","1962","1963","1963","1963","2207","1223,3702","508,1248,1249","2481","734","2522","2319","265","1576","1576","3506","2568","610","535","1536","1439","734","1967","1936","612","755","1672,1673,1674","272","2642","1980","1576","3835","1864","1864","1576","1355","1490,1491","1967","1576","1962","622","265","1581,1582,1583","1936","993,2502","1936","1936","1962","1576","237","734","2319","1962,1963","734","60,1894,2313,3268","734","734","60,3165","1441","492,889","1334,1576","610","3737","1962,1976","265","963,1562","2528","243","1367","3280","1332,1364","1021","267,268","265","60","3085","1862","265","565,1223","237","3693","1067,1068","492,889","492,889","1967","656,734","696","1246","659,1863","1576","1755","1576","518,1967","2092,2093","1351","832,1927","1862","1576","514","734","2446","543,650,1856,1857","563,714","243","491","1576","508","1576","3694","237,3476","1862","1864","1576","1364","60,565,1868,2034,2036","2198","650","60,565,1797,2034,2036","1220","1576","1576","734","1301","734","1962,1963","678","1797,3543,3544,3545,3546","1576","565","2013,2014","1286","1518","278","610","492,889","734","1576","734","3623","551,771","1576","1059","1861","1576","842","2631","610","3767","1576","1962","611","734","265","1576","492,889","1576","915","1576","1607","558,1925","1367","492,889","755","1962","1576","1962,1976","913","734","492,889","1576","543,597","755","1246","1962,1976","1967","1962","265","1962,1963","997,998,1001","3875","60,1908","60,61,62,63","1220","1962,1963","734","288,289","1967","963","2575","2575","734","691","913","1861","3133","734","4202","734","2473","2130","734","2199","1962","-2049","1014","1967","1967","558","1223,3702","1967","3796","771,1647,1648,1649","1576","1576","986","771,1647,1648,1649","1962,1976","1936","1367","1967","1246","1067,1068","2790","771","60,61,62,63","1171,1172","317,318","492,889","734","491","2902","1576","1220","1576","963","543","1863","62,536,771","1576","60,1797,3321","237","265","4132","1576","60","2079","1092,1603,3045,3046,3047,3048,3049","1576","1576","1936","60,61,62,63","1967","60,61,62,63","1576","526","1936","1246","1962","-243,1452","526,755","2039,2040","1367","2890","1838","771","959","610,1323","3547","508,1248,1249","965,1021","1576","734","60","563,714,734","1576","514,963","1576","60,514,558","2384","1119","650,734","1362","695,696","3677","2412","1576","237","1367","2310","492,889","734","3948","916","2013,2014","2013,2014","2013,2014","2013,2014","2648","549","-243,1452","1967","691,1119,1797","265","237,1655","916","1967","1173","844","3509","943","1367","60","4026","492,889","265","1542","2764","2764","4070","1367","610","701,1556,1557","1861,1862,1863","1550","564","1529,1530","1067,1068","526,1967","1967","1967","1021","1671,2348","237,558,1440,1595,1596","1962,1963","63,597,691,2520","694","1067,1068","492,889","526","1364","245","2257","544","2760","2386","2913","237","492,889","508,1248,1249","492,889","714","734","60","963","1576","1576","558,2264","772","1576","1576","60,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,220,1774,1777,1778,1779,1780,1781,1784,1785,1789,1790,1791,1792,1793,1794,-1796","265","1367","563","1246","734,3127","279","492,889","1962,1963","1107","2013,2014","60,61,62,63","691,734,1797","2579","734","60,61,62,63","2495","2361","1576","1967","60,61,62,63","511","1863,2388","1967","508,1248,1249","1576","734","1980","1912","1367","1367","1255,3801","93","265,1962","1921","1967","1912","966","659","1576","913","1936","128","60,128,1664,1665","1119","265","1576","3479,3480","1962","2319","1367","1367","1179","1198","511","1962,1963","3661","1655,1928,1929","1960","1917","1255,3801","265","1962","734","3455","1367","103,3920,3921,3922","647,2396,2699","734","1936","2913","1576","1119","734,1216","265","1962","3033","734","1358","1962","1975","1576","243","2308","1576","1894","933","518","1862","60","549","103,3850","1004","535,734","1505","1119","694","582","2913","2913","1465","265","1367","1936","1962","1576","518","2319","622","1963","691","2394","734","492,742,743","733","1059","1367","1354","1962","1962","734","508","1962","959","1462","691,1860","740","111","714","1962,1963","1576","1576","265","3030","736,831","1967","1829","2167","734","1067,1068","237","60","3467","60,1797","814","1576","3800","60,1799,1800","1609","543,650,1856","492,889","691","543,650,1856","954,955","568","1447","3158","755","1145","543","1936","1861","1576","3085","1576","492,889","2675","1912","1962","2368","2368","1209","1576","1576","3352","1936","734","1367","1531","1936","933","1962","1576","2522","1962,1976","734","1967","237","1576","559,734","1962,1976","1367","265,518,1380","2328","610","1963","1936","549","237","60,597","1067,1068","734","581,582,980","492,889","1119","1936","1962","1576","1963","1576","1962","508,1248,1249","1962,1976","1963","1576","1118","60,1080,2233,2234","1963","1963","1576","1980,3450,3451","1963","1936","612","1962","3072,3095,3096,-3098","563","1963","1963","93,1368","1223","1868","1963","1936","1963","1967","1963","1967","1963","1223,3702","376,1678,1679","1863","60,565,2034","1936","1963","1963","1962","1576","691","1367","60,565,1119,2034,2036","1936","1862","1576","1351","1813","128,543,893","1936","1962,1976","755","1962","1936","1964","548,610,734","734","1962,1976","1074","793","226,1755,1962","1861","1936","1576","508,1248,1249","265","1581,1582,1583","1967","933","1967","1576","1962","1098,1218","1576","1863","521,1894,2313","619","806","734","1576","1862","4133,4134","1367","1576","514","1497","734","734","1367","691,734","1936","2644","543","1959","1367","1367","644","734","508,1248,1249","60","1328","678","1576","571,734,775","1962","1926","670","1536","734","691,1576","492,889","492,889","328,329,330","1271,1272","3437,3438,3439","60,565,1797,2034,2036","1561","1962","521,1862,1863","60,1862","237","265","508,1248,1249","1962,1963","1024","1962,1976","1418","257","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","2794","265","4144","3616,3617,3618,3619","60,913","237,1943,2624","1576","1576","548","1067,1068","3084","3015","237","1862","1699","265","1026","771","793","60,565,1867,2034","1016,1301","3666","1510","3085","610,734","1463","1967","734","544","1861,1862,1863","548,1342","1576","734","562","1220","1576","734","1865","1026","60","3189","1576","612","1967","1367","1864","1962,1976","1342","60","610","514","60","558,1925","3623","1014,1267","1576","265","610","492,889","1367","1932","4144","543,597","526,1967","1967","1967","253","1576","2913","1962","734","734","1576","1576","1367","2575","734","554,555,556","596","597,1107,1310","610","3623","1967","535","1367","1936","734","341,342","2319","1861","1342","1016","3693","1576","643","1936","1962,1963","543,1863","1012","734","1962","1862","237","1067,1068","1936","936,1545,1658,1659,1660","1527","1367","265","1885,2672","60,622,645","1576","1962,1976","-4120","1151","1255,3801","1576","237","2970,2971,2972","265","612","508","1119","963,1514,2936,2937","3091,3092","1912","3552","-243,1452","-243,1452","-243,1452","226,1755,1962","60,3316","832","60,61,62,63,2018","3483","2043","1967","1576","2815","1967","1962","3364","734","963","1576","60,1168","60","1865","1067,1068","237,2624","1959","2304","237","2913","734","963","763","989","1453","714","61,1215,1863,2019","492,889","1576","265","492,889","610","288,309","1026","492,889","1367","2013,2014","-873,2013,2014","2013,2014","2013,2014","2013,2014","-243,1452","1967","1967","733","1576","913","95,96,97","-243,1452","1367","1367","1367","508,1248,1249","1962,1976","1967","1342","2449","1962,1976","3414,3415","265","1576","1367","913","1576","2157","1576","691,1843,1905,2284","1067,1068","1936","93,1691","1576","1576","60","1864","106,3532","1291","1936","610,650","1962,1963","1962,1976","755","492,889","60,61,62,63","1576","1967","1936","597","1576","734","2414","1962,1976","1576","1576","1364","521","1098,1430","1067,1068","60,61,62,63","2913","1936","2495","734","1367","1367","1367","1962,1976","1962,1976","492,889","265","1962","1367","1576","1576","1576","1110,1111","718,766,1110,1111","916","3376","1576","3413","60,61,62,63","1755,3978","841,1936","1220","3841","1962,2007,2008,2009,4209","237","1576","1576","734","508","2611","4183","1921","1059","2368","1967","734","60,61,62,63","2273","769","262,1328","1368","265","2358","226,1755,1962","1576","518","1863","2097","1936","3851","755","548","1936","1133,1134,1135","1962","1576","2180","4041","610","563,714,734","-2049","532","612","265","532","1178","1301","1962","1962","734","733","986","558,1583,1633,1634,1635,1636","1962,1977","734","1691","306,307","2013,2014","3409","3116","63","3149,3150","940,2347,2812","1059","1962","1067,1068","734","734","691,1576","610,734","1059","1059","1175,1576","1963","597,656","1576","1562,1576,1657","734","1962","1962","2368","544","1967","1862","1368,2085","1980","1367","565","1797","60","1342","265","720","1576","1963","1220","1364","1576","1576","763","3501","842","2906","1576","1863,1868","1576","1067,1068","1576","1576","1936","1963","758","523,524,525,1576","1963","2888","1963","1963","1963","1119","3861","1223,3702","3031","1967","734","1962,1963","734","1936","1921","1528","-264,-2961,-2962","1223,3702","691","1576","2298","916","1962,1976","1797","1367","3658","1861","60,565,1867,2034,2036","2039","1223,3702","60,565,1867","1864","1963","60,61,62,63","1962","1963","237,558,2790","492,889","60,830,1863","1862","60,565,1119,2034,2036","1576","491","447,448","793","1962","1576","1967","1261","1936","1063","3346","128,771,893,1650,1651","1936","933","1936","1913","811,812","1962,1976","1962","1862","1576","993,2502","1936","60,61,62,63","1480","2043","1576","1067,1068","734","1429,2908","1962","1316,1317,1318,1319,1320,1321,1322","492,889","1576","508,1248,1249","1576","1220","3274,3275","3328","1962","265","1367","1962,1976","60,61,62,63","984","60","3352","1576","243","1894","60","543","60","1797","1967","1576","1797","265","265","1338","-2049","1967","1367","1967","1943","1528","1576","543,650,1856","1301,1576","734","2358","1067,1068","1841","755","1967","1967","1962","1192","734","60","1246","60","2883","1004","582","907","2358","60,548","734","1576","1576","1067,1068","1691","1827","1827","1576","1576","3039","1220","1576","1067,1068","1576","60,237,612","1962,1976","544","1936","1366","1967","1059,2220","3331","691","2698","734","492,889","1967","1581,1582,1583","508","543,1576","1439","1576","793,976","1576","793","1962,1963","986","1967","734","2353","807","-2049","2913","734","734","1967","60,61,62,63","60","1962,1976","1936","1962","1966","1119","1021","1967","2319","1962,1976","1576","582","2962","1576","1967","60,61,62,63","1576","243","60,2791","1576","-4120","734","1967","1021","1967","2795","1351","1576","237","60","734","265,528","1119","1967","1967","1313,1314","793","1967","734","3867","60","650","265","734","1962","60,73","1962","508,1248,1249","60,2384","3816,3817","1429","237","612","982,1119","511","492,889","2211","963","1576","514","1928,1929","1862","60,1797","1638","734","689","1576","913","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","1962,1963","1084,1085","1962","707","1576","979","1861","549,612","1183","734","1936","1367","1196","1967","1962","1967","1962","1962","1862","526","1576","1576","1967","508","1967","734","1576","508,1248,1249","265","610,1342","1964","508,1248,1249","2913","1576","1067,1068","526","1576","1967","265","1014","1862","508","1576","1921","1107","60,61,62,63","1962,1963","60,61,62,63","60,61,62,63","1367","265","1576","842","3801","1967","1255,3801","1255,3801","1255,3801","2625","1576","558,1583,1633,1634,1635,1636","549","508","2528","1342","3718","508,1248,1249","1550","1863","612,968","2050","1948","1561","1967","4008","60,61,62,63","734","492,889","1367","1928,1929","265","1936","1967","1067,1068","1059","1960,1962,1963","1962,1976","265","1860","1475","1801","543,860","508","1021,1576","1576","2805","597,612,734","2210","60,582,901","1967","3623","1460,1461","1158","1967","1962","1962","265,1211,1962","265,1962","771,2039,2040","3148","550","1962,1976","492,889","492,889","1962","491","933","1168","1967","1755,1962","514","1962","793","1041","1400","-3205,-3206,-3207,-3208,-3209,-3210,-3211,-3212,-3213","3918","397","60,1797,3249","514","751","1576","581,1849,1850","1059","763","1576","60","755","734","2368","1576","2913","1755","511,1201","2012","491","1962,1976","265","842,1576","528,531","265","565","1862","962","508,1248,1249","582","265","1963","290","60","1967","1963","1963","1967","60,734","348","734","1936","1223,3702","1963","1581,1582,1583","1936","1659,1759,1760,1761,1762,1763,1764,1765,1766,1767","60,61,62,63","770","563,771,1054,1863,2728,2729","60,565,1119","1967","3855,3856","1576","1576","1962,1963","1576,3357","755","1576,1917","60","734","1936","1936","63","1477","451,1192","2292","1936","1967","1936","2350","1964","508,1248,1249","734","1962","1223","610","60,61,62,63","103","2167","3170","3417","1576","508,1248,1249","1367","1822","734,1822","543,863","535,650,734","1940","1912","916","265,1810","1355","550,1119,3627","622,1198","60","1862","4005,4053","916","265","963","1967","610","1967","1576","1864","-2049","889","22,-61,479,480,481,482,483,484,-2049","508,1248,1249","1962,1963","521,956","1576","1045","1182","544","1861","2679","265","612","1540","793","1962","734","1576","2052,3783","734","734","612","1576","526,1967","1301","1474","1367","1067,1068","734","255,678,3706","1021,2555","1912","1936","63","60,61,62,63","1967","1962","558,1531","-2049","1962","1966","1967","1936","1540","60,1797","1484,2306","1962","2073,3060","1962","60","1936","1576","1576","1255","622","508","3733","1928,1929","2565","734","1576","1967","1559","1576","1576","1936","1576","2889","521","980","1967","1967","-243,1452","2743","2743","734","508","2620","1967","1576","643","549","734","3121","1967","1576","265","549","2013,2014","2013,2014","-873,2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","1540","1912","563,714,734","1576","755","610","265","734","492,889","265","1576","1367","1936","1962","526,1967","923","1967","1936","265","1962","1967","265","1576","1962,1963","1067,1068","734","1576","2684","1576","1301","3297","1967","1786","1576","558,1925","1576","1098,3294,3295","1107","60,61,62,63","255,262,4132","1562,1576,1657","1367","1576","1576","1367","1367","1367","1014","1576","761","1967","492,889","1962","1067,1068","60,622","60,61,62,63","1367","612","2305","1833","1962,1963","1861","60,2097,2123","1576","1367","725","1576","2854","734","243,843","687,1166","1962","3781","696","2525","1576","734","1576","1863","1367","1059","4071","2087","1220","265","1223,3702","1962","793","1405","1962,1977","1912","2416","1059","2319","3030","341,449","1936","1367","3727,3728","2368","2368","933","1797","1342","2646","1576","1967","265","933","3840","1967","1547,1560","1534","2001","650,734","243,787","1367","1963","1351","1912","1963","2206","1223,3702","1963","1244","1257,1401","734","734","1963","1962,1976","1967","1967","1576","1576","1576","60","1967","1963","1425","1797","1797","2273","622","1963","1576","60,565,1119,2034,2036","565","717,718","1912","1576","1547,1560","1962","1038","1922","1576","1915","3308,3309,3310","1576","1936","1967","1576","1964","1962,1964","237","1967","1967","933","3270","1962","1576","1342","-2049","1962","544","933","2456","1589","237","1936","492,889","60,61,62,63","1962","60","2327,2328","3627","734","1159","60,1119","734","1861","1967","1936","265","265","622","933","265","1576","1967","1962","1576","472","3821","619","1912","761","60,524,1310","1862","564","3727,3728","563","605","913","1223,3702","60,61,62,63","3216","1962","707","60,1797,3321","60,61,62,63","1960,1962,1963","2319","1860","860","1967","1962","734","1962","1967","1342","1962","995","1576","734","60,61,62,63","626","1936","612","771","1864","453,454,455","3405","763","1336","2683","1640,1641","650,734","1797","1962","734","1962,1963","1962,1963","2569","1550","691","1967","1576","1576","511","265","793","549","479,480,482,3124","1959","582","471","3434","1962,1963","1119","1439,3290","1576","2889","2889","1059","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","60,61,62,63","1967","1512","2913","265","128","1967","734","733","2945","1576","1576","1962,1976","1962","3061","734","734","1067,1068","1367","1367","1367","1962","913","1967","3295","60,61,62,63","1962,1963","243,617","1059","1367","1367","1367","2193","1414","1894","1576","1967","2301","2121,2122","1367","1967","1967","128","60,61,62,63","420","1576","3067,3068","60,61,62,63","1576","1936","913","1462","1367","103,1659,1738,1740,1741,1742,1743,1759,1760,1761,1762,1763,1764,1765,1766,1767","1576","1936","60,61,62,63","1358","1962","1967","558","1962","1576","60,1861","1576","1576","1067,1068","1680","1537","1936","3623","1176","1367","1041","2330,4205,4208","1936","1059","239,319","761","1367","2013,2014","2013,2014","2368","1967","933","2130","508,1248,1249","1576","526,1967","1963","1963","265","1912","734","60,61,62,63","612","1545,1583,1672,1673,1674","511","1963","1967","1962","2273","265","511","508,1248,1249","396","2158","1962,1976","508","734","3264","1967","1962","1962","1223,3702","514","1462","1436","1220","237","1962","1962","1223,3702","913,1755","354,358","1967","1967","-2049","2446","1038","1576","612","265","60,1875,2036","913","60","1967","1912","2013,2014","550","734","265","2913","1936","60,61,62,63,2018","2013,2014","508,1248,1249","1576","2913","1967","265","1936","3727,3728","2795","60,61,62,63","1038","1936","1341","1998","3839","1576","913","1967","771,1797","3801","-1606","508,1248,1249","734","405,406","612,626","1936","610","1998,1999,2000","1862","1959","1962,1963","734,1036","2497","2013,2014","2013,2014","2013,2014","2013,2014","265","1967","1936","60,61,62,63","3060","755","60,622,1862","734,2451","1367","2607","1190,1376","1860","60,61,62,63","842","508","761","1059","1967","1540","1962","60,61,62,63","1936","442,4150","1576","4154","733","60,61,62,63","2182","913","793","1462","2577","3040,3041,3042","1367","265","1576","1962","265","678","1962","528,1967","1967","734","1014","1963","3484","1576","60,61,62,63","1027","1954,1955,1956,1957,2006","1367","1913","565","1962","1152","60","60,3249","940","940","1576","1059","1059","1936","913","1962,1976","3802","508,1248,1249","610","237,2947","1936","2013,2014","60,61,62,63","60,61,62,63","545","1540","1041","734","548","1912","1576","1576","1755,1962","1936","1967","60,565,2034,2036","1967","1576","1547,1560","4099","265,1343","508,1248,1249","755","1576","1967","1967","1409","2670","1962","1576","913","612,1220","521","265","1967","1967","1576","1067,1068","1967","1863","1912","3478","993","60,1194,1195","265","2551","60,1864","793","1576","1576","3496","1367","265","1967","1576","2938","1862","1797","734","558,1925","1576","656,761","2792","1962,1963","518,1936","1962,1963","761","1576","1962","60","2516,2517","2836","60,61,62,63","1967","265","734","597","1059","1576","1576","1198","2013,2014","2013,2014","2013,2014","2013,2014","963,1439","265","1936","1967","626","3727,3728","1609","734","558,1925","1862","1576","792","60,61,62,63","60,61,62,63","2013,2014","1026","60,61,62,63","265","1967","549","265","1861,1862,1863","1067,1068","1962,1977","1936","1936","913","265","265","1871","1936","2913","2155,2156","1962","1962","1967","3148","1576","265","450","2013,2014","596","4058,4059","940","3862","1059","766","2013,2014","544","1967","1576","2913","1367","1488","763","1220","1963","734","1963","1540","1967","2145,2146","1963","60,61,62,63","1962","1364","1814","508","1962","1962,1976","1576","1967","1936","2431","3453","2934","734","321,322","1967","1967","1862","1967","558,1583,1633,1634,1635,1636","12","734,2394","1409","514","265","1936","1936","2822","1797,3543,3544,3545,3546,3547","60,61,62,63","1576","1473","3727,3728","558,1925","1462","2607","734","544","1962","2442","1368","1576","237,2624","1355","1133,1134,1135","2243","243","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","2013,2014","277","1962","1576","2269","526,1967","1936","492,793","612","1967","1967","3148","265,3312","755","734","1294","1967","1962,1977","1962,1977","1936","1014","1532","733","2013,2014","3441","1864","1962","550","93","1576","1576","933","1576","508","60,2938","617","2145,2146","60,940","734","1962","705","103","1462","508,1248,1249","1928,1929","60,780,781","2394","913","2483","1403","60,73","2013,2014","1576","763","508,1248,1249","1967","60","1227","1576","1967","1967","1367","508","643","1198,1443,1863,1868","1576","1576","1967","3801","1967","1038","1576","265","913","2013,2014","2013,2014","1967","265","266","4021","2328,2331","60,61,62,63","1967","3727,3728","1861","3804","634","3148","1301","2013,2014","1439,3290","1864","1223,3702","3371","549","1912","2913","1967","265","1301","1576","526,1967","292,293","1220","1576","2965,2966","1862","1462","514","1936","265","265","1962","1936","1967","1576","446","2813,2814","2013,2014","1576","3727,3728","1967","1576","2098,2099","543","3801","1894","1576","701","2013,2014","558,983","511","1967","842","60,61,62,63","1962","1576","733","913","1962","1962,1963","3684","1576","916","2013,2014","508,1248,1249","1967","60,61,62,63","1967","60,1797,3321","1967","1967","1576","518,1967","493,494,510,511,4187","1223","60","60","1576","1936","1967","2319","1576","1576","495,496","1576","2013,2014","3727,3728","128,569,893,1864","508,1248,1249","1576","521,733","3727,3728","3727,3728","763","3639","237","885","1540","237","734","1797","1967","60,1310,1351,1911","913","1540","1230","1967","1967","3322","1576","1967","1863","3727,3728","2786","60,61,62,63","508","1495","3093,3301","1576","733,1198","1967","1967","1462","3727,3728","1494","1967","1967","612","3727,3728","1576","3727,3728","1967","1864","2616","1962,1963","1462","3727,3728","1198","265","913","913","60","2211","60,550","3727,3728","1093","3729","265","1576","1576","1967","93","563,733","2013,2014","262,1737","1967","1017","3727,3728","2013,2014","622","1026","3549","1576","689","549","3727,3728","1967","1048","923","1967","734","3727,3728","1967","3727,3728","334,335","60,73"];
+        for ( const i of todoIndices ) {
+            for ( const ref of JSON.parse(`[${arglistRefs[i]}]`) ) {
+                todo.add(ref);
+            }
+        }
+    }
+}
+
+if ( $hasRegexes$ ) {
+    const scriptletFromRegexes = /* 9 */ [{"needle":"-embed.com","hn":"^moon(?:-[a-z0-9]+)?-embed\\.com$"},"70,71",{"needle":"moonfile-","hn":"^moonfile-[a-z0-9-]+\\.com$"},"70,71",{"needle":".","hn":"^[0-9a-z]{5,8}\\.(art|cfd|fun|icu|info|live|pro|sbs|world)$"},"70,71",{"needle":"-mkay.com","hn":"^moo-[a-z0-9]+(-[a-z0-9]+)*-mkay\\.com$"},"70,71",{"needle":"file-","hn":"^file-[a-z0-9]+(-[a-z0-9]+)*-(moon|embed)\\.com$"},"70,71",{"needle":"-moo.com","hn":"^fle-[a-z0-9]+(-[a-z0-9]+)*-moo\\.com$"},"70,71",{"needle":"filemoon-","hn":"^filemoon-[a-z0-9]+(?:-[a-z0-9]+)*\\.(?:com|xyz)$"},"70,71",{"needle":"tamilprint","hn":"(\\d{0,1})?tamilprint(\\d{1,2})?\\.[a-z]{3,7}"},"237,1797,2650",{"needle":".","hn":"^[0-9a-z]{5,12}\\.[a-z]{3}$","pn":"^\\/e\\/[0-9A-Za-z]{10,15}\\b"},"771"];
+    const { hns, path } = scriptletGlobals.origins[0];
+    for ( let i = 0, n = scriptletFromRegexes.length; i < n; i += 2 ) {
+        const { needle, hn, pn } = scriptletFromRegexes[i+0];
+        let rehn, repn;
+        for ( const target of hns ) {
+            if ( target.includes(needle) === false ) { continue; }
+            if ( rehn === undefined ) { rehn = new RegExp(hn); }
+            if ( rehn.test(target) === false ) { continue; }
+            if ( pn && path ) {
+                if ( repn === undefined ) { repn = new RegExp(pn); }
+                if ( repn.test(path) === false ) { continue; }
+            }
+            for ( const ref of JSON.parse(`[${scriptletFromRegexes[i+1]}]`) ) {
+                todo.add(ref);
+            }
+        }
+    }
+}
+
+// Execute scriptlets
+if ( todo.size && todo.has(0) === false ) {
+    const arglists = /* 4214 */ ["","0,0,1,2","0,0,1,3","0,0,1,4","0,0,1,5","0,0,1,6","0,0,1,7","0,0,1,8","0,0,1,9","1,10,11,12","2,13,14,15,16","2,17,14,15,18","2,19,14,15,20","3,13,14,15,21","4,22,23,24","4,25,14,24","4,26,27,21","5,22,23,28","5,29,23,28","5,29,23,30","6,31,32","6,31,33","7,34","5,29,23,35","7,36","3,37,14,15,38","8,39,40,41","7,42","8,43,40,41","9,44,15,38","9,45,15,38","9,46,15,38","6,31,47","6,31,48","6,49,47","6,49,48","6,50,47","6,50,48","6,51,47","6,51,48","6,52,47","6,52,48","6,53,47","6,53,48","6,54,47","6,54,48","6,31,55","6,31,56","6,49,55","6,49,56","6,54,55","6,54,56","6,51,55","6,51,56","6,53,55","6,53,56","6,50,55","6,50,56","6,52,55","6,52,56","10","11,57,58","12,59,60","12,61,62","13,63","13,64,65","14,66,67","13,68,69","13,70","13,71","10,72","12,73,74","11,75,58","12,76,77","15,78,79","14,80,81","14,82,81","16,83,1,84,85,86","16,87,1,84,85,88","11,89,90","11,91,90","11,92,93","17,94","17,95","14,96","12,97,98","14,99","13,100","18,101,102,103","15,104,14,14,105,106","16,107,1,108,85,109","19,110,111","17,112","14,113","14,14,114","15,115,116","16,117,1,14,85,118","15,119,120","20,121,122,123,85,124","16,121,1,125,85,126","16,127,1,125,85,126","15,128,129,130","14,131","11,132,58","15,133,134","21,135,136,137","22,138,139","11,140,141","11,142,141","11,143,141","11,144,141","23,145,146","11,147,148","19,149,150","18,151,152,153,154,155","11,156,58","11,157,58","23,158,159","23,160,161","22,162,163","10,164","16,165,1,166,85,167","16,168,1,166,85,167","16,169,1,166,85,170","20,62,171,172","11,173,148","16,83,1,14,85,174","14,175","11,176,90","21,177,178,179","17,180","17,181","22,182,183","21,184,185,137","21,186,187,137","21,188,189,137","21,62,190,137","21,191,192,137","21,193,194,137","21,195,196,137","21,197,198,137","21,199,185,137","21,200,201,137","19,202,203","19,204,203","19,205,206","19,207,206","22,208,209","11,210,211","11,212,211","11,213,211","11,214,211","6,31,215","6,51,215","11,216,90","12,62,217","21,147,218,137,219","21,31,220,137,221","21,49,220,137,221","21,222,220,137,221","21,51,220,137,221","21,52,220,137,221","21,54,220,137,221","21,53,220,137,221","21,223,220,137,221","21,50,224,137,221","21,225,226,179","15,226","21,227,218,137","21,228,218,137","21,229,218,137","6,31,147","6,31,228","6,31,229","6,31,230","6,49,230","6,51,230","6,52,230","6,54,230","6,53,230","21,231,232,137","21,31,233,137","21,49,233,137","21,222,233,137","21,51,233,137","21,52,233,137","21,54,233,137","21,53,233,137","21,223,233,137","21,50,234,137","21,235,58,137","21,236,58,137","21,237,218,137","23,238,239","21,240,218,137","21,241,242,137","21,243,242,137","6,31,244","6,49,245","6,222,245","6,223,245","6,246,245","21,247,211,137,248","21,249,250,137,248","21,251,250,137,248","21,241,252,137","21,243,252,137","21,241,253,137","21,177,254,137","21,197,255,137","6,31,177","6,31,197","21,256,218,137","6,31,256","21,257,218,137","21,258,218,137","21,259,218,137","21,260,218,137","24,156","21,261,218,137,262","11,263,69","17,264","3,265,14,15,266","11,267,148","17,268","1,269","11,270,148","25,271,272","26,271,272","11,273,148","11,274,275","1,276,67","11,277,275","11,278,148","18,279,280","11,281,211","7,282","15,283","11,284,148","11,285,286","11,287,148","13,288","11,289,275","27","11,290,148","11,291,148","11,292,148","11,293,148","11,294,148","11,295,286","11,296,148","11,297,148","15,298","28,299","15,300","15,301","1,302,303","18,304,305","18,306,307,103","12,308","11,309,14","13,310","13,301","23,311,312","23,313,314","14,315,316","15,317","11,318,286","11,319,286","11,320,286","27,321,14,322","13,323","11,324,286","13,325","11,326,148","13,317","11,327,148","11,328,69","11,329,286","11,330,286","1,183,331,12","1,332,333,12","11,334,93","11,335,148","13,336","11,337,148","11,338,148","11,339,148","11,340,286","11,341,148","13,342","17,343","11,344,148","11,345,148","11,346,148","11,347,286","11,348,69","12,97,349","11,350,286","11,351,148","11,352,286","11,353,148","11,354,14","17,355","11,356,286","11,357,148","11,358,286","11,359,148","11,360,148","11,361,286","11,362,148","11,363,148","11,364,286","11,365,286","11,366,286","11,367,286","11,368,286","11,369,286","11,370,148","11,371,148","1,372,333","11,373,286","13,374","27,375,303","29","11,376,286","11,377,148","22,378,379","11,380,286","11,381,148","11,382,148","11,383,148","1,384,385","1,386,303","11,387,286","11,388,148","11,389,286","11,390,148","16,87,1,391,85,392","11,393,58","11,394,69","11,395,286","11,396,148","11,397,286","11,398,93","11,399,286","11,400,148","11,401,148","11,402,148","11,403,286","11,404,148","11,405,148","11,406,286","11,407,93","11,408,286","11,409,148","11,410,148","11,411,148","11,412,148","11,413,286","11,414,148","1,415,333,12","11,416,286","11,417,14","11,418,286","11,419,148","11,420,148","13,421","11,422,286","11,423,148","11,424,286","11,425,148","11,426,148","11,427,286","11,428,148","11,429,148","11,430,286","11,431,148","11,432,148","11,433,148","11,434,286","11,435,148","1,436,303,12","1,437,333,12","11,438,148","15,310","1,439,303,12","11,440,286","11,441,148","15,442","1,302,443,12","1,302,444,12","11,445,148","14,446","11,447,286","11,448,148","11,449,286","13,450","11,451,148","11,452,286","11,453,148","11,454,286","11,455,148","11,456,286","11,457,148","11,458,286","11,459,148","11,460,148","30,461,462","11,463,90","1,10,385,12","1,464,465,12","11,466,286","11,467,148","11,468,148","1,469,303,12","13,470","11,471,286","11,472,286","11,473,148","11,474,148","11,475,286","11,476,148","11,477,148","11,478,90","11,479,148","11,480,148","11,481,286","11,482,148","11,483,148","11,484,58","11,485,148","11,486,148","11,487,148","11,488,148","22,378,14,489,490","11,491,286","11,492,148","11,493,286","11,494,148","11,495,286","11,496,148","11,497,69","16,498,499,500,85,501","11,502,286","11,503,148","11,504,148","11,505,69","11,506,90","11,507,148","11,508,275","11,509,499","11,510,148","11,511,286","11,512,286","11,513,148","11,514,286","11,515,148","22,138,516,489,517","11,518,286","11,519,286","11,520,148","11,521,148","11,522,148","11,523,148","11,524,286","11,525,148","11,526,148","11,527,148","11,528,148","11,529,148","30,530,531","15,532","11,533,286","11,534,148","11,535,148","20,536,537,538","30,539,540,541,542","11,543,148","11,544,58","11,545,58","11,546,58","11,547,58","7,548","2,549,14,15,550","31,551,15,552","22,138,553","28,554,67","7,555,556","22,138,557","28,558,559","15,560","32","11,561,1","15,562","11,563,14","28,564","17,565","7,566","4,567,286,568","4,569,286,568","4,570,286,568","7,571,572","7,573","7,574","3,575,14,15,568","8,576,40,41","9,576,15,38","17,577","17,578","22,14,564","14,564","12,579","14,580","14,581","17,582","16,47,1,583,85,584","1,14,559","17,585","24,586","11,587,58","33","17,588","12,589","15,218","22,378,590","24,591","12,592,585","17,593","17,594","17,595","24,596","17,597","22,138,598","17,599","17,600","24,601","13,602","11,603,148","12,87,604","12,76,605","1,606,303","17,607","17,589","22,138,608","17,609","17,610","12,611,612","17,613","23,614,615","34","12,592,616","24,589","24,617","17,618","17,619","22,138,620","22,138,621","13,283","11,622,69","11,623,148","15,624","12,592,625","12,626,627","17,628","17,629","12,592,630","24,631","24,632","12,633,634","17,635","22,14,606","12,592,636","22,14,637","12,638,639","17,640","14,612","12,97,612","24,629","17,579","12,641,642","17,643","17,644","24,645","24,646","12,83,647","1,648,649","23,608,650","18,213","17,651","22,652,653","17,654","12,592,655","12,592,656","12,592,58","17,657","17,658","17,626","12,608,589","17,659","17,660","17,661","11,662,14","11,663,90","24,664","11,665,69","24,666","24,667","24,668","11,669,69","17,670","12,592,637","17,75","24,671","17,97","18,672,673,674","11,675,275","1","24,676","22,14,589","17,677","11,678,90","17,679","35","12,643","17,680","12,681,682","24,683","28,684","12,592,685","27,686","17,687","24,688","14,689","11,658,69","17,690","14,691","17,692","11,693,148","11,694,69","24,695","22,378,696","22,697,698","12,97,699","24,700","12,76,701","11,57,275","11,702,14","11,703,14","11,704,499","22,705","14,706","17,707","14,708,709","11,710,69","17,711","22,14,712","12,592,713","11,714,14","17,715","23,565,716","22,138,717","36,718","22,719","23,97,720","14,721,155","11,722,148","17,723","11,724,148","11,725,211","23,87,726","1,727,728","1,729,155,12","11,730,69","14,731,1","11,732,148","11,59,211","17,733","11,113,90","12,734,616","11,735,69","12,641,736","24,737","11,738,141","22,14,739","17,740","14,741,155","14,742,743","17,744","12,62,627","11,745,69","12,97,746","28,606","22,14,747","17,748","24,749","11,750,90","17,751","12,752","17,753","17,754","37,755","17,756","17,757","17,758","11,759,148","17,57","12,83,58","11,760,148","24,761","1,762","27,763","14,87,333","17,764","17,765","17,766","12,638,767","24,768","24,769","11,770,90","14,771,772","11,773,69","11,774,90","27,775,776","12,607,113","22,138,777","27,778,709","24,779","24,643","17,780","22,378,781","17,782","11,783,90","22,138,709","12,145,698","12,62","17,784","12,785,786","22,138,564","12,641,787","17,788","11,789,90","17,735","14,145,155","12,626,62","17,790","24,791","14,151","17,666","37,643","11,792,14","14,638,1","22,793,794","22,14,795","12,641,687","12,687,796","17,797","17,798","17,799","11,800,69","11,57,148","14,771,709","17,801","22,138,771","22,802,803","12,804,213","24,805","18,806,807","14,808,333","12,809,810","11,811,90","10,747","17,113","12,812","22,14,813","17,814","11,681,69","22,815,816","24,817","14,818,819","12,735","12,611,820","15,821","12,822,823","14,824,709","22,138,825","12,592,826","11,579,69","14,827","22,14,828","14,828","22,829,14,489,830","12,592,581","24,75","14,831,385","22,832,833","14,834,67","12,611,87","14,835,709","10,836","12,641,837","10,838","11,839,286","11,840,14","17,841","24,842","12,83,113","11,843,148","17,844","27,845,709","17,846","11,847,90","13,848","14,849","1,850,303,322","11,113,148","11,851,14","7,303,852","10,14,316","12,47,62","12,687","24,853","13,854","11,855,58","12,592,856","11,857,90","11,658,148","17,858","14,824,859","14,860","17,861","22,832,862","17,863","13,864","11,865,148","17,866","12,608,687","22,867,868","11,869,69","10,870","12,626,871","17,591","15,872","11,873,90","17,874","12,83,875","13,876","11,877,148","22,14,878","12,62,879","24,880","14,881,385","12,592,882","17,883","27,14,884","17,885","27,14,14,1","14,886","12,83,887","13,888","12,592,889","17,890","23,837,891","22,652,892","22,832,893","12,894,895","17,896","22,652,606","12,611,897","17,898","24,899","14,606,709","17,900","12,638,97","24,687","18,901,902","12,903","12,62,626","12,608","12,498,904","24,627","18,905,906","17,907","17,837","28,908,155","14,386,909","12,592,910","17,911","11,687,211","17,912","22,913,747","11,914,69","17,695","17,915","24,916","18,917,918","27,919,303","11,920,90","11,921,148","22,378,922","14,923,67","12,695","22,138,924","12,925","11,926,58","17,927","12,592,589","22,138,928","13,929","24,920","14,930,1","27,931","12,83,932","12,933,934","11,935,90","17,936","17,937","17,938","14,939,155","24,940","14,941","28,942,155","24,943","14,606","11,944,90","10,945,316","12,83,946","24,947","11,62,148","22,14,948","17,949","11,950,148","14,951,499","11,952,148","12,83,386","11,953,148","13,872","22,832,954","12,633,627","12,498,955","17,956","1,957,649","17,958","17,749","12,592,959","11,113,499","11,960,499","14,961","18,962","24,963","7,964,965","12,966,892","14,592","14,967,155","24,753","24,968","14,923","12,83,969","11,970,1","11,386,69","24,971","22,378,972","17,973","12,974,755","11,975,69","24,976","14,564,1","22,14,977","14,978","12,641,979","11,654,499","12,611,980","12,611,981","24,982","12,894,980","12,76,983","17,984","23,633,985","14,986,987","28,988","18,806,989","24,990","12,97,991","14,560","12,641,992","22,378,606","11,993,90","15,283,872","17,950","14,994,67","17,995","17,996","17,997","14,637","17,998","24,999","11,1000,275","12,1001","12,608,213","17,1002","11,1003,69","23,1004,650","11,1005,14","11,1006,58","11,654,90","14,923,559","12,83,1007","11,1008,69","12,83,1009","12,83,1010","14,1011,155","17,1012","24,1013","12,592,1014","12,592,1015","12,592,1007","14,1008","12,83,1016","12,592,1017","12,83,1018","24,1019","15,386","15,301,129,130","14,211,649","22,138,1020","22,138,1021","12,638,771","14,824,465","14,1022,385","27,970","11,1023,1","17,1024","14,1025,465","14,824,331","22,378,868","10,1026","24,626","17,1027","11,1028,90","12,592,113","15,1029","14,1030","22,1031,1032","14,1033","11,1034,148","12,592,1035","14,824,155","12,97,1036","12,633,62","11,1037,69","24,1038","12,804,699","24,1039","11,1040,90","11,75,148","11,1041,148","14,837,465","14,616","24,1042","14,1043","11,1044,148","14,1045,709","11,1046,69","24,1040","22,138,1047","28,824,333","17,1048","17,1049","22,1050,1051","24,1052","17,1053","23,97,650","18,213,1054","1,721","24,1055","11,1056,69","12,614,879","12,592,1057","28,1058,1059","11,1060,14","17,627","12,592,1061","11,1019,69","11,1062,69","14,1063","13,386","14,1064","12,933,378","12,83,1065","12,299,810","17,1066","10,1067,1","11,1068,69","11,809,69","27,763,303","11,1069,90","22,652,1070","14,1071,776","11,1072,90","14,1073","1,14,14,322","14,1074,67","14,1075,559","22,378,183","17,701","11,1076,1","11,940,148","17,1077","27,762","14,1078","27,14,14,322","11,1079,1","22,378,747","17,1080","17,1081","12,75","12,592,1082","10,1083","17,633","12,1084,349","12,1085,878","27,1086,155","24,1087","22,1088,878","11,1089,148","12,73,1007","11,1090,1","22,378,1091","10,113,499,1092","15,1093","22,378","11,1094,90","12,1095","12,1096","12,212","12,1097","22,832,1098","17,1099","14,1100,499","10,1101","12,963","17,1102","10,1103","11,1104,148","17,1105","24,1106","17,1107","14,1108","11,1109,148","28,1110,155","22,867,1111","11,1112,90","17,340","12,641,892","12,837,1113","24,1114","11,637,90","17,1115","11,1116,90","23,62,650","17,1013","14,1117","12,83,1118","12,62,749","12,1119,606","13,1120","13,1121","14,1065,709","23,76,650","14,795","17,1122","22,832,1123","14,1123","12,592,887","14,1004,155","11,1124,1","11,1125,69","11,1126,69","11,1127,90","14,113,1128","22,1129","17,1130","14,1131","14,211","12,97,1132","12,611,1133","17,1134","17,1135","17,1136","12,1085,795","24,1137","11,1138,141","17,1139","12,97,1140","12,76,1141","17,1142","11,1143,69","11,1144,69","38","11,1145,211","23,83,1146","11,1147,69","11,1148,90","1,721,155,12","24,1149","17,892","17,1150","25,1151,1152,1153","14,564,743","12,83,1154","12,97,1155","12,83,1156","24,1157","17,1018","12,933,771","10,218,499","17,1158","18,806,1159","17,1160","22,218,878","28,1161,155","14,1162","12,498,60","17,1163","11,1164,90","11,1165,90","14,1166","17,676","17,1167","22,138,1168","22,1169,606","17,1170","11,1171,69","12,647,902","17,1172","17,1173","11,1136,148","17,1174","37,1175","17,1176","24,1177","11,1178,69","17,1179","24,1180","24,1181","11,1182,499","37,386","18,1183,1184","12,948,983","12,1132,983","24,1185","11,75,90","17,1186","24,1187","14,1188","11,1189,69","12,687,806","17,1190","12,1191","12,933,1192","11,1193,275","12,804,1194","12,73,1195","14,1196","15,1197","12,641,58","14,1198","24,1199","24,1200","24,1201","12,592,979","12,1202,1065","12,97,1065","17,1203","12,83,1204","10,1205,316,1092","24,113","22,867,781","11,1206,69","24,1207","22,1208,1209","12,592,1210","14,824","17,1211","7,1212","28,1213","12,73,1214","17,1215","12,97,712","17,1216","11,1217,69","14,979","23,553,1218","14,1219","17,1220","14,1221","14,1222,709","15,1223","11,1060,58","12,675","22,14,1224","17,920","18,1225","17,1226","12,749,701","12,1227","15,1228","17,1229","14,1230","11,1231,14","22,1050","11,375,69","24,1232","14,1233","28,1233","22,378,1234","12,1235","12,97,1236","22,14,616","17,1237","28,674,859","28,1238","11,1239,58","22,1240,794","12,644,1241","22,138,1194","12,83,1242","14,1243","11,1244,69","24,1245","14,1246","14,14,499","22,14,1247","11,601,69","14,58","17,894","14,1019,499","12,592,1248","24,1021","12,592,1249","12,641,1216","14,920","11,1250,14","17,1251","11,1252,148","17,1253","12,641,113","27,1254","1,1254","17,1255","12,633,1256","14,771","22,14,1257","11,75,69","12,1004,1214","12,641,1108","27,1258","11,1259,1","14,1260","13,301,129","17,1261","14,1262,709","28,878","28,887","17,1263","7,1264","27,14,303,1","11,658,275","14,1100","22,378,892","12,592,611","12,83,1265","12,592,386","12,641,887","12,592,1266","17,1267","12,76,795","12,592,73","11,1268,69","13,1269","11,1270,286","13,1271","11,1272,90","23,1273,1274","4,1275,1276,1274","7,1277","11,1278,58","11,1279,90","11,1280,148","25,1281,1282","22,1283","7,555,1284","14,1285,772","12,1286","12,611,1287","22,1169,1210","17,1288","12,592,1289","14,1290,1","22,138,58","11,1291,90","22,832,1190","11,1292,286","14,1293","22,832,687","12,592,1294","12,83,1295","11,1296,69","11,560,211","12,97,113","13,1297","14,1298,1","17,1181","28,1161","28,902","22,1299","17,1300","12,592,687","17,1301","11,1302,90","14,731,987","11,1303,69","11,1304,69","10,1305","12,210,892","39","24,1306","12,974,979","12,592,1307","17,608","18,1308","37,860","22,378,1309","17,1171","12,592,1310","12,76,627","12,592,608","22,378,14,489,1311","14,1312","13,560","11,1313,148","17,1314","11,1315,69","12,950","12,1316","18,806,1317","18,806,1318","18,806,1319","12,76,1320","17,1321","17,1322","12,633,1323","22,14,581","22,957,698","14,1324","23,1002,1325","11,1326,211","14,878","12,145,469","17,1327","17,1328","18,962,1329","12,638,934","14,1330,67","12,87,1331","12,592,1332","22,14,386","17,1230","12,592,1333","24,1334","22,378,1335","11,1336,69","14,1249","17,1000","22,138,1337","28,560","11,1338,69","14,1339,155","15,1340","11,1341,90","12,592,1260","12,641,1260","14,1339","22,138,1342","11,1343,69","11,1344,69","12,608,113","11,1345,90","17,1346","17,1347","17,1348","12,97,1349","17,1350","11,1351,211","12,638,1352","12,641,378","11,1353,69","12,627,615","14,925","22,14,687","14,1354","10,1355","14,1356","27,778,303,12","17,1245","11,1357,211","11,560,275","11,1358,58","17,1359","10,1360","14,1361","14,810","27,1362","11,75,211","22,832,979","11,1363,499","17,1364","17,647","11,1365,90","17,1366","17,1367","12,62,606","14,1018","17,1368","11,1246,90","7,1369","22,1370,1371","14,1372,1","14,386","12,592,1373","22,1374,1375","22,832,920","23,749,650","1,14,559,1","17,617","17,1376","11,1377,69","17,1378","10,1379","18,1380,1381","12,638,1260","12,638,1382","12,638,636","12,933,920","28,1043","11,1068,90","24,1383","11,1384,58","30,1385,1386,1387,1388","17,1389","27,957,303,322","14,1018,709","16,1285,1,1390,85,1285","11,1391,275","30,565,1392","27,845,303,322","11,1393,1","1,1394,303,12","27,1395,303,12","27,1396,303,322","1,1397,303,322","17,1383","27,957,303,12","22,1398","22,925,1399","27,1400,303,322","37,1401","7,1402","1,1403,303","11,1404,69","12,638,1405","12,670,764","12,608,560","7,1406","7,1407","7,1408","37,1409","27,1410,303,12","14,1411","15,1412","12,1413,1414","14,1415","15,301,14,1416","11,1417,275","12,1413,1043","15,1418","22,138,1419","12,638,1414","12,638,386","10,1420","11,1421,69","17,1422","18,1423,1424","18,1423,1425,103","18,1426,1427","22,925,1428","15,1429","27,931,303,12","17,1096","23,87,1430","14,1431,1432","16,83,1,1433,85,1434","16,83,1,1435,85,1434","16,933,1,1436,85,1437","16,1438,1,1436,85,1439","27,1396,303,12","1,1440,303,12","27,845,303,12","22,832,813","14,1294","17,1441","15,1442,14,1416","11,1443,141","21,32,1444,137","22,378,1445","22,1446","30,1447,1448","11,1443,148","22,138,1449","18,806,1450","22,832,1451","22,832,923","14,606,67","24,1452","18,1380,14,103","10,1453","11,900,58","1,1454","11,1455,90","11,1456,148","11,1097,148","22,1457,781","22,1437,1458","20,627,1459,90","24,1413","23,565,1460","17,1461","27,1396,155,12","27,1396,1462,12","12,97,1451","17,212","27,1124,303,12","11,1463,69","22,1464,1465","11,1018,1466","37,564","17,1467","15,1468,1469","27,957,303","1,957,303","22,138,1470","21,1471,1472,179","17,1473","18,213,1474","37,1070","23,83,920","10,14,1128","1,957,303,12","23,32,1475","11,1476,141","22,378,1477","1,1210,303","37,1478","22,832,1479","22,378,1480","22,378,14,489,1481","17,1419","17,1482","15,1483","13,1484","37,560","15,1485","10,1486","27,14,303,322","1,14,303,322","11,1487,211","12,47,1488","22,378,1489","30,1490,1491","11,1492,286","14,1493","16,83,1,84,85,1494","15,1495","14,1496","12,145,1497","22,832,1498","22,378,97","11,1499,58","22,832,589","15,1500","15,1501","27,778","11,1502,69","18,806,1503,103","22,378,1504","27,778,155,12","22,925","1,14,743","12,611,1077","23,804,920","11,1505,1388","12,62,1506","14,923,333","27,778,155","1,721,155","12,32,73","15,854","28,1420","12,611,1507","12,47,1132","22,378,589","22,378,1508","40,1509,15,1510","16,1511,1388,1512","22,378,1513","22,378,179","8,1514","8,1515","15,1516","18,1426,1517","22,378,712","22,378,1194","10,1518","17,62","12,62,1519","12,812,1520","11,1521,69","17,1522","11,1523,14","10,1524","22,378,1525","22,378,1526","28,1527","12,97,920","23,83,1528","3,1529,14,15,1530","10,1531","13,1228,129","10,14,316,1092","27,1532,303","16,87,1,1533,85,1534","16,145,1,1533,85,1535","16,83,1,1536,85,1537","15,1538","14,1539,772","21,974,1540","18,1541,1542,674,154,316","18,1543,1390,674","27,845","15,1544","11,1545,499","10,1546","30,1447,1547","14,1548","27,1549,303","14,1285","22,1437","16,83,1,1550,85,1551","22,1552,1553,489,1554","41,699,1555","12,1556,1557","12,1558,1557","23,933,1559","23,1560,1559","11,1561,148","11,1562,148","22,378,1563","10,1564","11,1565,69","11,1566,69","15,1567","15,1568","11,1417,141","10,1569,1570,1092","22,378,1571,489,1572","22,14,1573","22,378,1574","24,213","24,214","19,1575,1576","21,202,1577,179","6,1578","21,31,1579,137","21,49,1579,137","11,1580,69","11,1581,90","11,1582,148","22,1583,1584","22,1585,1573","6,51","19,1575,150","19,202,1586","19,204,1586","6,49,1587","22,182,14,489,1554","1,14,303,1588","13,1589","12,1590,1591","14,1012","27,1592,303,1593","1,1210,303,1593","22,832,1594","12,97,1594","22,138,1595","12,97,1596","14,1597,67","14,315","11,1598,148","14,332,316","11,1599,90","14,1600","17,1601","23,76,991","23,73,1602","23,73,1603","23,73,1604","12,611,1605","11,1606,286","11,1607,148","12,1608","7,1609","20,62,122,14,85,1610","22,378,698","12,62,1611","12,1612,1611","20,62,122,14,85,1613","24,950","22,14,698","12,592,698","11,589,58","12,61,1202","22,14,1614","12,611,746","12,1615,746","12,97,1616","12,97,1617","22,138,1618","12,97,1619","14,1619","11,1620,148","12,97,746,1621","21,177,1622,179,1623","12,97,1624","37,746","12,670,1625","17,1626","10,1627","17,1628","22,14,696","14,1629","23,97,1630","17,1631","24,1632","12,764,643","28,218","11,1633,58","14,1194","24,1634","14,1196,709","42,1635,1636","12,76,1637","12,47,349","12,165,349","22,14,349","12,76,349","12,633,1638","23,73,1639","12,47,1202","12,1640,349","23,553,1641","12,1590,1642","17,1643","17,1644","12,1202,47","12,1202,349","12,1119,60","12,626,1645","23,73,1646","12,76,1647","13,1648","40,1649,15,1650","40,1651,15,1650","40,1652,15,1650","23,701,1653","12,61,62,1621","22,832,616","21,177,1622,179,1654","12,1655,1656","12,59,1657,1621","12,638,1163","11,1658,69","12,1640,1659","23,687,1660","12,32,60","12,638,1661","22,867,1662","14,1663","10,1664","7,1665","11,1666,93","14,1667","23,804,1668","22,1669,10,489,1572","11,1670,69","11,1671,1672","11,1673,148","22,138,1674","22,378,1674","27,1396","10,1675","11,1676,90","22,14,1677","14,639,709","37,1678","12,97,1678","37,1679","22,138,1043","23,145,1680","17,1681","21,974,1540,179","14,1682","24,1683","12,1263,1108","12,1263,1108,1621","12,633,1108,1621","22,138,1684","14,615","14,1685","15,1686,129,1469","13,1686,129","22,832,1687","11,1688,90","12,97,1689","11,1689,148","43,1690","43,1691","11,1692,58,1387,1693","11,1694,69","8,1695","8,1696","12,97,1697,1621","11,1698,69","22,829,1260","12,1689","11,1699","41,699,1700","22,1701","11,1702,58","23,626,1703","22,829,1704","22,138,1704","14,1704","2,386,14,15,1705","11,1706,69","8,1707","43,1708","43,1709","43,1710","15,1711","14,1712","14,1713","14,1714","16,231,499,14,85,1715","18,991,1716,153,154,316","11,1717,148","16,195,1,1718,85,1719","8,1720","11,1721,69","11,1722,148","11,1723,148","7,1724","37,1725","41,699,1719","11,1726,69","11,1727,69","37,1728","14,10,67","16,83,1,1729,85,1730","21,231,1731,137","22,138,1712","12,97,1732","12,97,1733","11,1220,148","7,1734","21,1735,1731,137,650","8,1736,40,1737","11,1738,499","11,1739,90","11,1739,90,1387,1693","11,1740,90","11,1740,90,1387,1693","11,1741,90","11,1741,90,1387,1693","11,1742,90","11,1742,90,1387,1693","44,1743,15,1744","44,1745,15,1744","41,699,1746","41,699,1747","7,1748","11,1749,58","11,1750,69","31,1751,15,1752","11,1753,148","11,1754,69","11,1755,58","43,1756","11,1757,58","8,1758,40,1759","31,1758,15,1760","43,1761","12,1762,1763,1621","12,687,1764","11,1765,90","27,1766,303,12","11,1767,275","17,1768","24,1769","43,1770","18,151,1771","11,1772,211","20,1773,1774,14,85,891","23,204,606","11,964,93","10,14,499","30,1775,1776","11,1777,499","23,97,1778","22,138,1779","11,1780,1","12,592,633","37,299","1,1781,303,12","12,638,1657","28,113","18,962,1782","1,845","12,647,1783","12,97,1784","7,1785","43,1786","23,97,1787","22,378,1788","12,1789","17,1790","22,1791","18,1792,1793,153,154,316","23,97,1794","45,1795,1796,1797,1798,1799","45,1795,1796,1800,1798,1799","12,97,1801","15,283,1802","15,1803","15,1648","22,832,564","22,1457","2,1804,14,15,1805","22,832,1806","2,1807,14,1808","2,1807,14,15,1808","11,1809,69","11,1810,69","2,1804,14,15,1811","11,1812,14","12,1813","12,210,1814","22,1669,1815","11,1816,286","11,1817,286","12,933,1818","2,1819,14,15,1820","2,1821,14,15,1822","15,1823","28,581","11,1824,90","11,1825,90","43,1826","12,1827,923","7,1828","3,1829,14,15,1830","42,1831,1832","16,145,1,1833,85,1834","7,1835","4,1836,14,1837","22,378,1838","12,933,616","46,1839,15,1840","8,1841","25,1842,1843","16,87,1,14,85,1844","14,1845","11,1846,90","11,1847,58","22,378,1848,489,1390","11,1849,69","14,14,987","13,1850","22,138,726","14,1851","16,83,1,1852,85,1853","15,1854","14,1855","22,378,877","14,877","22,138,1856","22,14,1857","22,832,1858","11,1859,69","14,1860","11,1861,90","22,832,1100","7,1862,1863","47,1864,14,1865","3,386,1866,15,1867","7,1868","7,1869","48,1870,1871","10,1872","12,611,113","22,14,1873","12,1874,1100","12,933,1875","16,974,1,1876","18,151,1877,103","14,1878","28,1879","14,1880","24,1881","24,1882","14,741","22,378,1873","12,97,1883","12,1085,565","10,1884","23,611,608","22,1885,1886","30,1887,1888","11,1889,90","11,1346,58","22,138,1285","11,1890,69","3,1891,14,15,1892","23,97,1893","10,747,499,1092","14,1856","7,1894","22,832,606","16,117,1895,1896,85,1897","10,1898","22,378,611","22,378,1899,489,1900","19,149,1901","22,378,1902","22,378,1077","11,1903,275","14,1904","11,1905,90","12,641,553","12,638,979","11,1906,90","17,1907","12,83,1908","17,1909","27,1910","1,1911","14,1912","28,1912","11,1913,211","14,923,155","22,138,1914","14,1915","14,1013","14,1916,1","12,83,560","12,627,1917","14,641","22,652,1918","12,804,887","12,592,1919","12,498,701","14,1021","14,218","22,832,1920","12,633,1921","11,1922,286","11,1923,69","12,1590,1924","11,1925,499","11,1926,90","11,1927,90","12,97,634","11,1928,211","12,592,1929","17,1930","11,1931,90","11,1932,90","14,1019","17,1919","17,1933","17,1934","17,1935","12,924,73","11,1936,1","11,1937,90","14,1938","14,1939","12,592,1339","37,979","14,1940","12,592,1941","23,592,1641","11,1942,211","12,894,647","23,1943,1944","23,97,1945","22,138,699","37,1946","12,592,1947","12,1085,1948","12,592,1949","11,1950,148","11,1951,148","15,892","24,1952","10,1953","30,1954,1955","14,1956","12,608,564","12,83,1957","12,974,1958","14,1959","11,1960,141","14,1307,155","17,1961","22,14,1962","11,1963,58","11,1964,148","27,845,303","14,1346","12,87,564","22,138,1154","17,1957","12,592,1965","12,701,1966","11,1967,90","22,14,1968","17,1969","11,1970,286","11,1971,69","11,1972,499","11,1973,286","11,1974,286","11,1975,499","7,1976","11,1977,148","17,1978","22,832,113","37,828","11,1979,69","11,1980,58","14,1883,987","11,1981,148","28,860","11,1049,90","13,1982","24,1983","14,1984","17,1985","14,1986","14,1987","14,1988","12,608,1989","11,1990,141","27,1991","24,1992","11,778,1","12,592,1993","23,76,1021","11,1994,148","14,1995","14,1996","11,626,148","17,1997","12,933,1998","12,608,1999","11,2000,14","17,1046","14,1886","14,2001","17,2002","17,2003","17,1132","12,76,1359","22,14,2004","14,937","14,2005,987","14,2006,67","14,2007,155","17,1244","23,73,2008","7,2009","14,1883","22,829","18,806,2010","14,2011","14,2012,155","22,138,2013","14,2014","18,213,2015,103","11,2016,148","14,2017","37,581","17,2018","12,617","1,2019,2020","10,2021","11,149,148","22,832,2022","18,2023,2024","17,2025","14,2026","12,1114,2027","7,2028","22,378,1614","27,2029,155,12","11,2030,14","7,2031","7,2032","47,2033,14,1865","47,2034,14,1865","7,2035","3,2036,14,15,2037","11,2038,148","11,2039,69","14,2040","17,2041","27,14,14,2042","1,14,2043,1","28,1883","22,832,1294","18,806,2044,103","14,2045,559","11,1755,148","12,2046","22,832,2047","12,83,1390","22,14,2048","17,2049","18,213,2050","10,2051,499","12,62,2052","17,2053","22,2054","17,2055","17,580","11,2056,90","11,2057,148","11,2058,69","14,2059","12,2060","12,592,2061","24,1768","37,616","22,913,627","14,2062,819","11,2063,69","11,2064,69","24,1858","17,2065","12,2066,2067","17,2068","17,1827","17,2069","12,633,2070","11,2071,58","12,498,2072","12,2073","24,681","14,172","13,2074","30,2075,2076","30,2077,2078","11,2079,90","11,2080,90","23,611,920","11,564,1","17,2081","28,2082,155","24,2083","12,2084","11,2085,90","11,2086,90","12,641,386","12,804,447","1,2087,2088","11,2089,148","24,2090","22,1885","22,14,2091","11,1170,69","12,608,32","28,83,559","23,641,1108","7,2092","12,97,2093","11,2094,14","11,2095,1","22,378,1316","14,32","23,47,2096","12,76,755","15,2097","12,83,920","22,138,1001","12,641,1295","14,2098","15,2099","22,832,2100","11,2101,148","11,2102,58","11,2103,58","23,1077,650","17,750","12,592,1912","20,62,2104,2105","7,2106","15,2107,14,2108","23,950,2109","18,2110,2111","12,97,1958","22,2112,2113","27,2114","22,925,183","22,925,2115","12,627,878","11,2116,69","11,2117,148","12,641,1007","48,2118,2119","7,2120,2121","47,2122,14,2123","15,2124","12,633,615","14,2125","23,894,14","17,147","14,2126","17,955","23,894,2127","17,2128","27,606","23,1004,608","22,832,878","14,2129","27,2130","12,627,62","17,1008","17,2131","24,2132","11,2133,148","11,2134,499","11,2135,14","13,2136","15,2136","14,14,385","17,1769","12,933,1294","12,837,2137","22,1169,58","12,2138","27,2139","22,2140,2141","18,806,2142","1,2143","12,32,2144","12,83,2145","13,2146","12,933,560","27,2147","27,2148","18,1426,2149","12,592,731","22,1169,726","22,378,2150","1,2151,385","12,32,2152","17,2153","18,1183,2154,2155","13,283,129","31,2156,15,2157","2,2158,14,15,2157","7,2159","27,2160","28,2161","27,2162","12,97,2163","11,1314,148","14,2164","27,2165","15,2166","47,2167,14,1865","12,83,2168","15,2169","17,47","27,1991,2170,2171","7,2172","17,2173","12,894,643","11,151,148","12,97,2174","23,76,615","11,1972,2175","11,2176,58","14,1069","12,97,2177","23,97,2178","12,614,755","11,2179,1","22,913,2180","14,2181","22,378,1389","2,2182,14,15,2183","27,2184","27,1124,303","14,2185","23,950","14,1228","22,138,1012","22,1169,2186","17,2187","17,683","27,2188","12,592,560","10,2189","15,2190","18,2191,2192,103","26,283,2193","11,2194,286","11,2195,148","14,2196","28,2197","15,2198","12,83,2199","23,2200,2201","23,76,14","11,2202,90","23,73,2096","27,2203","23,592,650","17,2204","13,2205","14,2206","11,2148,1","23,611,386","23,73,650","11,2207,275","17,2132","11,2208,499","12,97,564","12,638,615","23,2209,2210","12,2211","23,2212,553","10,2213","1,2214,2020","23,614,891","1,172,303","11,2215,148","14,2216,333","23,32,650","18,213,2217","13,218","12,1263","10,218,1","15,1956","12,83,1119","12,83,607","11,2218,148","15,330","14,2219","12,592,32","12,83,726","13,2220","22,138,2221","17,681","24,1263","22,138,2222","13,2223","12,608,902","12,97,2224","23,1155,608","17,33","23,97,991","14,2225","13,1956","12,804,2226","18,806,2227,103","18,2228,2229,103","13,2230","18,1426,918","27,845,14,322","11,2231,93","18,1426,2232","12,592,2233","1,2234,333","22,138,698","12,87,606","17,2235","22,378,2236","11,2237,69","1,2238,303","1,2239,303","11,2240,1","12,2241","12,647","23,32,891","17,2242","12,83,979","22,829,2243","15,2244","13,2245","12,611,2246","1,2247,303","11,2248,148","11,2249,69","14,2250","25,283,542,1469","22,832,1855","22,14,2251","12,1085,860","22,1169","17,2252","12,2253","12,73,1100","12,641,2199","11,2254,90","11,2255,90","22,14,2256","1,2257,331,322","11,2258,69","11,2259,14","22,1283,14,489,2260","28,2261","23,76,606","11,2262,286","11,2263,69","27,2264","37,113","12,638,892","14,2265","1,778","12,2266","12,76,633","7,386","48,2267,2268","1,2269,155,12","15,283,129,130","15,2270","14,2271","22,138,2272","18,214,2273,103","11,2274,148","23,608,2275","15,2276","1,581,649","17,2277","24,2278","7,2279","12,592,2280","17,2281","14,2282","23,97,2283","27,2284","11,2285,90","12,299,2286","12,592,920","14,2287","27,2216","11,386,58","11,1115,58","17,2288","12,948,634","12,641,2164","12,97,2289","14,2290","12,633,1108","11,75,141","11,2291,58","15,2292","13,2293","11,2294,499","17,2295","17,2296","24,2297","14,2298","11,1046,148","12,974,627","22,832,62","10,2299","22,2300,2180","12,933,2301","11,2302,148","14,2303","11,2304,58","11,2305,69","10,2306","28,386","17,2307","12,592,2308","17,2309","1,2310,303","24,2311","17,2312","28,2313","18,213,14,103","24,2314","22,564","11,2315,69","17,2316","12,83,771","12,97,2317","27,2318","12,647,2319","14,824,2320","1,1464,333","12,633,755","11,2321,69","17,2322","13,2323","22,378,2324","13,1453","17,1343","15,2325","17,2326","17,553","14,806","23,614,2327","17,2328","17,2329","12,1640,892","17,2330","37,892","12,76,2331","12,894,2332","12,498,1141","12,83,1043","23,97,1641","17,2333","17,2334","12,592,2335","12,97,589","27,2336","12,2337,810","11,2338,69","12,2339","14,2340","37,920","13,1686","12,592,1520","23,97,2341","14,2342","12,2343,113","17,2344","11,2345,69","15,2346","16,2347,499,14,85,2348","15,560,2349","12,2350","11,2351,90","11,2352,148","1,2353,709","18,806,2354,103","22,832,1996","7,2355","12,2356,1220","14,211,316","27,1124","24,978","11,2357,275","12,2358","22,378,2359","11,892,58","12,97,979","40,2360,15,2361","40,2362,15,2361","14,14,67","14,712","1,10,333","40,2363,15,2364","40,2365,15,2364","15,2366","16,2367,1,148,85,712","11,2264,1","17,2314","24,1978","12,83,2368","11,210,14","11,2369,69","7,2370","2,2035,14,15,2371","2,2372,2373,15,2371","47,2374,14,2375","47,2376,14,2377","12,47,2378","22,378,2379","22,138,113","13,1412","13,2380","22,14,76","22,832,2381","11,2382,1","13,2383","17,2384","12,62,2385","14,767","28,2386","12,592,2387","12,97,1194","18,806,2388","14,2216","11,2389,1","27,778,303,322","14,2390","14,2391,385","10,2392","12,2295","11,2393,69","11,2394,1","7,2395","23,955","15,2396","18,2397,2398","18,2397,2399","18,2397,2400","18,2397,2401","22,138,701","22,138,636","22,14,1021","28,2402","22,14,2402","22,14,2403","11,2404,58","24,2405","23,592,2406","11,2384,93","11,2407,148","15,2408","7,2409","7,2410","14,2411","11,2412,1","12,2413,892","22,14,1249","37,2414","16,87,1,148,85,113","14,923,385","15,2415","11,2416,148","11,1000,148","28,1294","11,2417,148","14,2418","11,2419,90","12,1018","15,2420","11,2421,90","24,2422","14,278","11,2423,93","22,378,2424","11,2425,69","11,2426,148","11,2427,90","1,2428,331","24,2429","22,925,1002","17,2430","16,117,1,2431,85,2432","11,2433,69","27,970,14,322","13,2434","14,2007","12,2435","17,1451","22,832,2436","11,2437,2438","18,151,2439,103","18,806,2440,103","15,2441","15,2442","12,641,1249","14,2443","14,378","12,894,73","5,2444,2445,2446","14,2447","11,2448,69","43,2449","14,2450","14,2451","10,2452","23,97,2453","22,14,2454","12,592,2455","28,2456","12,592,1077","14,589","14,2457","14,2458","12,641,278","15,2459","11,931,1","11,2460,148","21,974,2461","23,933,2210","23,1907,650","23,165,920","7,2462","7,2463","12,670","14,2464","7,2465","37,2466","12,1978","14,2467","12,97,2468","48,2469,2470","12,1202,2126","11,2471,90","11,2472,90","10,2473","27,2474","17,2475","37,633","11,2476,69","12,62,2477","1,2478,2479,12","14,1294,987","11,2480,90","11,2481,69","15,2482","11,1069,148","7,2483","15,2484","24,956","22,832,2485","11,2486,93","22,832,283","11,2487,90","17,2488","37,1260","14,1289,819","11,2489,58","11,2490,58","11,2491,58","17,2492","14,2493","17,2494","23,2495,2496","11,2497,148","11,2498,148","17,2499","27,2500","0,2501,1,2502","16,2503,1,2504,85,2505","1,2506,303","27,2507,303","14,2508","12,97,616","11,2509,90","22,138,892","24,2510","24,2511","7,2512","24,2295","12,592,658","14,2513","14,1294,2514","17,2515","27,2516,303,12","44,2517,15,2518","14,578","23,62,2519","14,2520","11,2521,148","16,97,1,2522,85,2523","12,97,378","11,2475,148","22,832,2524","11,2525,69","23,87,2526","12,633,32","22,378,2527","10,2528","14,2529","18,213,2530,674","10,2531","18,608,2532","14,755","23,611,2533","17,2534","18,213,2535","22,1169,2536","14,2537","11,2538,93","22,832,2539","14,2540","14,1291","14,2541","22,138,1260","23,62,974","14,2542","14,2543","11,2544,1","11,2545,69","14,639","12,933,2546","23,191,2547","17,2548","24,733","11,937,69","24,2549","11,2550,2320","27,606,303,12","12,2551,564","23,2552,2553","22,138,83","28,991","11,976,148","23,1077,2554","14,2555","12,638,1266","17,1493","14,2556","17,1384","24,2557","24,2558","18,806,2559","7,2560","8,2561","30,565,2562","11,2563,69","30,2564,2565","21,2347,2566","27,845,155,12","11,2567,58","11,2568,58","11,2569,58","1,1879,303","13,2570","11,2571,499","11,2572,499","14,2573","12,1085,592","14,726","23,97,920","18,213,2574","11,2575,1","24,2576","10,2577,499","22,832,2578","11,2579,1","14,2580","14,2581","36,2582","14,2429","11,2583,148","14,2584","11,2585,69","14,2586,2587","11,2588,286","11,2589,286","15,2590","22,378,2591","14,2592","14,75","11,2593,316","17,2594","17,469","11,2595,2596","14,2597","14,2598","11,2599,148","13,2600","24,845","12,87,113","12,83,2601","24,2602","28,2603","11,2604,148","11,2605,286","49,2606,1161,1547","49,2607,1161,1547","7,2608","2,2608,14,15,2609","15,2610","2,2366,14,15,2611","50","11,2612,90","11,2613,90","11,2614,90","2,2615,14,15,2371","3,2615,14,15,2371","47,2616,14,2375","14,172,819","22,378,2617","28,2618","23,627,2619","23,614,592","37,2620","15,2621","22,832,2062","36,218","11,132,211","7,2622","13,2623","5,2624,2625","48,2626,2627","11,2628,2438","11,2629,148","12,641,2630","22,138,2631","11,2632,2633","22,378,2634","7,2635","17,2636","11,2637,148","22,867,2638","12,627,2639","12,933,979","23,97,726","1,2640,303","27,2641,303","11,2642,90","18,213,2643,103","22,378,2644","15,2645","11,2646,148","22,138,10","11,2242,148","14,2647","22,138,145","12,97,2648","18,213,2649","24,2650","37,636","24,2324","11,2651,90","11,2652,90","7,2653","2,2653,14,15,2654","22,1123","11,2655,148","14,1914","11,2656,90","11,1006,14","27,581,155,12","12,1482","1,2657","14,2658","14,2659","14,2660","14,2661","47,2662,2663,1865","7,2664,2665","17,2666","12,2667","2,2668","7,2668","28,1007","12,638,32","11,2669,286","27,2670","15,2671","2,2672,14,15,2673","47,2674,14,2675","7,2676","11,2677,141","12,647,2678","17,2679","12,592,892","12,837,1132","12,2680","14,2681","18,151,2682,103","18,806,2683,103","23,608,2684","11,2685,69","11,2686,275","4,2687,2688,2689","11,2690,1","11,2691,1","11,2692,499","11,2693,14","14,2694","23,611,2695","17,2696","22,138,2442","13,2697","11,2698,58","36,2699","12,97,59","21,32,2700","22,378,2701","3,2702,14,15,2703","3,2704,14,15,2705","3,2706,14,15,2707","3,2708,14,15,2709","3,2710,14,15,2711","2,2712,14,15,2713","2,2706,14,15,2714","7,2706","2,2704,14,15,2715","11,2716,2438","14,887","11,2534,90","24,2242","11,2717,148","12,627,2718","24,2719","11,2720,1","12,638,2721","15,854,129,130","12,32,113","14,2722","15,2723,129,1469","22,832,2724","12,1473","12,592,2725","1,2596,303,12","13,2726","24,2727","15,2728","11,2729,148","11,2730,90","47,2731,14,1865","14,2732","24,132","12,933,2733","27,2087","14,1525","1,2734,155,12","24,1244","27,14,155,12","1,778,303,12","12,592,2735","22,138,386","13,854,129","28,2736","12,59,1662","11,2737,90","22,378,2738","14,2739","1,2740,1432","14,2741","2,2742,14,15,2743","12,647,2744","22,378,10,489,2745","12,97,2746","42,2747,2748","42,2747,2749","42,2747,2750","13,2751","15,2751","1,878,303","14,868,1","17,2752","14,1079","12,47,60","11,2753,69","12,592,2659","11,2754,69","13,2755","22,867,1077","13,2756","15,2756","13,2757","7,2758","7,2759","14,2760","27,2761","15,2762,129,1469","11,1499,148","15,2763","11,2764,148","11,1505,69","11,2765,69","11,2766,1","11,2767,69","11,2768,148","15,2769","7,303,2770","15,2771","47,2772,14,2773","11,663,148","11,2774,93","12,592,213","25,2775,2776","11,2777,148","22,378,923","12,592,2778","2,2653,14,15,2779","11,2780,58","11,2781,1","7,2782,555","11,2783,2784","23,641,2785","14,2786","14,2787","17,2788","11,2789,69","11,2790,499","11,2791,90","12,592,1123","51","22,14,1886","23,933,1260","12,165,113","12,974,606","12,47,2792","37,2793","14,2794","17,2795","13,560,129","27,2796,155","1,778,303","14,1285,709","7,2797","11,2798,148","27,2087,303,322","27,778,303","12,592,2799","12,647,991","12,1238,2800","23,32,2801","11,1934,148","14,2802","22,378,2803","17,2063","14,1313","11,2804,93","16,83,1,211,85,2805","22,138,2806","21,2807,2808,179,2809","27,2810,2587,12","14,1919","12,641,1895","11,2811,69","37,634","7,2812","14,2813","23,498,891","11,2814,69","13,2815","11,2816,148","16,83,1,211,85,1249","12,83,2466,2817","12,933,2818","14,2819","11,2820,141","24,2821","11,2822,1","10,2823","14,2824","17,2825","11,2826,499","7,2827","11,2828,69","15,283,14,130","15,2570","1,2087,155,12","12,641,2829","7,2830","7,2831","7,2832","12,1238,2833","15,2834","14,2835","14,2836","14,2837,819","14,2838","22,832,2839","22,829,2840","7,2841","7,2842","7,2843","5,2844,14,2845","5,2846,14,2847","5,2848,14,2849","5,2850,14,2849","5,2851,14,2852","5,2853,14,2854","2,2855,14,15,2856","12,97,60","1,1124","2,2857,14,15,2858","2,2859,14,15,2860","11,2861,148","11,2862,1","20,2863,122,2864,85,2865","11,2866,2867","12,1238,2868","11,2869,148","16,87,1,84,85,2870","22,138,2871","11,2872,2873","14,2874","14,2875","15,2876","2,2877,14,15,2878","14,2524","4,2879,14,2627","14,2880","23,83,2881","11,2882,14","43,2883","13,2884","27,2885,14,12","11,2886,58","11,1335,58","2,2887,14,15,2888","15,2889","10,2890","12,2073,2891","12,638,2062","12,1640,2892","14,2062","14,57","11,2893,90","11,2894,1","14,2895","12,451,113","22,378,2896,489,2897","48,2898,2627","11,2899,58","15,2900","24,1499","2,2901,14,15,2902","40,2903,15,2904","4,2905,14,2627","11,1115","2,2906,14,15,2907","22,378,2908","12,83,2909","10,2910","14,97","18,213,2911,674","18,213,2912,674","18,213,2913,674","22,378,1065","22,832,2914","12,933,2915","17,2236","7,2916","30,2917,2918","17,2919","12,83,2920","15,2921","11,2922,58","22,138,2923","11,2924,90","52,2925","11,2926,58","14,2927","11,2928,2929","41,2930","10,2931","11,2932","7,2933","37,2934","7,2935","12,1114,2936","15,2937","11,2938,1466","28,712","10,2939","1,14,559,12","10,2940","12,611,2941","11,2942,90","30,2943,2944","18,213,2945","22,832,1295","14,2946","11,580,90","28,578","22,378,2947","17,2948","12,894,2949","10,1518,316,1092","7,2950","7,2951","11,2952,69","22,378,2953","15,2954","23,97,2955","10,2956","12,1612,2957","28,1163","23,97,2958","11,2959,286","23,83,650","11,2960,499","11,2961,499","15,2962","11,2963,286","17,2964","11,2965,148","12,611,83","22,832,658","10,2966","22,378,2967","10,2968","16,145,1,84,85,2969","16,145,1,2970,85,902","22,832,1582","7,2971","22,832,1030","12,933,892","22,378,2972","12,933,923","2,2973,14,15,2974","2,2975,14,15,2976","15,2977","14,2978","20,62,2979,2980","20,62,2981,69","11,2982,148","12,608,1077","11,1027,148","19,149,2983","22,378,2984","14,2985","47,2986,14,2987","5,2988,14,2989","11,2990,58","11,2991,14","14,2243","12,2992","14,2993","24,2994","13,2995","17,2996","26,2997,1648","26,2998,2999","26,3000,3001","26,3002,3003","14,3004","13,3005","24,3006","15,1686","14,3007","22,378,616","23,1612,3008","17,1858","17,2941","15,1429,129","7,3009","7,3010","12,83,616","15,3011","12,933,637","11,3012,90","18,213,3013","48,3014,2627","13,2626","7,3015","2,3016,14,15,3017","17,3018","26,3019,3020","26,3021,3022","26,3023,3024","2,3025,14,15,3026","2,303,3027,15,3028","2,3029,14,15,3030","14,1161,709","11,3031,148","27,3032","1,3033,3034","14,3035","12,592,3036","11,3037,69","16,145,1,3038,85,3039","18,3040,3041,103","1,14,14,1","11,3042,286","11,3043,148","11,3044,148","12,0","11,3045,148","11,3046,148","11,3047,141","2,3048,3049,15,3050","2,3048,3051,15,3050","2,3052,14,15,3050","7,3052","7,3048,3049","7,3048,3051","47,3053,3054,1865","22,3055,386","7,3056","12,73,643","22,378,3057","11,3058,90","11,3059,211","11,3060,90","11,3061,286","17,3062","24,3063","1,3064,303","14,3065,987","11,3066,90","22,3067,606","11,3068,148","24,3069","24,3070","7,3071","47,3072,3073,1865","47,3074,3075,1865","47,3076,14,1865","11,3077,499","11,1244,499","12,97,3078","25,2366,3079","24,3080","14,113,709","11,3081,58","12,97,3082","7,3083","3,3084,14,15,18","44,3085,15,3086","11,3087,286","12,83,564","13,3088","7,3089","11,1991,1","11,3090,148","11,3091,69","21,3092,3093","12,1266,3094","12,97,986","30,3095,3096","5,3097,3098,3099","5,3100,3101,3099","18,213,2535,103","18,213,3102,103","12,592,3103","30,2173,3104","13,3105,129","11,1021,148","22,913,589","15,3106","12,32,564","11,3107,14","11,3108,14","12,97,3109","10,747,499","11,847,148","15,3110","11,3111,93","12,933,1077","22,832,3112","12,97,1216","11,3113,286","11,3114,148","11,3115,148","11,660,58","12,1238,920","12,592,3116","14,3117","12,87,2429","14,14,3118","14,3119","28,3119","36,3120","22,829,3121","11,3122,286","14,1295","37,2168","28,2225","37,2225","11,3123,148","12,1163","14,62,3124","11,3125,148","23,1238,3126","22,832,726","15,854,129,1469","1,2269,14,322","12,97,3127","21,1735,3128,137","23,97,3129","37,1855","11,3130,148","49,3131,2216,1154","23,97,608","23,701,3132","7,3133","14,3134","23,3135,3136","10,747,3137","12,647,3138","10,3139","15,283,3140","11,3141,69","11,3142,69","12,592,3143","11,3144,148","12,611,616","11,3145,148","22,832,1202","14,1597","14,2062,987","12,1590,589","14,3146","7,303,3147","7,303,3148","22,829,1123","15,3149","12,97,3150","14,636","23,62,3151","15,3152","11,278,275","22,832,83","21,3092,3093,179,3153","25,283,3154","14,3155","14,14,559","27,3156,155,1593","11,3157,69","14,3158","22,378,3159","10,3160","11,3161,1","2,303,3162,15,3163","16,2503,1,3164,85,3165","22,832,3166","22,378,3167","11,3168,90","10,3169","17,3170","17,3171","17,3172","17,3173","17,172","17,3174","11,2764,58","17,1097","17,3175","12,933,3176","18,213,3177,674","14,3178","10,3179,499","15,3180","16,616,499,3181","11,3182,69","12,974,3183","22,832,976","23,894,3184","11,3185,14","12,1590,3186","22,832,3187","22,832,3188","14,3188","11,959,90","22,832,1130","11,3189,58","11,3190,93","14,3191","30,1775,3192","19,149,3193","16,3194,1,3195,85,3196","22,138,3197","22,829,560","2,3198,14,15,3199","13,3200","11,3201,90","11,3202,90","11,3203,286","11,3204,286","37,283","17,3205","15,3206","14,283","22,138,658","41,3207,3208","13,3209","22,138,3210","40,3211,15,3199","40,3212,14,15,1867","40,3213,15,1867","1,3214,303","14,1522","27,3215,155,12","22,378,3216","12,933,113","7,3217","14,3218","22,3219,877","28,3220","14,3221","24,3222","14,3223","11,3224","10,3225","10,3226","22,832,3227","37,1123","14,3228","15,3229","13,3229","2,2366,14,15,3230","3,2366,14,15,3230","7,2695,3231","22,832,299","7,3232","15,3233","11,3234,69","11,3235,148","11,3236,69","47,3237,14,3238","11,3239,90","3,3240,14,15,3241","44,3242,15,3243","22,378,810","12,937","11,3244,90","11,3245","11,3246","40,3247,15,3248","14,3249","22,832,3250","11,3251,148","22,378,806","12,1590,991","14,3252","12,933,3253","22,1885,606","22,1050,172","14,3254","44,3255,15,3256","11,3257,90","10,3258","14,3259","40,3260,15,3261","12,611,1285","22,378,3262","14,301","14,3263","12,638,3264","12,933,3264","14,2537,155","10,3265","37,1043","22,138,3266","14,3267","11,3268,1","44,3269,15,3270","12,145,3271","10,3272","10,3273","37,3274","15,3275","15,3276","10,3277","12,299,616","11,3278,93","15,3279","14,3280","14,3281","16,3282,1895,14,85,3283","8,3284","8,3285","31,3285,15,3286","30,3287,3288","14,3289","11,3290,69","11,3291,90","11,3292,90","11,1228,90","11,3293,90","11,3294,69","28,3295","17,3296","44,3297,15,3298","11,3299,14","22,1169,3300","11,3301,58","11,1689,58","17,2311","22,14,3302","17,3068","11,3303,90","11,3304,90","11,386,211","10,3305","11,1162,90","12,592,3306","11,3307,90","16,3308,1,14,85,3309","43,3310","42,3311,3312","14,3313","10,386","11,3314,499","22,378,3315","11,3316,286","7,3317","2,3318,14,15,38","23,894,3319","40,3320,15,3321","2,386,14,15,1867","40,3322,15,3323","19,204,3324","1,3325,303,12","7,3326","10,3327","11,3328,148","46,3329,15,3330","13,3331,129","22,829,3332","14,3333","11,1163,275","22,378,3334","14,14,3335","23,1202,3336","23,3337,3336","11,3338,148","11,3339,148","15,3340","13,3340","22,378,3341","43,3342","14,3343","22,378,950","28,616","28,3344","14,3344","31,3345,15,3346","18,991,3347,103","28,3348","12,1590,616","11,3349,58","11,3350,58","22,14,3351","28,3352","23,97,3353","14,3354","11,3355,90","11,3356,90","11,3357","43,3358","43,3359","7,3360","20,3361,3362","20,3361,3363","20,3361,3364","20,3361,3365,3366","37,637","27,2160,303","12,3367,3368","13,3369","13,3370","14,3371","10,3372","22,378,3373","2,3374,14,15,3375","22,832,3376","11,3377,58","11,3378,69","16,87,1,3379,85,386","16,3380,1,1550,85,3381","3,3382,14,15,38","44,3383,15,38","30,3384,3385","11,3386,58","11,3387,148","28,1285","22,378,3388","17,3389","10,3390","12,687,755","14,3344,709","28,3344,385","22,138,3391","15,2146","43,3392","1,3393,333,12","13,3394","24,3395","11,3396,148","1,3397,303,322","11,3398,90","11,3399,1","27,3400,155,12","12,611,3401","1,3402,303","3,3403,14,15,2364","16,107,1,3379,85,2488","43,3404","43,3405","40,3406,15,3407","2,3408,14,15,3407","16,83,1,1550,85,3409","12,933,3410","13,283,3411","12,611,3412","14,3413","40,3414,15,3415","40,3416,15,3415","40,3417,15,3418","22,832,3419","14,3420","22,3421","2,3422,14,15,3423","22,829,3424","23,3425,3426","23,3427,3426","15,3428","15,560,3429","14,3430","14,3431","28,3432","22,1437,3433","14,2342,155","11,3434,148","15,3435","22,378,62,3436,499","18,991,699,153,154,155","11,3437,69","3,3438,14,15,3439","44,3440,15,3439","2,3441,14,15,38","11,3442,69","14,3443","14,1220","14,3444","11,3445,69","11,3446,14","16,3308,1,108,85,3447","36,3448","7,3449","15,3450","22,138,1352","8,3451","2,3452,14,15,3453","17,3454","31,3455,15,3456","14,3457","22,832,3458","14,3459","22,3460,3461","11,132,148","8,3462","5,3463,3464,3465","15,3466","49,3467,1161,1547,3468,3469","40,3470,15,3471","53,3472,3473","14,3474","22,14,3475","14,3476","15,3477","46,3478,15,3479","26,3480,3481","22,14,3482","15,3483","22,829,3484","14,3485","11,3486,90","14,14,331","11,3487,58","11,3488,58","43,3489","43,3490","3,3491,14,15,3199","15,3492","26,1686,3493","25,1686,3493","14,3494","15,872,65","7,3495","22,138,3496","11,3497,148","11,560,286","11,2077,286","14,3498","15,3499","14,3500","16,3501,1,148,85,3502","2,3503","7,3504","49,3505,2216,1154","15,560,14,14,105,3506","2,3507,14,15,3508","16,1114,1,3509,85,3510","23,3511,3512","10,3513","14,3514","16,47,1,3515,85,3516","26,1500,3517","26,3518,3519","14,3520","11,3521,90","22,378,3522","7,3523","7,3524","13,3525","11,3526,148","12,97,159","17,3527","24,3528","23,687,1156","15,3529","11,3530,58","11,2077,58","37,3531","11,3532,90","13,3533","17,2356","13,3534","11,3535,148","7,3536","22,14,3537","11,3538,148","16,3539,1,3540,85,3541","22,14,648","13,3542","11,3543,14","7,3544","11,3545,275","36,3546","11,3547,286","11,3548,286","13,3549","11,3550,286","16,1827,1388,3551,85,3552","13,3553","15,3554","5,3555,14,3556","11,3557,148","11,3558,148","23,3559,611","15,3560","18,3561,3562,103","13,3563","13,3564","13,3565","18,213,3566,674","11,3567,148","15,3568","54,3569,15,3570","24,3571","11,2695,69","15,3572","11,3573,286","15,3574","13,3575","13,3576","13,3577","15,3577","13,3578","15,3578","55,3579","13,3580","15,3580","15,3581","13,3582","15,3583","54,3584,15,38","11,3585,275","11,3586,148","11,3587,148","11,3588,148","11,3589,148","11,3590,148","11,3591,148","17,61","17,3592","24,3593","28,3594","23,3595,3596","13,3597","15,3598","15,3599","15,3600","15,3601","13,3602","13,3603","13,3604","11,3605,148","15,3606","15,3607","13,3608","15,3609","15,3610","15,3611","13,3612","15,3613","13,3614","28,32","28,3120","13,3615","14,3616","15,3617","13,3618","15,3618","13,3619","28,3620","40,3621,15,3622","16,2503,1,3623,85,3624","40,3625,15,3626","40,3627,15,3626"];
+    const args = /* 3628 */ ["JSON.stringify","0","[?.attestationRequest][?.context.client.userAgent*=\"channel\"].context.client[?.clientName==\"WEB\"]+={\"clientScreen\":\"CHANNEL\"}","[?.attestationRequest][?.context.client.userAgent*=\"oaeb\"]+={\"params\":\"oAEBogYBLg\"}","[?.attestationRequest][?.context.client.userAgent*=\"eafg\"]+={\"params\":\"eAFgAQ\"}","[?.attestationRequest][?.context.client.userAgent=/channel|oaeb|eafg|yaf4/].playbackContext.contentPlaybackContext.referer=repl({\"regex\":\"(?:#reloadxhr)?$\",\"replacement\":\"#reloadxhr\"})","[?.createCommentParams].context.client.userAgent=repl({\"regex\":\"/; (channel|oaeb|eafg|yaf4)\\b/\",\"replacement\":\"\"})","[?.serializedThirdPartyEmbedConfig][?.context.client.userAgent*=\"channel\"].context.client[?.clientName==\"WEB_EMBEDDED_PLAYER\"]+={\"clientScreen\":\"CHANNEL\"}","[?.serializedThirdPartyEmbedConfig][?.context.client.userAgent*=\"eafg\"]+={\"params\":\"eAFgAQ\"}","[?.context.thirdParty.embeddedPlayerContext][?.context.client.userAgent=/channel|eafg|yaf4/].playbackContext.contentPlaybackContext.referer=repl({\"regex\":\"(?:#reloadxhr)?$\",\"replacement\":\"#reloadxhr\"})","[native code]","17000","0.001","adPlacements adSlots playerResponse.adPlacements playerResponse.adSlots [].playerResponse.adPlacements [].playerResponse.adSlots","","propsToMatch","/\\/player(\\?|$)/","adPlacements adSlots playerResponse.adPlacements playerResponse.adSlots","/playlist?","endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.playerAds endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.adPlacements endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.adSlots","/resolve_url?","/\\/player(?:\\?.+)?$/","\"adPlacements\"","\"no_ads\"","/playlist\\?list=|\\/player(?:\\?.+)?$|watch\\?[tv]=/","/\"adPlacements.*?([A-Z]\"\\}|\"\\}{2,4})\\}\\],/","/\"adPlacements.*?(\"adSlots\"|\"adBreakHeartbeatParams\")/gms","$1","player?","\"adSlots\"","/^\\W+$/","Node.prototype.appendChild","fetch","Request","entries.[-].command.reelWatchEndpoint.adClientParams.isAd","/get_watch?","require.0.3.0.__bbox.require.[].3.1.__bbox.result.data.viewer.sideFeedUnit.nodes.[].new_adverts.nodes.[-].sponsored_data","data.viewer.sideFeedUnit.nodes.[].new_adverts.nodes.[-].sponsored_data","/graphql","..data.viewer..nodes.*[?.__typename==\"AdsSideFeedUnit\"]","matches","/^.{1000,}/","require.0.3.0.__bbox.require.[].3.1.__bbox.result.data.serpResponse.results.edges.[-].rendering_strategy.view_model.story.sponsored_data.ad_id","..nodes.*[?.sponsored_data]",".data[?.category==\"SPONSORED\"].node","..node[?.*.__typename==\"SponsoredData\"]",".data.viewer.news_feed.edges.*[?.category==\"SPONSORED\"].node","JSON.parse","Function.prototype.toString","Node.prototype.insertBefore","Element.prototype.insertAdjacentElement","Element.prototype.append","Element.prototype.prepend","Element.prototype.before","Element.prototype.after","Object.getOwnPropertyDescriptor","XMLHttpRequest.prototype","console.clear","undefined","globalThis","break;case","WebAssembly","atob","/vast.php?","/click\\.com|preroll|native_render\\.js|acscdn/","length:10001","]();}","500","162.252.214.4","true","c.adsco.re","adsco.re:2087","/^ [-\\d]/","Math.random","parseInt(localStorage['\\x","adBlockDetected","Math","localStorage['\\x","-load.com/script/","length:101",")](this,...","3000-6000","(new Error(","document.getElementById","json:\"body\"","condition","ad-detection-bait","document.querySelector","-id-","scriptBlocked","false","blocked","testUrls","[]","Handlers","Settings","initializeAdblockDetection","document.createElement","detection-bait",".offsetHeight>0","/^https:\\/\\/pagead2\\.googlesyndication\\.com\\/pagead\\/js\\/adsbygoogle\\.js\\?client=ca-pub-3497863494706299$/","data-instype","ins.adsbygoogle:has(> div#aswift_0_host)","stay","url:https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-3497863494706299 method:HEAD mode:no-cors","throttle","121","String.prototype.indexOf","json:\"/\"","/premium","HTMLIFrameElement.prototype.remove","iframe[src^=\"https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-3497863494706299\"]","Worker.prototype.postMessage","adblock","4000-","g.doubleclick.net","length:100000","String.prototype.includes","/Copyright|doubleclick$/","favicon","length:252","Headers.prototype.get","/.+/","image/png.","/^text\\/plain;charset=UTF-8$/","json:\"content-type\"","cache-control","Headers.prototype.has","summerday","length:10","{\"type\":\"cors\"}","/offsetHeight|loaded/","HTMLScriptElement.prototype.onerror","pagead2.googlesyndication.com/pagead/js/adsbygoogle.js method:HEAD","emptyStr","Node.prototype.contains","{\"className\":\"adsbygoogle\"}","abort","load","showFallbackModal","Object.prototype.hasRightPartnership","falseFunc","Object.prototype.hasLeftPartnership","Object.prototype.hasTopPartnership","Object.prototype.hasBottomPartnership","document.querySelectorAll","security.js","Element.prototype.attachShadow","noopFunc","HTMLAnchorElement.prototype.click","a[target=\"_blank\"]","style","div[class][style*=\"2147483647\"]","asap","quitAfter","1000","document.adoptedStyleSheets","OffscreenCanvas.prototype.getContext","Image",".js","Element.prototype.removeChild","/blocked|tick/","/click|load/","/document\\.location|pop\\.|exo|cookie|\\.php/","/ok_|pemsrv\\.com|window\\.location\\.href/","parseInt","json:\"1800000000000\"","/^(179\\d{10}|null)$/","parseFloat","Number","/^179\\d{10}$/","/^https:\\/\\/s\\.pemsrv\\.com.+/","window.location.href","doAdRedirect","/^wall-backdrop$/","/unknown|BLOCKED/i","blurred","Document.prototype.createElement","/^area$/","prevent","HTMLAreaElement.prototype.href","HTMLIFrameElement.prototype.contentDocument","/^(?:pointerdown|pointerup|touchstart|touchend|mousedown|mouseup|click)$/","native code","MouseEvent","/^click$/","Document.prototype.getElementsByName","/^(?=[0-9a-z]*[0-9])[0-9a-z]{8}$/","CSSStyleDeclaration.prototype.getPropertyValue","/^--[0-9a-f]{6,8}$/","/^[\\s\\S]{20000,}$/","Object.getPrototypeOf","/^\\[object Node\\]$/","Document.prototype.importNode","/^$/","Range.prototype.createContextualFragment","/<[Aa][Rr][Ee][Aa]\\b/","Document.prototype.createElementNS","/^/|/^area$/","PointerEvent","Document.prototype.createEvent","/^[Mm][Oo][Uu][Ss][Ee][Ee][Vv][Ee][Nn][Tt][Ss]?$/","EventTarget.prototype.dispatchEvent","area, a[target]:not([target=\"_self\"]):not([target=\"_top\"]):not([target=\"_parent\"])","HTMLElement.prototype.click","HTMLFormElement.prototype.submit","form[target]:not([target=\"_self\"]):not([target=\"_top\"]):not([target=\"_parent\"])","HTMLFormElement.prototype.requestSubmit","/^(?:click|mousedown|mouseup|pointerdown|pointerup|touchstart|touchend)$/","/^function\\s*\\(\\w+\\)\\s*\\{\\s*return\\s+\\w+\\(\\w+\\);?\\s*\\}$/","document.onclick","null","document.onmousedown","onclick","onmousedown","HTMLFormElement.prototype.submit HTMLFormElement.prototype.requestSubmit","navigator.userActivation.isActive","/__|aHR/","/^/","!/challenges\\.cloudflare\\.com|hcaptcha|recaptcha/","/HTMLIFrameElement/","/^(?![\\s\\S]*challenges\\.cloudflare\\.com)[\\s\\S]*\\/script\\.min\\.js/","Node.prototype.replaceChild","Element.prototype.replaceWith","/^/|/HTMLIFrameElement/","Navigator.prototype.sendBeacon","/\\/i\\/[0-9a-f]{8}\\/[0-9a-f]{10}|\\/api\\/v1\\/|[?&]ver=[0-9a-z]{6}\\.[0-9a-f]{8}/","URL.createObjectURL","Element.prototype.setHTMLUnsafe","Document.parseHTMLUnsafe","Node.prototype.appendChild Element.prototype.prepend Element.prototype.append Node.prototype.insertBefore Element.prototype.after Element.prototype.before Function.prototype.toString fetch Object.getOwnPropertyDescriptor Object.prototype.hasOwnProperty Array.isArray Element.prototype.attachShadow","Element.prototype.setAttribute","/^[Ss][Rr][Cc][Dd][Oo][Cc]$/","/^ov$/","/^/|/^ov$/","HTMLDialogElement.prototype.showModal","HTMLElement.prototype.showPopover","HTMLElement.prototype.togglePopover","Object.prototype.stage","/./","Document.prototype.adoptNode","Document.prototype.write","/[Ss][Hh][Aa][Dd][Oo][Ww][Rr][Oo][Oo][Tt]/","Document.prototype.writeln","Document.prototype.write Document.prototype.writeln Document.prototype.adoptNode","Document.prototype.write Document.prototype.writeln Document.prototype.adoptNode Element.prototype.attachShadow","Element.prototype.replaceChildren","Object.create","/^stackDepth:\\d+(?:\\t [^\\t]*(?:injectedScript|inlineScript)[^\\t]*)*\\t (?:[^\\t .]*[<\\/] )?https?:\\/\\/[^\\t ]+\\/script\\.min\\.js[^\\t]*(?:\\t [^\\t]*\\/script\\.min\\.js[^\\t]*)*$/","Object.setPrototypeOf","|null","Reflect.setPrototypeOf","|/[Ss][Hh][Aa][Dd][Oo][Ww][Rr][Oo][Oo][Tt]/","/<[Tt][Ee][Mm][Pp][Ll][Aa][Tt][Ee]\\s*$/","/^\\w+-/","|/^\\w+-/","CSSStyleSheet.prototype.replaceSync","CSSStyleSheet.prototype.replace","CSSStyleSheet.prototype.insertRule","CSSStyleSheet.prototype.addRule","CSSGroupingRule.prototype.insertRule","CustomElementRegistry.prototype.define","/\\/script\\.min\\.js/","document.prerendering","Keen","stream.insertion","/video/auth/media","akamaiDisableServerIpLookup","MONETIZER101.init","/outboundLink/","Object.prototype.adService.initialize","v.fwmrm.net/ad/g/","<vmap:VMAP xmlns:vmap=\"http://www.iab.net/videosuite/vmap\" version=\"1.0\"></vmap:VMAP>","DD_RUM.addAction","nads.createAd","trueFunc","t++","dvtag.getTargeting","ga","class|style","div[id^=\"los40_gpt\"]","huecosPBS.nstdX","config.globalInteractions.[].bsData","googlesyndication","DTM.trackAsyncPV","_satellite","{}","_satellite.getVisitorId","mobileanalytics","pp_adblock_is_off","newPageViewSpeedtest","pubg.unload","generateGalleryAd","mediator","Object.prototype.subscribe","gbTracker","gbTracker.sendAutoSearchEvent","Object.prototype.vjsPlayer.ads","marmalade","setInterval","url:ipapi.co","doubleclick","isPeriodic","*","data-woman-ex","a[href][data-woman-ex]","data-trm-action|data-trm-category|data-trm-label",".trm_event","KeenTracking","network_user_id","cloudflare.com/cdn-cgi/trace","WP.prebid","onLoad","History","/(^(?!.*(Function|HTMLDocument).*))/",".call(null)","10","api","google.ima.OmidVerificationVendor","Object.prototype.omidAccessModeRules","googletag.cmd","skipAdSeconds","0.02","/recommendations.","_aps","/api/analytics","Object.prototype.setDisableFlashAds","DD_RUM.addTiming","chameleonVideo.adDisabledRequested","AdmostClient","analytics","15000","(null)","5000","datalayer","Object.prototype.isInitialLoadDisabled","lr-ingest.io","listingGoogleEETracking","dcsMultiTrack","urlStrArray","pa","Object.prototype.setConfigurations","/gtm.js","JadIds","Object.prototype.bk_addPageCtx","Object.prototype.bk_doJSTag","passFingerPrint","optimizely","optimizely.initialized","break;case $.","google_optimize","google_optimize.get","_gsq","_gsq.push","_gsDevice","Object.prototype.renderDirect):matches-path(/\\/(?:weather\\/|pogoda\\/|hava\\/)/","iom","iom.c","_conv_q","_conv_q.push","google.ima.settings.setDisableFlashAds","pa.privacy","populateClientData4RBA","YT.ImaManager","UOLPD","UOLPD.dataLayer","__configuredDFPTags","URL_VAST_YOUTUBE","Adman","dplus","dplus.track","_satellite.track","/EzoIvent|TDELAY/","google.ima.dai","/froloa.js","adv","gfkS2sExtension","gfkS2sExtension.HTML5VODExtension","click","/event_callback=function\\(\\){window\\.location=t\\.getAttribute\\(\"href\"\\)/","AnalyticsEventTrackingJS","AnalyticsEventTrackingJS.addToBasket","AnalyticsEventTrackingJS.trackErrorMessage","initializeslideshow","b()","3000","ads","fathom","fathom.trackGoal","Origami","Origami.fastclick","{\"value\": \".ad-placement-interstitial\"}",".easyAdsBox","jad","hasAdblocker","Sentry","Sentry.init","TRC","TRC._taboolaClone","fp","fp.t","fp.s","initializeNewRelic","turnerAnalyticsObj","turnerAnalyticsObj.setVideoObject4AnalyticsProperty","turnerAnalyticsObj.getVideoObject4AnalyticsProperty","optimizelyDatafile","optimizelyDatafile.featureFlags","fingerprint","fingerprint.getCookie","gform.utils","gform.utils.trigger","get_fingerprint","moatPrebidApi","moatPrebidApi.getMoatTargetingForPage","readyPromise","cpd_configdata","cpd_configdata.url","yieldlove_cmd","yieldlove_cmd.push","dataLayer.push","1.1.1.1/cdn-cgi/trace","_etmc","_etmc.push","freshpaint","freshpaint.track","ShowRewards","stLight","stLight.options","DD_RUM.addError","sensorsDataAnalytic201505","sensorsDataAnalytic201505.init","sensorsDataAnalytic201505.quick","sensorsDataAnalytic201505.track","s","s.tl","taboola timeout","clearInterval(run)","smartech","/TDELAY|EzoIvent/","sensors","sensors.init","/piwik-","2200","2300","sensors.track","googleFC","adn","adn.clearDivs","_vwo_code","live.streamtheworld.com/partnerIds","gtag","_taboola","_taboola.push","clicky","clicky.goal","WURFL","_sp_.config.events.onSPPMObjectReady","gtm","gtm.trackEvent","mParticle.Identity.getCurrentUser","_omapp.scripts.geolocation","{\"value\": {\"status\":\"loaded\",\"object\":null,\"data\":{\"country\":{\"shortName\":\"\",\"longName\":\"\"},\"administrative_area_level_1\":{\"shortName\":\"\",\"longName\":\"\"},\"administrative_area_level_2\":{\"shortName\":\"\",\"longName\":\"\"},\"locality\":{\"shortName\":\"\",\"longName\":\"\"},\"original\":{\"ip\":\"\",\"ip_decimal\":null,\"country\":\"\",\"country_eu\":false,\"country_iso\":\"\",\"city\":\"\",\"latitude\":null,\"longitude\":null,\"user_agent\":{\"product\":\"\",\"version\":\"\",\"comment\":\"\",\"raw_value\":\"\"},\"zip_code\":\"\",\"time_zone\":\"\"}},\"error\":\"\"}}","JSGlobals.prebidEnabled","i||(e(),i=!0)","2500","elasticApm","elasticApm.init","ga.sendGaEvent","adConfig","ads.viralize.tv","adobe","MT","MT.track","ClickOmniPartner","adex","adex.getAdexUser","Adkit","Object.prototype.shouldExpectGoogleCMP","apntag.refresh","pa.sendEvent","Munchkin","Munchkin.init","ttd_dom_ready","ramp","appInfo.snowplow.trackSelfDescribingEvent","_vwo_code.init","adobePageView","adobeSearchBox","elements",".dropdown-menu a[href]","dapTracker","dapTracker.track","newrelic","newrelic.setCustomAttribute","adobeDataLayer","adobeDataLayer.push","Object.prototype._adsDisabled","Object.defineProperty","1","json:\"_adsEnabled\"","_adsDisabled","utag","utag.link","_satellite.kpCustomEvent","Object.prototype.disablecommercials","Object.prototype._autoPlayOnlyWithPrerollAd","Sentry.addBreadcrumb","freestar.newAdSlots","String.prototype.allReplace","executaGoogleAnalytics3","initJWPlayerMux","initJWPlayerMux.utils","initJWPlayerMux.utils.now","ambossAnalytics","ambossAnalytics.getUserAttribution","dataset.ready","script[src^=\"https://www.googletagmanager.com/gtag/js?id=\"]","Osano","Osano.cm","Osano.cm.addEventListener","Osano.cm.removeEventListener","pa.getVisitorId","googletag.setConfig","RISKX","RISKX.go","RISKX.setSid","Sentry.configureScope","baMet.register","Object.prototype.componentInScreen","HSBC","json:{\"SITE\":{},\"DCS\":{},\"PAGE\":{}}","smetrics.bankofamerica.com","_uxa","_uxa.push","Sentry.onLoad","String.prototype.trim","/^STOP_GTM_WARNING$/","IMA_ADS","getUserConsentStatus","json:{\"dailymotion\":true}","as","function","googleAnalytics","ytInitialPlayerResponse.playerAds","ytInitialPlayerResponse.adPlacements","ytInitialPlayerResponse.adSlots","playerResponse.adPlacements","playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots adPlacements playerAds adSlots important","reelWatchSequenceResponse.entries.[-].command.reelWatchEndpoint.adClientParams.isAd entries.[-].command.reelWatchEndpoint.adClientParams.isAd","url:/reel_watch_sequence?","..itemSectionRenderer.contents.*[?.adSlotRenderer]","/get_watch","Object","fireEvent","enabled","force_disabled","hard_block","header_menu_abvs","10000","adsbygoogle","nsShowMaxCount","toiads","objVc.interstitial_web","adb","navigator.userAgent","require.0.3.0.__bbox.require.[].3.1.__bbox.result.data.serpResponse.results.edges.[-].relay_rendering_strategy.view_model.story.sponsored_data.ad_id","/\\{\"node\":\\{\"role\":\"SEARCH_ADS\"[^\\n]+?cursor\":[^}]+\\}/g","/api/graphql","/\\{\"node\":\\{\"__typename\":\"MarketplaceFeedAdStory\"[^\\n]+?\"cursor\":(?:null|\"\\{[^\\n]+?\\}\"|[^\\n]+?MarketplaceSearchFeedStoriesEdge\")\\}/g","/\\{\"node\":\\{\"__typename\":\"VideoHomeFeedUnitSectionComponent\"[^\\n]+?\"sponsored_data\":\\{\"ad_id\"[^\\n]+?\"cursor\":null\\}/","require.0.3.0.__bbox.require.[].3.1.__bbox.result.data.node","require.0.3.0.__bbox.require.[].3.1.__bbox.result.data.node.story.sponsored_data.ad_id","require.0.3.0.__bbox.require.[].3.1.__bbox.result.data.marketplace_search.feed_units.edges.[-].node.story.sponsored_data.ad_id","require.0.3.0.__bbox.require.[].3.1.__bbox.result.data.viewer.marketplace_feed_stories.edges.[-].node.story.sponsored_data.ad_id","data.viewer.instream_video_ads data.scrubber","..node[?.__typename==\"MarketplaceFeedAdStory\"]","__eiPb","detector","showAds","adBlockerDetected","show","SmartAdServerASMI","repl:/\"adBlockWallEnabled\":true/\"adBlockWallEnabled\":false/","adBlockWallEnabled","_sp_._networkListenerData","SZAdBlockDetection","_sp_.config","AntiAd.check","open","showNotice","_sp_","$","_sp_.mms.startMsg","retrievalService","admrlWpJsonP","yafaIt","LieDetector","PopSettings","newcontent","ExoLoader.serve","Fingerprint2","request=adb","AdController","popupBlocked","/\\}\\s*\\(.*?\\b(self|this|window)\\b.*?\\)/","_0x","stop","onload","ga.length","adblock_added","setTimeout","admc","exoNoExternalUI38djdkjDDJsio96","String.prototype.charCodeAt","ai_","window.open","adcashMacros","SBMGlobal.run.pcCallback","SBMGlobal.run.gramCallback","(!o)","(!i)","Object.prototype.hideAds","Object.prototype._getSalesHouseConfigurations","player-feedback","samInitDetection","decodeURI","decodeURIComponent","Date.prototype.toUTCString","Adcash","lobster","openLity","ad_abblock_ad","String.fromCharCode","shift","PopAds","AdBlocker","Adblock","addEventListener","displayMessage","runAdblock","jQuery","TestAdBlock","ExoLoader","loadTool","cticodes","imgadbpops","document.write","redirect","4000","inlineScript","RunAds","/^(?:click|mousedown)$/","bypassEventsInProxies","jQuery.adblock","test-block","adi","ads_block","blockAdBlock","exoOpts","doOpen","prPuShown","flashvars.adv_pre_src","showPopunder","IS_ADBLOCK","page_params.holiday_promo","__NA","ads_priv","ab_detected","adsEnabled","document.dispatchEvent","t4PP","href|target","a[href=\"https://imgprime.com/view.php\"][target=\"_blank\"]","complete","String.prototype.charAt","sc_adv_out","mz","ad_blocker","AaDetector","_abb","puShown","/doOpen|popundr/","pURL","readyState","serve","stop()","btoa","AdBlockDetectorWorkaround","apstagLOADED","jQuery.hello","/Adb|moneyDetect/","isShowingAd","VikiPlayer.prototype.pingAbFactor","player.options.disableAds","__htapop","exopop","/^(?:load|click)$/","popMagic","script","atOptions","XMLHttpRequest","flashvars.adv_pre_vast","flashvars.adv_pre_vast_alt","x_width","getexoloader","disableDeveloper","oms.ads_detect","Blocco","2000","_site_ads_ns","hasAdBlock","pop","ltvModal","luxuretv.config","popns","pushiserve","creativeLoaded-","exoframe","/^load[A-Za-z]{12,}/","rollexzone","tick","registerLazyExo","ALoader","Object.prototype.AdOverlay","tkn_popunder","detect","dlw","40000","ctt()","can_run_ads","test","adsBlockerDetector","NREUM","pop3","__ads","ready","popzone","FlixPop.isPopGloballyEnabled","/exo","ads.pop_url","checkAdblockUser","checkPub","6000","tabUnder","check_adblock","l.parentNode.insertBefore(s","_blank","ExoLoader.addZone","encodeURIComponent","isAdBlockActive","raConf","__ADX_URL_U","Aloader","advobj","replace","popTimes","addElementToBody","phantomPopunders","$.magnificPopup.open","adsenseadBlock","stagedPopUnder","seconds","clearInterval","CustomEvent","exoJsPop101","popjs.init","-0x","closeMyAd","smrtSP","adblockSuspected","nextFunction","250","xRds","cRAds","myTimer","1500","advertising","countdown","tiPopAction","rmVideoPlay","preventDefault","r3H4","disasterpingu","AdservingModule","ab1","ab2","pp12","__Y","App.views.adsView.adblock","document.createEvent","ShowAdbblock","flashvars.adv_pause_html","/^(?:click|mousedown|mousemove|touchstart|touchend|touchmove)$/","system.popunder","'0x","BOOTLOADER_LOADED","PerformanceLongTaskTiming","proxyLocation","Int32Array","$.fx.off","popMagic.init","/DOMContentLoaded|load/","y.readyState","document.getElementsByTagName","smrtSB","href","#opfk","byepopup","awm","location","adBlockEnabled","getCookie","history.go","dataPopUnder","/error|canplay/","(t)","EPeventFire","additional_src","300","____POP","openx","is_noadblock","window.location","()","hblocked","AdBlockUtil","css_class.show","/adbl/i","error","[src]","CANG","DOMContentLoaded","adlinkfly","updato-overlay","innerText","/amazon-adsystem|example\\.com/","document.cookie","|","attr","scriptSrc","SmartWallSDK","segs_pop","cxStartDetectionProcess","Abd_Detector","counter","paywallWrapper","isAdBlocked","/enthusiastgaming|googleoptimize|googletagmanager/","css_class","ez","path","*.adserverDomain","$getWin","/doubleclick|googlesyndication/","__NEXT_DATA__.props.clientConfigSettings.videoAds","blockAds","_ctrl_vt.blocked.ad_script","registerSlideshowAd","50","debugger","mm","shortener","require","/^(?!.*(einthusan\\.io|yahoo|rtnotif|ajax|quantcast|bugsnag))/","caca","getUrlParameter","mousedown","trigger","Ok","given","getScriptFromCss","method:HEAD","safelink.adblock","goafricaSplashScreenAd","try","/adnxs.com|onetag-sys.com|teads.tv|google-analytics.com|rubiconproject.com|casalemedia.com/","openPopunder","0x","tabunder","xhr.prototype.realSend","initializeCourier","userAgent","_0xbeb9","1800","popAdsClickCount","redirectPage","adblocker","ad_","azar","popunderSetup","https","popunder","preventExit","Math.floor","hilltop","jsPopunder","aadblock","S9tt","popUpUrl","Notification","srcdoc","iframe","readCookieDelit","trafficjunky","checked","input#chkIsAdd","adSSetup","adblockerModal","750","html","capapubli","Aloader.serve","mouseup","sp_ad","app_vars.force_disable_adblock","adsHeight","onmousemove","button","yuidea-","adsBlocked","_sp_.msg.displayMessage","pop_under","location.href","url","blur","CaptchmeState.adb","glxopen","adverts-top-container","/googlesyndication|outbrain/","CekAab","timeLeft","testadblock","document.addEventListener","google_ad_client","UhasAB","adbackDebug","googletag","performance","rbm_block_active","SubmitDownload1","show()","user=null","getIfc","adblockcheck","!bergblock","overlayBtn","adBlockRunning","Date","htaUrl","_pop","n.trigger","CnnXt.Event.fire","_ti_update_user","&nbsp","document.body.appendChild","BetterJsPop","/.?/","setExoCookie","adblockDetected","frg","abDetected","target","I833","urls","urls.0","Object.assign","KeepOpeningPops","bindall","ad_block","time","KillAdBlock","read_cookie","ReviveBannerInterstitial","eval","GNCA_Ad_Support","checkAdBlocker","midRoll","adBlocked","AdBlock","iframeTestTimeMS","runInIframe","deployads","='\\x","Debugger","stackDepth:3","warning","100","_checkBait","[href*=\"ccbill\"]","close_screen","onerror","dismissAdBlock","VMG.Components.Adblock","adblock_popup","FuckAdBlock","isAdEnabled","promo","_0x311a","mockingbird","adblockDetector","crakPopInParams","console.log","hasPoped","Math.round","flashvars.protect_block","flashvars.video_click_url","banner","google_jobrunner","blocker_div","onscroll","#rbm_block_active","checkAdblock","checkAds","#DontBloxMyAdZ","#pageWrapper","adpbtest","initDetection","alert","check","isBlanketFound","showModal","myaabpfun","sec","_wm","adFilled","//","NativeAd","gadb","damoh.ani-stream.com","showPopup","mouseout","clientWidth","adrecover","checkadBlock","gandalfads","Tool","cmnnrunads","ReactAds","phtData","adBlocker","StileApp.somecontrols.adBlockDetected","killAdBlock","innerHTML","google_tag_data","readyplayer","noAdBlock","autoRecov","adblockblock","popit","popstate","noPop","Ha","rid","[onclick^=\"window.open\"]","spot","adsOk","adBlockChecker","_$","12345","flashvars.popunder_url","urlForPopup","isal","/innerHTML|AdBlock/","checkStopBlock","overlay","popad","!za.gl","document.hidden","adblockEnabled","ppu","adspot_top","is_adblocked","/offsetHeight|google|Global/","an_message","Adblocker","pogo.intermission.staticAdIntermissionPeriod","localStorage","timeoutChecker","t","my_pop","nombre_dominio",".height","!?safelink_redirect=","document.documentElement","RegExp","time.html","block_detected","/^(?:mousedown|mouseup)$/","ckaduMobilePop","tieneAdblock","popundr","obj","ujsmediatags method:HEAD","adsAreBlocked","spr","document.oncontextmenu","document.onkeydown","compupaste","redirectURL","bait","!atomtt","TID","!/download\\/|link/","Math.pow","adsanity_ad_block_vars","hidekeep","pace","ai_adb","openInNewTab",".append","!!{});","runAdBlocker","setOCookie","document.getElementsByClassName","td_ad_background_click_link","nlf.custom.userCapabilities","displayCookieWallBanner","adblockinfo","JSON","svonm","/\\/VisitorAPI\\.js|\\/AppMeasurement\\.js/","popjs","/adblock/i","count","LoadThisScript","showPremLite","closeBlockerModal","5","keydown","Popunder","ag_adBlockerDetected","document.head.appendChild","bait.css","Date.prototype.toGMTString","initPu","jsUnda","ABD","adBlockDetector.isEnabled","adtoniq","__esModule","break","myFunction_ads","areAdsDisplayed","gkAdsWerbung","pop_target","onLoadEvent","is_banner","$easyadvtblock","mfbDetect","Pub2a","googlesyndication.com/pagead/js/adsbygoogle.js","length:20000","{\"headers\":{\"content-type\":\"text/javascript; charset=UTF-8\"}}","block","console","send","ab_cl","V4ss","#clickfakeplayer","popunders","visibility","sadbl","aclib","show_dfp_preroll","show_youtube_preroll","brave_load_popup","pageParams.dispAds","PrivateMode","scroll","document.bridCanRunAds","doads","pu","MessageChannel","advads_passive_ads","tmohentai","pmc_admanager.show_interrupt_ads","ai_adb_overlay","AlobaidiDetectAdBlock","jwplayer.utils.Timer","showMsgAb","downloadJSAtOnload","Advertisement","type","input[value^=\"http\"]","wutimeBotPattern","$REACTBASE_STATE.serverModules.push","popup_ads","ipod","pr_okvalida","scriptwz_url","enlace","Popup","$.ajax","appendChild","Exoloader","offsetWidth","zomap.de","/$|adBlock/","adblockerpopup","adblockCheck","cancelAdBlocker","Promise","setNptTechAdblockerCookie","for-variations","!api?call=","cnbc.canShowAds","ExoSupport","/^(?:click|mousedown|mouseup)$/","di()","getElementById","loadRunative","value.media.ad_breaks","onAdVideoStart","zonefile","pwparams","fuckAdBlock","firefaucet","mark","stop-scrolling","detectAdBlock","Adv","blockUI","adsafeprotected","'\\'","oncontextmenu","Base64","disableItToContinue","google","parcelRequire","mdpDeBlocker","flashvars.adv_start_html","mobilePop","/_0x|debug/","my_inter_listen","adver","tcpusher","preadvercb","document.readyState","prerollMain","/^(click|mousedown|mousemove|touchstart|touchend|touchmove)/","popping","adsrefresh","/ai_adb|_0x/","canRunAds","mdp_deblocker","adBlock","bi()","#divDownload","modal","dclm_ajax_var.disclaimer_redirect_url","$ADP","load_pop_power","MG2Loader","/SplashScreen|BannerAd/","Connext","break;","checkTarget","i--","Time_Start","blocker","adUnits","afs_ads","b2a","data.[].vast_url","deleted","MutationObserver","LIDetector","ezstandalone.enabled","damoh","foundation.adPlayer.bitmovin","homad-global-configs","weltConfig.switches.videoAdBlockBlocker","XMLHttpRequest.prototype.open","svonm.com","/\"enabled\":\\s*true/","\"enabled\":false","adReinsertion","window.__gv_org_tfa","Object.prototype.adReinsertion.homad.enabled","getHomadConfig","aud.springserve.com","<VAST version=\"3.0\"></VAST>","timeupdate","testhide","getComputedStyle","doOnce","popi","angular","detected","{r()","ab","go_popup","Debug","offsetHeight","length","noBlocker","/youboranqs01|spotx|springserve/","r()","adblockActivated","penci_adlbock","Number.isNaN","fabActive","gWkbAdVert","noblock","!gdrivedownload","daCheckManager","prompt","data-popunder-url","saveLastEvent","friendlyduck",".post.movies","purple_box","detectAdblock","adblockDetect","adsLoadable","allclick_Public","a#clickfakeplayer",".fake_player > [href][target]",".link","'\\x","initAdserver","splashpage.init","window[_0x","checkSiteNormalLoad","/blob|injectedScript/","ASSetCookieAds","___tp","STREAM_CONFIGS",".clickbutton","Detected","XF","hide",".test","backgroundBanner","interstitial","letShowAds","antiblock","ulp_noadb",".show","url:!luscious.net","Object.prototype.adblock_detected",".appendChild","adsbygoogle.loaded","ads_unblocked","xxSetting.adBlockerDetection","googlefc","ppload","RegAdBlocking","a.adm","checkABlockP","Drupal.behaviors.adBlockerPopup","ADBLOCK","fake_ad","samOverlay","!refine?search","native","koddostu_com_adblock_yok","player.ads.cuePoints","adthrive","!t.me","bADBlock","secondsLeft","better_ads_adblock","tie","Adv_ab","ignore_adblock","$.prototype.offset","ea.add","ad_pods.0.ads.0.segments.0.media ad_pods.1.ads.1.segments.1.media ad_pods.2.ads.2.segments.2.media ad_pods.3.ads.3.segments.3.media ad_pods.4.ads.4.segments.4.media ad_pods.5.ads.5.segments.5.media ad_pods.6.ads.6.segments.6.media ad_pods.7.ads.7.segments.7.media ad_pods.8.ads.8.segments.8.media","mouseleave","NativeDisplayAdID","t()","zendplace","mouseover","event.triggered","_cpp","sgpbCanRunAds","pareAdblock","ppcnt","data-ppcnt_ads","main[onclick]","Blocker","AdBDetected","navigator.brave","document.activeElement","{ \"value\": {\"tagName\": \"IFRAME\" }}","runAt","2","clickCount","body","hasFocus","{\"value\": \"Mozilla/5.0 (iPhone14,3; U; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/602.1.50 (KHTML, like Gecko) Version/10.0 Mobile/19A346 Safari/602.1\"}","timeSec","getlink","/wpsafe|wait/","timer","/getElementById|gotoo/","/visibilitychange|blur/","stopCountdown","tid","ppuQnty","web_share_ads_adsterra_config wap_short_link_middle_page_ad wap_short_link_middle_page_show_time data.ads_cpm_info","value","Object.prototype.isAllAdClose","DOMNodeRemoved","data.meta.require_addon data.meta.require_captcha data.meta.require_notifications data.meta.require_og_ads data.meta.require_video data.meta.require_web data.meta.require_related_topics data.meta.require_custom_ad_step data.meta.og_ads_offers data.meta.addon_url data.displayAds data.linkCustomAdOffers","data.getDetailPageContent.linkCustomAdOffers.[-].title","data.getTaboolaAds.*","/chp_?ad/","tp-time","/adblock|isRequestPresent/","bmcdn6","window.onload","devtools","documentElement.innerHTML","{\"type\": \"opaque\"}","document.hasFocus","/adoto|\\/ads\\/js/","htmls","?key=","isRequestPresent","xmlhttp","data-ppcnt_ads|onclick","#main","#main[onclick*=\"mainClick\"]","disabled",".btn-primary","focusOut","googletagmanager","suaads","/window\\.location\\.href|n/","8000","json:\"drall_Suaads_annersads_JS__randomAds\"","/randomAds|div-gpt-ad|divAdsInit/","json:\"ADs-1\"","json:\"click\"","visibilitychange","window.addEventListener","/visibilitychange|blur|pageshow|keydown|beforeunload|pagehide/","/\\$\\('|ai-close/","app_vars.please_disable_adblock","/outbrain\\.com|taboola\\.com|criteo\\.net|rubiconproject\\.com|adform\\.net|casalemedia\\.com|adservice\\.google\\.com|adsboosters\\.xyz|cleverwebserver\\.com|orbsdiacle\\.com|vaudona\\.com|centratag\\.com/","vhit.detectAdblock","/^(?!(?!.*adservice\\.google\\.com)(?!.*casalemedia\\.com)(?!.*adform\\.net)(?!.*rubiconproject\\.com)(?!.*criteo\\.net)(?!.*taboola\\.com)(?!.*outbrain\\.com)(?!.*scorecardresearch\\.com)(?!.*adsboosters\\.xyz)(?!.*centratag\\.com)(?!.*cleverwebserver\\.com)(?!.*orbsdiacle\\.com)(?!.*vaudona\\.com))/","shouldOpenPopUp","/blur|focus/","document.visibilityState","json:\"visible\"","bypass",".MyAd > a[target=\"_blank\"]","antiAdBlockerHandler","onScriptError","php","div_form","private","navigator.webkitTemporaryStorage.queryUsageAndQuota","contextmenu","remainingSeconds","Math.random() <= 0.15","checkBrowser","bypass_url","1600","showadas","submit","validateForm","throwFunc","SMart1","/outbrain\\.com|adligature\\.com|quantserve\\.com|srvtrck\\.com|googlesyndication|pubadx/","{\"type\": \"cors\"}","doTest","Element.prototype.getAttribute","\"data-adblock\"","checkAdsBlocked",".btn","http","Element.prototype.closest","rel","chp_ad","document.documentElement.lang.toLowerCase","maxclick","#get-link-button","Swal.fire","surfe.pro","czilladx","adsbygoogle.js","!devuploads.com","window.adLink","localStorage._d","blank","google_srt","json:0.61234","vizier","checkAdBlock","xnjThB","googlesyn","displayAdBlockerMessage","pastepc","checkMockObjects","detectedAdblock","pagead2.googlesyndication.com/pagead/js/adsbygoogle.js","googletagservices","isTabActive","[href*=\"survey\"]","adForm","clicked","charCodeAt","decodeURIComponent(escape","clicksCount",".data.isAdsEnabled=false","/api/files","document.createTreeWalker","json:{\"acceptNode\": \"function() { return NodeFilter.FILTER_REJECT; }\"}","if","..directLink","..props[?.children*=\"clicksCount\"].children","adskeeper",".downloadbtn","zigi_tag_id","self.Math","setCookie","advertisement3","start","AdLink","!buzzheavier.com","removeChild",".href","notifyExec","fairAdblock","data.value data.redirectUrl data.bannerUrl","/admin/settings","!gcloud","/seconds--|timeLeft--/","json:\"main\"","/div-gpt-ad-dgking|\\.GoogleActiveViewElement/","/div-gpt-ad-|\\.adsbygoogle/","json:\"container\"","adblock_detected","/pub\\.clickadu|bing\\.com/","a","\"/chp_?ad/\"","inert","main.fr-download-main","data-fr-detection","/outbrain\\.com|adligature\\.com|quantserve\\.com|srvtrck\\.com/","HTMLElement.prototype.offsetHeight","uplcm.com","visible","/blocked|null/","remaining--","json:\"header\"","/ad-chk|aads-frame/","/^(pointerdown|pointermove|pointercancel|click)$/","/isTrusted|clientX|clearTimeout/","window","!/document|window|const|var|let/","RegExp.prototype.exec.constructor","\"+\"","Function.prototype.constructor","anonymous@https","Document.prototype.addEventListener.call","HTMLElement.prototype.click.call","HTMLElement.prototype.click.apply","/document.createElement|window.open/",".cfd","googletag.apiReady","googletag.pubadsReady","tag/js/gpt.js mode:no-cors","/securepubads\\.g\\.doubleclick\\.net|outbrain|criteo|media\\.net|adligature|quantserve|srvtrck|ohbayersbur/","!work","120","/isTrusted|defaultPrevented|ctrlKey|metaKey|shiftKey|altKey|:getAttribute|tagName/","document","(ev)","run(e)","HTMLAnchorElement.prototype.dispatchEvent","a[target], a[target][style*=\"display: none;\"]","click|mousedown|pointerdown|touchstart","Element.prototype.appendChild","/^https:\\/\\/admediacore\\.com\\//","Event.prototype.ctrlKey","Event.prototype.isTrusted","history.pushState","/^(click|mousedown|mouseup|pointerdown|pointerup|touchstart|touchend)$/","/is.*Trusted/","/^(?:pointerdown|touchstart|pointerup|touchend|mousedown|mouseup|click)$/","a[target]","EventTarget","0.1","/pagead2\\.googlesyndication\\.com|inklinkor\\.com/","EventTarget.prototype.addEventListener","delete window","/countdown--|getElementById/","0.2","script[data-domain=","document.body.appendChild(s)","document.head||","push","ov.advertising.tisoomi.loadScript","abp","userHasAdblocker","embedAddefend","/injectedScript.*inlineScript/","/(?=.*onerror)(?=^(?!.*(https)))/","/injectedScript|blob/","hommy.mutation.mutation","hommy","hommy.waitUntil","ACtMan","video.channel","/(www\\.[a-z]{8,16}\\.com|cloudfront\\.net)\\/.+\\.(css|js)$/","/popundersPerIP[\\s\\S]*?Date[\\s\\S]*?getElementsByTagName[\\s\\S]*?insertBefore/","clearTimeout","/www|cloudfront/","shouldShow","matchMedia","target.appendChild(s","l.appendChild(s)","document.body.appendChild(s","no-referrer-when-downgrade","Object.prototype.loadHillTopBanner","/^data:/","\"script\"","litespeed/js","appendTo:","myEl","ExoDetector","!embedy","Pub2","/loadMomoVip|loadExo|includeSpecial/","loadNeverBlock","adver.abFucker.serve","displayCache","vpPrerollVideo","SpecialUp","flashvars","v2:$./^adv_/","zfgloaded","/btoa|break/","/\\st\\.[a-zA-Z]*\\s/","navigator","/(?=^(?!.*(https)))/","key in document","zfgformats","zfgstorage","zfgloadedpopup","/\\st\\.[a-zA-Z]*\\sinlineScript/","zfgcodeloaded","outbrain",".ads_mode=\"0\"","/embed/settings",".ads_mode_dl=\"0\"","$+={\"ads_suppressed\":true}","/inlineScript|stackDepth:1/","_app/immutable/chunks/","Date.prototype.toISOString","wpadmngr.com","adserverDomain","AtcshAltNm","FingerprintJS","/https|stackDepth:3/","HTMLAllCollection","shown_at","afterOpen","!/d/","AffiliateAdBlock","PlayerConfig.config.CustomAdSetting","affiliate","_createCatchAllDiv","/click|mouse/","PlayerConfig.trusted","PlayerConfig.config.AffiliateAdViewLevel","3","univresalP","puTSstrpcht","!/prcf.fiyar|themes|pixsense|.jpg/","hold_click","focus","js_func_decode_base_64","decodeURIComponent(atob","/(?=^(?!.*(https|injectedScript)))/","jQuery.popunder","AdDetect","ai_front","abDetectorPro","mdp","/googlesyndication|doubleclick/","src=atob","tie.ad_blocker_detector","admiral",".EnableAdmiral=false",".ShowAds=false","gnt.x.uam","interactive","gnt.u.z","..admiralScriptCode",".props[?.id==\"admiral-bootstrap\"].dangerouslySetInnerHTML","decodeURI(decodeURI","dc.adfree","__INITIAL_DATA__.siteData.admiralScript",".cmd.unshift","/admiral/","runtimeConfig.AM_PATH","CACHE",".indexOf","/runtime-config","__disableAds","..props.children.*[?.key==\"admiral-script\"]","..props.config.ad.enabled=false","..Admiral.isEnabled=false","..admiral=false","/ad\\.doubleclick\\.net|static\\.dable\\.io/","error-report.com","loader.min.js","content-loader.com","/error-report|new Promise|;await new|:\\[?window|&&window,|void 0\\]|location\\.href|void 0\\|\\|window|,window,|void 0,window|,window\\]|\\)\\.join\\(String\\.fromCharCode|adShieldError/","script[id][onerror]","loadShield","json:\"<script></script>\"","html-load.com",".scriptLoader.*[?.id==\"ad_stack_split_provider\"]","adLight","objAd.loadAdShield","window.myAd.runAd","RT-1562-AdShield-script-on-Huffpost","/content-loader\\.com|css-load\\.com|html-load\\.com/","__cfRLUnblockHandlers","disableAdShield","page-kit.io","json:\"freestar-bootstrap\"","/^[A-Z][a-z]+_$/","\"data-sdk\"","abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=","/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/i","features.ad02 features.adshield","HTMLScriptElement.prototype.setAttribute","..props[?.id==\"ad-shield\"].dangerouslySetInnerHTML","/ad-shield/","AHE.is_member","AppBootstrapData.config.adshieldAdblockRecovery","AppBootstrapData.config.adshieldNativeAdRecovery","AppBootstrapData.__initializeFeatures__.adshieldAdblockRecovery.enabled","AppState.reduxState.features.adshieldAdblockRecovery","..adshieldAdblockRecovery=false","/fetchappbootstrapdata","..adshieldAdblockRecovery.enabled=false","/error-report|nowprocket/","/loadRecoveryScripts|nowprocket/","autoRecovery","__benjiAdblock","Object.prototype._adShieldLoaded",".featureFlags.*[?.featureName==\"AdShield\"]","/configs","Object.prototype.htmlLoadScriptService.loadScript","Object.prototype.removeAdScripts","HTMLScriptElement.prototype.onload","..AdShield.isEnabled=false","objVc.ad_shield_wap","..ad_shield_wap","/ad_shield_wap/","/sitemaps",".runtimeConfig.enableShieldScript=false","String.prototype.match","__adblocker","_contentWindow","__INITIAL_STATE__.config.theme.ads.isAdBlockerEnabled","generalTimeLeft","__INITIAL_STATE__.gameLists.gamesNoPrerollIds.indexOf","__aaZoneid","DoodPop",".check=false","#over","document.ontouchend","Array.prototype.shift","/^.+$/s","premium","'1'","playID","openNewTab","download-wrapper","MDCore.adblock","Please wait","#downloadvideo","unescape","/blocker|detected/","ads playerAds","..allowAdblock=true","displayLayer","adId","pop_init","adsbyjuicy","np.detect","onerror|onload","script[onerror][onload]","/eval|aabcBoot/","/^ms(hta|iexec)(\\.exe)? |^(bash <<<|curl -kfsSL) \\$\\(echo .+? base64 -d\\b|^cmd(\\.exe)? \\/c .*?\\bcurl(\\.exe)? .+?\\.(exe|bat|ps1)\\b|^cmd .*?\\bfor \\/f .*?\\bdelims .*?\\bpow |(^|\\\\)powershell(\\.exe)? .*?-w(indowStyle)? h(idden)?\\b|(^|\\\\)powershell(\\.exe)? .*?-w[a-z]* m[a-z]* |(^|\\\\)powershell(\\.exe)? .*?-NoP\\b|(^|\\\\)powershell(\\.exe)? .*?-e(xecution)?p(olicy)? b(ypass)?\\b|(^|\\\\)powershell(\\.exe)? .*?-e(xecution)?p(olicy)? u(nrestricted)?\\b|(^|\\\\)powershell(\\.exe)? .*?\\biex\\(|(^|\\\\)powershell(\\.exe)? .*?Invoke-Expression|(^|\\\\)powershell(\\.exe)? .+?\\bDownloadString\\b|(^|\\\\)powershell.+?Invoke-WebRequest|(^|\\\\)powershell.+?-UseBasicParsing|^cmd .*?\\/c .+? -nop .+? iex\\b|^(cmd|powershell)\\b.+?recaptcha|^(cmd|powershell)\\b.+?#(Verification|     )|^(cmd|powershell)\\b.+?     #|^osascript .+?\\bcurl http|^curl -s\\b.+?\\| (bash|sh|zsh)\\b|^\\/bin\\/(bash|sh|zsh) -c\\b.+?\\bcurl|^bash -c\\b.+?\\$\\(curl|^python3? -c\\b.+?\\b(exec|urllib|subprocess)\\b|^echo .+?base64 .+?\\b(bash|osascript|z?sh)\\b|openssl base64 -d|^curl\\b .+?chmod \\+x.+?&&|^(bash|sh|osascript)\\b.+?recaptcha|^(bash|sh|osascript)\\b.+?#(Verification|     )|^(bash|sh|osascript)\\b.+?     #|^wget .+?\\| (bash|sh)\\b|^curl\\b.+?-o\\b.+?\\/tmp\\/.+?&&|^nc .+?-e \\/bin\\/(bash|sh)\\b|^\\/tmp\\/.+?chmod \\+x.+?&&|^wget -q.+?\\.(sh|py|bin|elf)\\b|^cmd .+?\\bcertutil .+?\\b(\\.exe|\\.bat)\\b|(^|\\\\)powershell(\\.exe)? .+?\\birm .+?\\.[a-z]+\\/.+?powershell|\\bpcalua(\\.exe)? .*?\\b(curl|powershell|saps|cmd)\\b|^cmd .+?\\bcmdkey .+?\\bschtasks|^Invoke-Command .+?Base64String|^c(onhost|md) .*?--headless |^iex\\(i(rm|wr) |^\\(?irm .+?\\biex\\b|^%COMSPEC% .*?\\bstart .*?\\/min\\b|^cmd .*?\\/c .*?%TEMP%.*?\\.bat\\b|^cmd .*?\\/c .*?\\bCMDCMDLINE\\b|^cmd \\/(v:on|d) \\/q \\/c |^cmd .*?\\/q \\/c .*?\\bfor |\\bconvert\\b.*?\\$env:ComSpec\\b|^<#Verification|^Invoke-WebRequest .+?\\bwscript(\\.exe)?\\b|^\\$url\\b.+?\\n\\$filename\\b.+?\\.exe\\b|^<html\\b.+navigator\\.clipboard/msi","domAlert","Beware, uBlock Origin blocked a potential ClickFix attack: ${text}","excludeMatches","/Maintainer|Contributor|^\\{|^http|^(git|import|require|use) /i","Beware. uBlock Origin blocked a potential ClickFix attack: ${text}","dataset.zone","length:40000-60000","mode:no-cors","prerolls midrolls postrolls comm_ad house_ad pause_ad block_ad end_ad exit_ad pin_ad content_pool vertical_ad elements","/detail","adClosedTimestamp","data.item.[-].business_info.ad_desc","/feed/rcmd","killads","NMAFMediaPlayerController.vastManager.vastShown","api/v1/detail","xmxalr","HTMLIFrameElement.prototype.contentWindow","reklama-flash-body","/scoreUrl|pingUrl/","appPageData.appAds","appPageData.appAdsHandles","fakeAd","adUrl",".azurewebsites.net","assets.preroll assets.prerollDebug","/stream-link","/doubleclick|ad-delivery|googlesyndication/","__NEXT_DATA__.runtimeConfig._qub_sdk.qubConfig.video.adBlockerDetectorEnabled","__NEXT_DATA__.runtimeConfig._qub_sdk.qubConfig.ad.adBlockerDetectorEnabled","..adBlockerDetectorEnabled=false","history.replaceState","data.[].relationships.advert data.[].relationships.vast","data.preroll_ad data.banners data.sticky_banner data.player_banner data.episode_selector_banner","/embed/ads","jwpConfig",".advertising","json:\".player-cards\"","/^\\.player-card$/","offers","/#EXT-X-DISCONTINUITY\\n(?:#EXTINF:.*,\\n.+?adType=preroll[\\s\\S]+?)(?=#EXT-X-DISCONTINUITY)/gm","/.*\\.m3u8/","tampilkanUrl",".layers.*[?.metadata.name==\"POI_Ads\"]","/PCWeb_Real.json",".*[?.adId]","/gaid=","<VAST version=\"2.0\"></VAST>","/news-ad-access-gate/","consent","arePiratesOnBoard","__INIT_CONFIG__.randvar","instanceof Event","prebidConfig.steering.disableVideoAutoBid","xml","await _0x","json:\"Blog1\"","ad-top","adblock.js","adbl",".getComputedStyle","STORAGE2","app_advert","googletag._loaded_","closeBanner","NoTenia","breaks interstitials info","interstitials","xpath(//*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),\".mp.lura.live/prod/\")]] | //*[name()=\"MPD\"]/@mediaPresentationDuration)",".mpd","ads.policy.skipMode","/play","ad_slots","plugins.dfp","lura.live/prod/","/prog.m3u8","!embedtv.best","pop_","Array.isArray","POP_URL","repl:/\"popactive\":true/\"popactive\":false/","[style*=\"z-index\"]","remove()","(!1)","backRedirect","adv_pre_duration","adv_post_duration",".offsetHeight","!asyaanimeleri.","message","adsense","reklamlar","json:[{\"sure\":\"0\"}]","Object.prototype.showInterstitialAd","skipAdblockCheck","data.header_script data.footer_script data.direct_link_ads data.direct_link_ads_vip_1 data.direct_link_ads_vip_2 data.direct_link_ads_play_vip_2 data.direct_link_ads_zoom_vip_2","/config","createAgeModal","pauseAd","this","json:\"mozilla/5.0 (windows nt 10.0; win64; x64) applewebkit/537.36 (khtml, like gecko) chrome/145.0.0.0 safari/537.36\"","mozilla/5.0","popup=","()}",".art-control-fullscreen","a[target=\"_blank\"][rel*=\"sponsored\"]","shopeeLinks","pubAdsService","offsetLeft","config.pauseInspect","appContext.adManager.context.current.adFriendly","HTMLIFrameElement",".style","dsanity_ad_block_vars","show_download_links","downloadbtn","height","blockAdBlock._options.baitClass","/AdBlock/i","charAt","fadeIn","checkAD","latest!==","detectAdBlocker",".ready","/'shift'|break;/","xpv","xpv.v",".clientHeight===0","document.blocked_var","____ads_js_blocked","wIsAdBlocked","WebSite.plsDisableAdBlock","css","videootv","ads_blocked","samDetected","Drupal.behaviors.agBlockAdBlock","NoAdBlock","mMCheckAgainBlock","countClicks","settings.adBlockerDetection","eabdModal","ab_root.show","gaData","wrapfabtest","fuckAdBlock._options.baitClass","$ado","/ado/i","app.js","popUnderStage","samAdBlockAction","googlebot","advert","bscheck.adblocker","qpcheck.ads","tmnramp","!sf-converter.com","clickAds.banner.urls","json:[{\"url\":{\"limit\":0,\"url\":\"\"}}]","ad","show_ads","ignielAdBlock","/blocker|\"!=I&&/","isContentBlocked","GetWindowHeight","/pop|wm|forceClick/","CloudflareApps.installs.Ik7rmQ4t95Qk.options.measureDomain","detectAB1",".init","ActiveXObject","uBlockOriginDetected","/_0x|localStorage\\.getItem/","google_ad_status","googletag._vars_","googletag._loadStarted_","google_unique_id","google.javascript","google.javascript.ads","google_global_correlator","ads.servers.[].apiAddress","paywallGateway.truncateContent","u_cfg","adBlockDisabled","__NEXT_DATA__.props.pageProps.adVideo","blockedElement","/ad","onpopstate","popState","adthrive.config","ad-block-popup","exitTimer","innerHTML.replace","ajax","abu","countDown","HTMLElement.prototype.insertAdjacentHTML","_ads","clientSide.adbDetect","eabpDialog","clientHeight","TotemToolsObject","initBCPopunder","puHref","flashvars.adv_postpause_vast","/Adblock|_ad_/","advads_passive_groups","GLX_GLOBAL_UUID_RESULT","Pop","f.parentNode.removeChild(f)","swal","keepChecking","t.pt","clickAnywhere urls","a[href*=\"/ads.php\"][target=\"_blank\"]","nitroAds","class.scroll","/showModal|isBlanketFound/","disableDeveloperTools","[onclick*=\"window.open\"]","openWindow","Check","checkCookieClick","readyToVote","12000","!vidmoly","anchor.href","target|href","a[href^=\"//\"]","wpsite_clickable_data","insertBefore","offsetParent","meta.advertise","next","vidorev_jav_plugin_video_ads_object.vid_ads_m_video_ads","data.attributes.config.freewheel data.attributes.config.featureFlags.dPlayer","data.attributes.ssaiInfo.forecastTimeline data.attributes.ssaiInfo.vendorAttributes.nonLinearAds data.attributes.ssaiInfo.vendorAttributes.videoView data.attributes.ssaiInfo.vendorAttributes.breaks.[].ads.[].adMetadata data.attributes.ssaiInfo.vendorAttributes.breaks.[].ads.[].adParameters data.attributes.ssaiInfo.vendorAttributes.breaks.[].timeOffset","xpath(//*[name()=\"MPD\"][.//*[name()=\"BaseURL\" and contains(text(),'dash_clear_fmp4') and contains(text(),'/a/')]]/@mediaPresentationDuration | //*[name()=\"Period\"][./*[name()=\"BaseURL\" and contains(text(),'dash_clear_fmp4') and contains(text(),'/a/')]])","xpath(//*[name()=\"MPD\"][.//*[name()=\"BaseURL\" and contains(text(),\"emea-free\")]]/@mediaPresentationDuration | //*[name()=\"MPD\"][.//*[name()=\"BaseURL\" and contains(text(),\"emea-free\")]]//*[name()=\"Period\"]/@start | //*[name()=\"Period\"][./*[name()=\"BaseURL\" and contains(text(),\"emea-free\")]])","ssaiInfo","data.attributes.ssaiInfo","/videoPlaybackInfo","adsProvider.init","SDKLoaded","css_class.scroll","mnpwclone","0.3","7000","[href*=\"nihonjav\"]","/null|Error/","bannersRequest","/atob|overlay/","vads","doSecondPop","a[href][onclick^=\"getFullStory\"]","!newdmn","/parentNode\\.removeChild|textContent=atob/","popUp","devtoolschange","rccbase_styles","POPUNDER_ENABLED","plugins.preroll","DHAntiAdBlocker","/out.php","ishop_codes","#advVid","location.replace","showada","showax","adp","__tnt","compatibility","popundrCheck","rexxx.swp","constructor","p18","clickHandler","onbeforeunload","prebid","asc","json:{\"cmd\": [null], \"que\": [null], \"wrapperVersion\": \"6.19.0\", \"refreshQue\": {\"waitDelay\": 3000, \"que\": []}, \"isLoaded\": true, \"bidderSettings\": {}, \"libLoaded\": true, \"version\": \"v9.20.0\", \"installedModules\": [], \"adUnits\": [], \"aliasRegistry\": {}, \"medianetGlobals\": {}}","google_tag_manager","json:{ \"G-Z8CH48V654\": { \"_spx\": false, \"bootstrap\": 1704067200000, \"dataLayer\": { \"name\": \"dataLayer\" } }, \"SANDBOXED_JS_SEMAPHORE\": 0, \"dataLayer\": { \"gtmDom\": true, \"gtmLoad\": true, \"subscribers\": 1 }, \"sequence\": 1 }","ADBLOCKED","Object.prototype.adsEnabled","ai_run_scripts","clearInterval(i)","ospen","mypop","adblock_use","Object.prototype.adblockFound","download","1100","createCanvas","__spotSettings","/pop|_blank/","movie.advertising.ad_server playlist.movie.advertising.ad_server","unblocker","playerAdSettings.adLink","playerAdSettings.waitTime","computed","manager","window.location.href=link","moonicorn.network","/dyn\\.ads|loadAdsDelayed|\\bf\\(\\)/","xv.sda.pp.init","xv.conf.dyn.ads","xv.conf.dyn.excld","skmedix.com","skmedix.pl","MediaContainer.Metadata.[].Ad","doubleclick.com","opaque","_init","href|target|data-ipshover-target|data-ipshover|data-autolink|rel","a[href^=\"https://thumpertalk.com/link/click/\"][target=\"_blank\"]","/touchstart|mousedown|click/","latest","secs","event.simulate","isAdsLoaded","adblockerAlert","/^https?:\\/\\/redirector\\.googlevideo\\.com.*/","/.*m3u8/","cuepoints","cuepoints.[].start cuepoints.[].end cuepoints.[].start_float cuepoints.[].end_float","Period[id*=\"-roll-\"][id*=\"-ad-\"]","pubads.g.doubleclick.net/ondemand","/ads/banner","reachGoal","Adb","randStr","SPHMoverlay","ai","timer.remove","popupBlocker","afScript","Object.prototype.parseXML","Object.prototype.blackscreenDuration","Object.prototype.adPlayerId","/ads",":visible","mMcreateCookie","downloadButton","readystatechange","document.removeEventListener",".button[href^=\"javascript\"]","animation","status","adsblock","pub.network","timePassed","timeleft","input[id=\"button1\"][class=\"btn btn-primary\"][disabled]","t(a)",".fadeIn()","result","evolokParams.adblock","[src*=\"SPOT\"]","asap stay",".pageProps.__APOLLO_STATE__.*[?.__typename==\"AotSidebar\"]","/_next/data","pageProps.__TEMPLATE_QUERY_DATA__.aotFooterWidgets","props.pageProps.data.aotHomepageTopBar props.pageProps.data.aotHomepageTopBar props.pageProps.data.aotHeaderAdScripts props.pageProps.data.aotFooterWidgets","counter--","daadb","l-1","_htas","magnificPopup","skipOptions","method:HEAD url:doubleclick.net","xpath(//*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),\"https:\")]])","style.display","tvid.in/log","1150","0.5","testadtags ad","document.referrer","loadjscssfile","6","__NEXT_DATA__.props.pageProps.adsConfig","cookie","make_rand_div","new_config.timedown","catch","google_ad","response.timeline.elements.[-].advertiserId","url:/api/v2/tabs/for_you","timercounter","document.location","innerHeight","cainPopUp","#timer","!bowfile.com","cloudfront.net/?","href|target|data-onclick","a[id=\"dl\"][data-onclick^=\"window.open\"]","a.getAttribute(\"data-ad-client\")||\"\"","truex","truex.client","answers","!display","/nerveheels/","No","foreverJQ","/document.createElement|stackDepth:2/","SteadyWidgetSettings.adblockActive","temp","inhumanity_pop_var_name","url:googlesyndication","enforceAdStatus","load_ads","starPop","Element.prototype.matches","litespeed","__PoSettings","HTMLSelectElement","youtube","aTagChange","Object.prototype.ads","display","a[onclick^=\"setTimeout\"]","detectBlockAds","eb","/analytics|livestats/","/nextFunction|2000/","player","mahimeta","__htas","/adb/i","tdBlock",".t-out-span [href*=\"utm_source\"]","src",".t-out-span [src*=\".gif\"]","notifier","penciBlocksArray",".panel-body > .text-center > button","modal-window","isScrexed","fallbackAds","popurl","SF.adblock","() => n(t)","() => t()","startfrom","Math.imul","checkAdsStatus","sentry","wtg-ads","/ad-","void 0","/__ez|window.location.href/","D4zz","Object.prototype.ads.nopreroll_",").show()","/open.*_blank/","advanced_ads_ready","loadAdBlocker","HP_Scout.adBlocked","SD_IS_BLOCKING","isBlocking","adFreePopup","Object.prototype.isPremium","__BACKPLANE_API__.renderOptions.showAdBlock",".quiver-cam-player--ad-not-running.quiver-cam-player--free video","debug","Object.prototype.isNoAds","tv3Cmp.ConsentGiven","distance","site-access","chAdblock","/,ad\\n.+?(?=#UPLYNK-SEGMENT)/gm","/uplynk\\.com\\/.*?\\.m3u8/","remaining","/ads|doubleclick/","/Ads|adbl|offsetHeight/",".innerHTML",".ob-dynamic-rec-link","setupSkin","/app.js","dqst.pl","PvVideoSlider","_chjeuHenj","[].data.searchResults.listings.[-].targetingSegments","noConflict","preroll_helper.advs","/show|innerHTML/","create_ad","contador","Object.prototype.enableInterstitial","addAds","/show|document\\.createElement/","loadXMLDoc","register","MobileInGameGames","__osw","uniconsent.com","/coinzillatag|czilladx/","divWidth","Script_Manager","Script_Manager_Time","bullads","Msg","!download","/click|mousedown/","adjsData","AdService.info.abd","UABP","adBlockDetectionResult","popped","/xlirdr|hotplay\\-games|hyenadata/","document.body.insertAdjacentHTML","exo","tic","download_loading","detector_launch","pu_url","Click","afStorage","puShown1","onAdblockerDetected","htmlAds","second","lycos_ad","150","passthetest","checkBlock","/thaudray\\.com|putchumt\\.com/","popName","vlitag","asgPopScript","/(?=^(?!.*(jquery|turnstile|challenge-platform)))/","Object.prototype.loadCosplay","Object.prototype.loadImages","FMPoopS","/window\\['(?:\\\\x[0-9a-f]{2}){2}/","urls.length","importantFunc","console.warn","sam","current()","confirm","pandaAdviewValidate","showAdBlock","aaaaa-modal","/(?=^(?!.*(http)))/","()=>","$onet","adsRedirectPopups","canGetAds","method:/head/i","Storage.prototype.setItem","bannerDismissed","length:11000","goToURL","ad_blocker_active","init_welcome_ad","setinteracted",".MediaStep","data.xdt_injected_story_units.ad_media_items","dataLayer","document.body.contains","nothingCanStopMeShowThisMessage","window.focus",".adShowPreload=false","/getPreloaderInfo",".adShowAfterGame=false",".freewheel.prerolls=false","/player",".freewheel.midrolls=false","imasdk","TextEncoder.prototype.encode","fakeElement","adEnable","adtech-brightline adtech-google-pal adtech-iab-om","/playbackInfo","fallback.ssaiInfo manifest.url","fallback.ssaiInfo","xpath(//*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"]/@start | //*[name()=\"Period\"][not(.//*[name()=\"SegmentTimeline\"])][not(.//*[name()=\"ContentProtection\"])] | //*[name()=\"Period\"][./*[name()=\"BaseURL\"]][not(.//*[name()=\"ContentProtection\"])][not(.//*[name()=\"AdaptationSet\"][@contentType=\"text\"])])","/dash.mpd","xpath(//*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"]/@start | //*[name()=\"Period\"][not(.//*[name()=\"SegmentTimeline\"])][not(.//*[name()=\"ContentProtection\"])] | //*[name()=\"Period\"][./*[name()=\"BaseURL\"]][not(.//*[name()=\"ContentProtection\"])])","/-vod-.+\\.mpd/","htmlSectionsEncoded","event.dispatch","adx","popupurls","displayAds","cls_report?","arrvast","-0x1","childNodes","wbar","[href=\"/bestporn.html\"]","_adshrink.skiptime","gclid","event","!yt1d.com","AbleToRunAds","PreRollAd.timeCounter","result.ads","tpc.googlesyndication.com","id","#div-gpt-ad-footer","#div-gpt-ad-pagebottom","#div-gpt-ad-relatedbottom-1","#div-gpt-ad-sidebottom","goog","document.body","abpblocked","p$00a","openAdsModal","paAddUnit","gloacmug.net","items.[-].potentialActions.0.object.impressionToken items.[-].hasPart.0.potentialActions.0.object.impressionToken","context.adsIncluded","refresh","adt","Array.prototype.indexOf","interactionCount","/cloudfront|thaudray\\.com/","test_adblock","googletag.cmd.push","/googletag\\.pubads|\\/PreBid\\.js/","vastEnabled","/adskeeper|cloudflare/","detectadsbocker","c325","two_worker_data_js.js","adobeModalTestABenabled","FEATURE_DISABLE_ADOBE_POPUP_BY_COUNTRY","questpassGuard","isAdBlockerEnabled","shortConfig","akadb","eazy_ad_unblocker","json:\"\"","unlock","_popAdInitialized","adswizz.com","document.onkeypress","adsSrc","sssp","emptyObj","[style*=\"background-image: url\"]","[href*=\"click?\"]","/freychang|passback|popunder|tag|banquetunarmedgrater/","google-analytics","myTestAd","/<VAST version.+VAST>/","<VAST version=\\\"4.0\\\"></VAST>","deezer.getAudiobreak","Ads","smartLoaded","..ads_audio=false","ShowAdBLockerNotice","ad_listener","!shrdsk","notify","AdB","push-allow-modal",".hide","(!0)","Delay","ima","Cookiebot","\"adsBlocked\"","stream.insertion.adSession stream.insertion.points stream.insertion stream.sources.*.insertion pods.0.ads","ads.metadata ads.document ads.dxc ads.live ads.vod","site-access-popup","*.tanya_video_ads","deblocker","data?","script.src","/#EXT-X-DISCONTINUITY.{1,100}#EXT-X-DISCONTINUITY/gm","mixed.m3u8","feature_flags.interstitial_ads_flag","feature_flags.interstitials_every_four_slides","?","downloadToken","chp_adblock_browser","waldoSlotIds","Uint8Array","redirectpage","13500","adblockstatus","adScriptLoaded","/adoto|googlesyndication/","props.sponsoredAlternative","ad-delivery","document.documentElement.lang","adSettings","banner_is_blocked","VAST","Object.prototype.rekids","Object.prototype.gafSlot","Object.prototype.advViewability","WP.inline","/getComputedStyle[\\s\\S]*?style\\.display=\"none\"[\\s\\S]*?styleBlocked[\\s\\S]*?detected/","__headpayload","WP","r https","WP.gaf.loadBunch","Object.prototype.loadBunch","Object.prototype.bodyCode","consoleLoaded?clearInterval","Object.keys","[?.context.bidRequestId].*","RegExp.prototype.test","json:\"wirtualnemedia\"","/^dobreprogramy$/","decodeURL","updateProgress","/salesPopup|mira-snackbar/","Object.prototype.adBlocked","DOMAssistant","rotator","adblock popup vast","detectImgLoad","200","killAdKiller","current-=1",".access=true","/no_ads/config","/zefoy\\.com\\S+:3:1/","/getComputedStyle|bait/","AController_3","json:\"div\"","ins",".clientHeight","googleAd","/showModal|chooseAction|doAction|callbackAdsBlocked/","_shouldProcessLink","cpmecs","/adlink/i","[onclick]","noreferrer","[onload^=\"window.open\"]","dontask","aoAdBlockDetected","button[onclick^=\"window.open\"]","function(e)","touchstart","Brid.A9.prototype.backfillAdUnits","adlinkfly_url","siteAccessFlag","/adblocker|alert/","redURL","/children\\('ins'\\)|Adblock|adsbygoogle/","dct","slideShow.displayInterstitial","openPopup","plugins","ai_wait_for_jquery","pbjs","tOS2","ips","Error","/stackDepth:1\\s/","tryShowVideoAdAsync","chkADB","onDetected","detectAdblocker","document.ready","a[href*=\"torrentico.top/sim/go.php\"]","success.page.spaces.player.widget_wrappers.[].widget.data.intervention_data",".props.pageProps.page.blocks.*[?..resource^=\"nc-ad\"]","{\"value\": \"Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Mobile/15E148 Safari/604.1\"}","navigator.standalone","navigator.platform","{\"value\": \"iPhone\"}","searchCount","empire.pop","empire.direct","empire.directHideAds","pagead2.googlesyndication.com","empire.mediaData.advisorMovie","empire.mediaData.advisorSerie","fuckadb","[type=\"submit\"]","setTimer","auto_safelink","!abyss.to","daadb_get_data_fetch","penci_adlbock.ad_blocker_detector","siteAccessPopup","/adsbygoogle|adblock|innerHTML|setTimeout/","/innerHTML|_0x/","Object.prototype.adblockDetector","biteDisplay","blext","/[a-z]\\(!0\\)/","800","vidorev_jav_plugin_video_ads_object","vidorev_jav_plugin_video_ads_object_post","dai_iframe","popactive","/detectAdBlocker|window.open/","S_Popup","eazy_ad_unblocker_dialog_opener","rabLimit","-1","popUnder","/GoToURL|delay/","nudgeAdBlock","/googlesyndication|ads/","/Content/_AdBlock/AdBlockDetected.html","adBlckActive","AB.html","feedBack.showAffilaePromo","ShowAdvertising","a img:not([src=\"images/main_logo_inverted.png\"])","a[href][target=\"_blank\"],[src^=\"//ad.a-ads.com/\"]","avails","amazonaws.com","ima3_dai","topaz.","FAVE.settings.ads.ssai.prod.clips.enabled","FAVE.settings.ads.ssai.prod.liveAuth.enabled","FAVE.settings.ads.ssai.prod.liveUnauth.enabled","ssaiInfo fallback.ssaiInfo","xpath(//*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"]/@start | //*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),\".prd.media.\")]])","/sandbox/i","analytics.initialized","autoptimize","UserCustomPop","method:GET","data.reg","time-events","/#EXTINF:[^\\n]+\\nhttps:\\/\\/redirector\\.googlevideo\\.com[^\\n]+/gms","/\\/ondemand\\/.+\\.m3u8/","/redirector\\.googlevideo\\.com\\/videoplayback[\\s\\S]*?dclk_video_ads/",".m3u8","phxSiteConfig.gallery.ads.interstitialFrequency","loadpagecheck","popupAt","modal_blocker","art3m1sItemNames.affiliate-wrapper","\"\"","isOpened","playerResponse.adPlacements playerResponse.playerAds adPlacements playerAds","GeneratorAds","isAdBlockerActive","pop.doEvent","'shift'","bFired","scrollIncrement","di.app.WebplayerApp.Ads.Adblocks.app.AdBlockDetectApp.startWithParent","a#downloadbtn[onclick^=\"window.open\"]","alink","/ads|googletagmanager/","sharedController.adblockDetector",".redirect","sliding","a[onclick]","infoey","settings.adBlockDetectionEnabled","displayInterstitialAdConfig","response.ads","/api","checkAdBlockeraz","blockingAds","setC","/data?|hideLayer/","popup","/atob|innerHTML/","/adScriptPath|MMDConfig/","xpath(//*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"]/@start | //*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),'adease')]])","[media^=\"A_D/\"]","adease adeaseBlob vmap","adease","aab","ips.controller.register","plugins.adService","QiyiPlayerProphetData.a.data","wait","/adsbygoogle|doubleclick/","adBreaks.[].startingOffset adBreaks.[].adBreakDuration adBreaks.[].ads adBreaks.[].startTime adBreak adBreakLocations","/session.json","xpath(//*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),\"_ad\") and contains(text(),\"creative\")]] | //*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"]/@start)","/\\/episode\\/.+?\\.mpd\\?/","session.showAds","toggleAdBlockInfo","cachebuster","config","OpenInNewTab_Over","/native|\\{n\\(\\)/","[style^=\"background\"]","[target^=\"_\"]","bodyElement.removeChild","aipAPItag.prerollSkipped","aipAPItag.setPreRollStatus","\"ads_disabled\":false","\"ads_disabled\":true","payments","reklam_1_saniye","reklam_1_gecsaniye","reklamsayisi","reklam_1","psresimler","data","runad","criteo","HTMLImageElement.prototype.onerror","++","\"flashtalking\"","triggered","data.home.home_timeline_urt.instructions.[].entries.[-].content.itemContent.promotedMetadata","url:/Home","data.search_by_raw_query.search_timeline.timeline.instructions.[].entries.[-].content.itemContent.promotedMetadata","url:/SearchTimeline","data.threaded_conversation_with_injections_v2.instructions.[].entries.[-].content.items.[].item.itemContent.promotedMetadata","url:/TweetDetail","data.user.result.timeline_v2.timeline.instructions.[].entries.[-].content.itemContent.promotedMetadata","url:/UserTweets","data.immersiveMedia.timeline.instructions.[].entries.[-].content.itemContent.promotedMetadata","url:/ImmersiveMedia","data.*.home_timeline_urt.instructions.[].entries.[-].content.itemContent.promotedMetadata","/Home","/TweetDetail","/Search","powerAPITag","rodo.checkIsDidomiConsent","newAdblockBoardDisplayed","protection","xtime","smartpop","EzoIvent","/doubleclick|googlesyndication|vlitag/","overlays","googleAdUrl","/googlesyndication|nitropay/","uBlockActive","/api/v1/events","Scribd.Blob.AdBlockerModal","AddAdsV2I.addBlock","xpath(//*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),'/ad/')]])","/Detect|adblock|style\\.display|\\.call\\(null\\)/","/google_ad_client/","total","popCookie","/0x|sandCheck/","hasAdBlocker","ShouldShow","offset","startDownload","contrformpub","data.device.adsParams data.device.adSponsorshipTemplate","url:/appconfig","innerWidth",".main-wrap","window.ts","initials",".*[?.advertiser]","$./^(bannerUnderComments|bannerBottom)$/","$.xplayerPluginSettings./^(ads|banner|bannerBottom)$/","/googlesyndication|googima\\.js|imasdk/","__brn_private_mode","download_click","Object.prototype.skipPreroll","/adskeeper|bidgear|googlesyndication|mgid/","fwmrm.net","/\\/ad\\/g\\/1/","adverts.breaks","result.responses.[].response.result.cards.[-].data.offers","ADB","downloadTimer","/ads|google/","/googlesyndication|googletagservices/","DisableDevtool","eClicked","number","sync","PlayerLogic.prototype.detectADB","ads-twitter.com","all","havenclick","VAST > Ad","/tserver","Object.prototype.prerollAds","secure.adnxs.com/ptv","<VAST version=\"4.0\"></VAST>","notifyMe","alertmsg","/streams","adsClasses","gsecs","adtagparameter","dvsize","52","removeDLElements","/\\.append|\\.innerHTML|undefined|\\.css|blocker|flex|\\$\\('|obfuscatedMsg/","warn","adc","majorse","completed","testerli","showTrkURL","/popunder/i","readyWait","document.body.style.backgroundPosition","invoke","ssai_manifest ad_manifest playback_info.ad_info qvt.playback_info.ad_info","Object.prototype.setNeedShowAdblockWarning","load_banner","initializeChecks","HTMLDocument","video-popup","splashPage","adList","adsense-container","detect-modal","Node.prototype.removeChild","/^\\[object HTMLImageElement\\]$/","/emojis8\\.js:/","/attachonce == false/","ifmax","adRequest","nads","nitroAds.abp","adinplay.com","onloadUI","/^data:text\\/javascript/","randomNumber","current.children","tmDetectAdBlocker","probeScript","PageLoader.DetectAb","!koyso.","adStatus","popUrl","one_time","PlaybackDetails.[].DaiVod","consentGiven","ad-block","data.searchClassifiedFeed.searchResultView.0.searchResultItemsV2.edges.[-].node.item.content.creative.clickThroughEvent.adsTrackingMetadata.metadata.adRequestId","data.me.personalizedFeed.feedItems.[-].promo.creative.clickThroughUrl.adsTrackingMetadata.metadata.adRequestId","data.me.rhrFeed.feedItems.[-].promo.creative.clickThroughUrl.adsTrackingMetadata.metadata.sponsor","mdpDeblocker","doubleclick.net","BN_CAMPAIGNS","media_place_list","...","/\\{[a-z]\\(!0\\)\\}/","canRedirect","/\\{[a-z]\\(e\\)\\}/","[].data.displayAdsV3.data.[-].__typename","[].data.TopAdsProducts.data.[-].__typename","[].data.topads.data.[-].__typename","/\\{\"id\":\\d{9,11}(?:(?!\"ads\":\\{\"id\":\"\").)+?\"ads\":\\{\"id\":\"\\d+\".+?\"__typename\":\"ProductCarouselV2\"\\},?/g","/graphql/InspirationCarousel","/\\{\"category_id\"(?:(?!\"ads\":\\{\"id\":\"\").)+?\"ads\":\\{\"id\":\"\\d+\".+?\"__typename\":\"ProductCarouselV2\"\\},?/g","/graphql/InspirationalCarousel","/\\{\"id\":\\d{9,11}(?:(?!\"isTopads\":false).)+?\"isTopads\":true.+?\"__typename\":\"recommendationItem\"\\},/g","/\\/graphql\\/productRecommendation/i","/,\\{\"id\":\\d{9,11}(?:(?!\"isTopads\":false).)+?\"isTopads\":true(?:(?!\"__typename\":\"recommendationItem\").)+?\"__typename\":\"recommendationItem\"\\}(?=\\])/","/\\{\"(?:productS|s)lashedPrice\"(?:(?!\"isTopads\":false).)+?\"isTopads\":true.+?\"__typename\":\"recommendationItem\"\\},?/g","/graphql/RecomWidget","/\\{\"appUrl\"(?:(?!\"isTopads\":false).)+?\"isTopads\":true.+?\"__typename\":\"recommendationItem\"\\},?/g","/graphql/ProductRecommendationQuery","adDetails","/secure?","data.search.products.[-].sponsored_ad.ad_source","url:/plp_search_v2?","data_source_modules.*.module_data.search_response.products.[-].sponsored_ad.ad_source","/pages/slp","GEMG.GPT.Interstitial","amiblock","String.prototype.concat","adBlockerDismissed","adBlockerDismissed_","karte3","18","callbackAdsBlocked","sandDetect",".ad-zone","showcfkModal","amodule.data","emptyArr","inner-ad","_ET","jssdks.mparticle.com","session.sessionAds session.sessionAdsRequired","/session","/#EXTINF:[^\\n]+\\n[^\\n]+?\\/preroll\\/[^\\n]+/gms","getComputedStyle(el)","/(?=^(?!.*(orchestrate|cloudflare)))/","Object.prototype.ADBLOCK_DETECTION",".features.*[?.slug==\"adblock-detection\"].enabled=false","/ad/","/count|verify|isCompleted/","postroll","itemList.[-].ad_info.ad_id","url:api/recommend/item_list/","/adinplay|googlesyndication/","!hidan.sh","ask","interceptClickEvent","isAdBlockDetected","pData.adblockOverlayEnabled","ad_block_detector","attached","div[class=\"share-embed-container\"]","/^\\w{11}[1-9]\\d+\\.ts/","cabdSettings","/outbrain|adligature|quantserve|adligature|srvtrck/","adsConfiguration","/vod",".streams.*.adUnits=[]","/manifest/video","/#EXTINF[^\\n]+\\n[^\\n]+?segment[^\\n]+/gms","layout.sections.mainContentCollection.components.[].data.productTiles.[-].sponsoredCreative.adGroupId","/search","fp-screen","puURL","!vidhidepre.com","[onclick*=\"_blank\"]","[onclick=\"goToURL();\"]","a[href][onclick^=\"window.open\"]","leaderboardAd","#leaderboardAd","placements.processingFile","dtGonza.playeradstime","\"-1\"","EV.Dab","ablk","/ethicalads\\.io|nitropay\\.com/","HTMLImageElement.prototype.onload","img","Image.prototype.complete","2d","Element.prototype.getBoundingClientRect",".length","HTMLImageElement.prototype.naturalWidth","240","#artifactFileContent","shutterstock.com","Object.prototype.adUrl","sorts.[].recommendationList.[-].contentMetadata.EncryptedAdTrackingData","/ads|chp_?ad/","ads.[-].ad_id","wp-ad","/clarity|googlesyndication/","playerEnhancedConfig.run","/aff|jump/","!/mlbbox\\.me|_self/","aclib.runPop","ADS.isBannersEnabled","ADS.STATUS_ERROR","json:\"COMPLETE\"","button[onclick*=\"open\"]","getComputedStyle(testAd)","openPopupForChapter","Object.prototype.popupOpened","src_pop","gifs.[-].cta.link","boosted_gifs","adsbygoogle_ama_fc_has_run","doThePop","thanksgivingdelights","yes.onclick","!vidsrc.","popundersPerIP","createInvisibleTrigger","jwDefaults.advertising","elimina_profilazione","elimina_pubblicita","snigelweb.com","abd","pum_popups","checkerimg","uzivo","openDirectLinkAd","!nikaplayer.com",".adsbygoogle:not(.adsbygoogle-noablate)","json:\"img\"","playlist.movie.advertising.ad_server","PopUnder","data.[].affiliate_url","cdnpk.net/v2/images/search?","data.[-].inner.ctaCopy","?page=","/gampad/ads?",".adv-",".length === 0",".length === 31","window.matchMedia('(display-mode: standalone)').matches","Object.prototype.DetectByGoogleAd","a[target=\"_blank\"][style]","/adsActive|POPUNDER/i","/Executed|modal/","[breakId*=\"Roll\"]","/content.vmap","/#EXT-X-KEY:METHOD=NONE\\n#EXT(?:INF:[^\\n]+|-X-DISCONTINUITY)\\n.+?(?=#EXT-X-KEY)/gms","/media.m3u8","window.navigator.brave","flashvars.mlogo","showTav","document['\\x","showADBOverlay","springserve.com","document.documentElement.clientWidth","outbrain.com","s4.cdnpc.net/front/css/style.min.css","slider--features","s4.cdnpc.net/vite-bundle/main.css","data-v-d23a26c8","cdn.taboola.com/libtrc/san1go-network/loader.js","feOffset","hasAdblock","taboola","adbEnableForPage","/adblock|isblock/i","/\\b[a-z] inlineScript:/","result.adverts","data.pinotPausedPlaybackPage","fundingchoicesmessages","isAdblock","button[id][onclick*=\".html\"]","dclk_video_ads","ads breaks cuepoints times","streamProviders.[].adPlaylist streamProviders.[].ads","playback.","odabd","pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?ord=","b.google_reactive_tag_first","sbs.demdex.net/dest5.html?d_nsid=0&ord=","Demdex.canSetThirdPartyCookies","securepubads.g.doubleclick.net/pagead/ima_ppub_config?ippd=https%3A%2F%2Fwww.sbs.com.au%2Fondemand%2F&ord=","[\"4117\"]","configs.*.properties.componentConfigs.slideshowConfigs.*.interstitialNativeAds","url:/config","list.[].link.kicker","/content/v1/cms/api/amp/Document","properties.tiles.[-].isAd","/mestripewc/default/config","openPop","circle_animation","CountBack","990","displayAdBlockedVideo","/undefined|displayAdBlockedVideo/","cns.library","json:\"#app-root\"","google_ads_iframe","data-id|data-p","[data-id],[data-p]","BJSShowUnder","BJSShowUnder.bindTo","BJSShowUnder.add","Object.prototype._parseVAST","Object.prototype.createAdBlocker","Object.prototype.isAdPeriod","breaks custom_breaks_data pause_ads video_metadata.end_credits_time","pause_ads","/playlist","breaks","breaks custom_breaks_data pause_ads","xpath(//*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),\"/ads-\")]] | //*[name()=\"Period\"][starts-with(@id,\"ad\")] | //*[name()=\"Period\"][starts-with(@id,\"Ad\")] | //*[name()=\"Period\"]/@start)","MPD Period[id^=\"Ad\"i]","consent:loaded","props.ads props.sideAd props.infoAd","/inter","ABLK","_n_app.popunder","_n_app.options.ads.show_popunders","N_BetterJsPop.object","jwplayer.vast","Fingerprent2","grecaptcha.ready","test.remove","isAdb","/click|mouse|touch/","puOverlay","opopnso","c0ZZ","cuepointPlaylist vodPlaybackUrls.result.playbackUrls.cuepoints vodPlaylistedPlaybackUrls.result.playbackUrls.pauseBehavior vodPlaylistedPlaybackUrls.result.playbackUrls.pauseAdsResolution vodPlaylistedPlaybackUrls.result.playbackUrls.intraTitlePlaylist.[-].shouldShowOnScrubBar ads","xpath(//*[name()=\"Period\"][.//*[@value=\"Ad\"]] | /*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"]/@start)","[value=\"Ad\"]","xpath(//*[name()=\"Period\"][.//*[@value=\"Draper\"]] | /*[name()=\"MPD\"]/@mediaPresentationDuration | //*[name()=\"Period\"]/@start)","[value=\"Draper\"]","xpath(//*[name()=\"Period\"][.//*[name()=\"BaseURL\" and contains(text(),\"/interstitial/\")]] | /*[name()=\"MPD\"][.//*[name()=\"BaseURL\" and contains(text(),\"/interstitial/\")]]/@mediaPresentationDuration | /*[name()=\"MPD\"][.//*[name()=\"BaseURL\" and contains(text(),\"/interstitial/\")]]/*[name()=\"Period\"]/@start)","ue_adb_chk","moa_id","ad.doubleclick.net bid.g.doubleclick.net ggpht.com google.co.uk google.com googleads.g.doubleclick.net googleads4.g.doubleclick.net googleadservices.com googlesyndication.com googleusercontent.com gstatic.com gvt1.com prod.google.com pubads.g.doubleclick.net s0.2mdn.net static.doubleclick.net surveys.g.doubleclick.net youtube.com ytimg.com","lifeOnwer","__videoPlayerData.popunder","jsc.mgid.com","movie.advertising.ad_server","movie.advertising",".mandatoryAdvertising=false","/player/configuration","vast_urls","cloudflareinsights","show_adverts","runCheck","adsSlotRenderEndSeen","DOMTokenList.prototype.add","\"-\"","removedNodes.forEach","__NEXT_DATA__.props.pageProps.broadcastData.remainingWatchDuration","json:9999999999","/\"remainingWatchDuration\":\\d+/","\"remainingWatchDuration\":9999999999","/stream","/\"midTierRemainingAdWatchCount\":\\d+,\"showAds\":(false|true)/","\"midTierRemainingAdWatchCount\":0,\"showAds\":false","a[href][onclick^=\"openit\"]","cdgPops","json:\"1\"","pubfuture","/doubleclick|google-analytics/","flashvars.mlogo_link","flashvars.logo_text","'script'","/ip-acl-all.php","URLlist","adBlockNotice","aaw","aaw.processAdsOnPage","CAD.pageblockerWarning","underpop","adBlockerModal","10000-15000","/adex|loadAds|adCollapsedCount|ad-?block/i","location.reload","/function\\([a-z]\\){[a-z]\\([a-z]\\)}/","OneTrust","FOXIZ_MAIN_SCRIPT.siteAccessDetector","120000","openAdBlockPopup","drama-online","zoneid","\"data-cfasync\"","Object.init","advanced_ads_check_adblocker","div[class=\"nav tabTop\"] + div > div:first-child > div:first-child > a:has(> img[src*=\"/\"][src*=\"_\"][alt]), #head + div[id] > div:last-child > div > a:has(> img[src*=\"/\"][src*=\"_\"][alt])","/(?=^(?!.*(_next)))/","[].props.slides.[-].adIndex","#ad_blocker_detector","Array.prototype.includes","adblockTrigger","20","insertAd","!/^\\/|_self|alexsports|nativesurge/","method:HEAD mode:no-cors","attestHasAdBlockerActivated","extInstalled","blockThisUrl","SaveFiles.add","detectSandbox","bait.remove","rot_url","pop_type","/rekaa","pop_tag","/HTMLDocument|blob/","=","/wp-content\\/uploads\\/[a-z]+\\/[a-z]+\\.js/","google-ca-pub-4459622307906677","wbDeadHinweis","()=>{var c=Kb","__venatusLoaderInit","fired","popupInterval","/go/out","adbon","*.aurl","/cs?id=","repl:/\\.mp4$/.mp3/",".mp4","-banner","PopURL","LCI.adBlockDetectorEnabled","!y2meta","ConsoleBan","disableDevtool","ondevtoolopen","onkeydown","window.history.back","close","lastPopupTime","button#download","mode:\"no-cors\"","!magnetdl.","googlesyndication.com","repl:/blank/self/","stoCazzo","fetchAdsScript","_insertDirectAdLink","__lxCfg.global_links",".offsetHeight === 0","/doubleclick|atob|return new Promise|aHR0c|String\\.fromCharCode|window\\[|headers|offsetHeight\\?/","Visibility","importFAB","uas","ast","json:1","a[href][target=\"_blank\"]","HTMLHtmlElement.prototype.hasAttribute","json:\"lang\"","data-adfree","adLoaded","custom_ads","/settings","url:ad/banner.gif","window.__CONFIGURATION__.adInsertion.enabled","window.__CONFIGURATION__.features.enableAdBlockerDetection","_carbonads","_bsa","redirectOnClick","widgets.outbrain.com","div","Werbeblocker","/googletagmanager|ip-api/","&&",".ads={\"movie\":false,\"series\":false,\"episode\":false,\"comments\":false,\"preroll\":false}",".preroll.ad",".preroll.countdownSec=0","()=>j(e=>e-1)","timeleftlink","handlePopup","bannerad sidebar ti_sidebar","moneyDetect","play","EFFECTIVE_APPS_GCB_BLOCKED_MESSAGE","sub","checkForAdBlocker","/createElement|addEventListener|clientHeight/","uberad_mode",".php","!notunmovie","handleRedirect","testAd","imasdk.googleapis.com","/topaz/api","data.availableProductCount","results.[-].advertisement","/partners/home","__aab_init","show_videoad_limited","__NATIVEADS_CANARY__","[breakId]","_VMAP_","DMP_ENABLE_ADS","ad_slot_recs","/doc-page/recommenders",".smartAdsForAccessNoAds=true","/doc-page/afa","Object.prototype.adOnAdBlockPreventPlayback","pre_roll_url","post_roll_url",".result.PlayAds=false","/api/get-urls","/adsbygoogle|dispatchEvent/","OfferwallSessionTracker","player.preroll",".redirected","promos","TNCMS.DMP",".rules.*[?.name==\"Ad Blocker\"]","/access/rules","appState.features.enableAdBlockerDetection","/pop?","=>",".metadata.hideAds=true","a2d.tv/play/","link.click","document.body.style.overflow","fallback","!addons.mozilla.org","/await|clientHeight/","Function","Yii2App.playbackTimeout","..adTimeout=0","/api/v",".ad-slot","!/\\/download|\\/play|cdn\\.videy\\.co/","!_self","#fab","www/delivery","/\\/js/","/\\/4\\//","prads","/googlesyndication|doubleclick|adsterra/",".adsbygoogle","/googlesyndication\\.com|offsetHeight/","String.prototype.split","null,http","..searchResults.*[?.isAd==true]","..mainContentComponentsListProps.*[?.isAd==true]","/search/snippet?","googletag.enums","json:{\"OutOfPageFormat\":{\"REWARDED\":true}}","/Werbeblocker|refresh\\\\/","cwAdblockDisabled","cmgpbjs","displayAdblockOverlay","start_full_screen_without_ad","drupalSettings.coolmath.hide_preroll_ads",".submit","pbjs.libLoaded",".features.pv=false","/playerConfig","flashvars.adv_pre_url","()&&","Object.prototype.adBlockerPop","BACK","RLCONF.wgAdShieldActive","wgAffiliateEnabled","!/^https:\\/\\/sendvid\\.com\\/[0-9a-z]+$/","vglnk","adNotificationDetected","String.prototype.startsWith","/ad-free-subscription",".props.pageProps.state.authStore.isAdsFree=true","VIDEO_SHOW",".interUrl","adsbytrafficjunkycontext","abp1","clkUnder","adsArr","data.getFinalClickoutUrl data.sendSraBid","data.getAd","onClick",".enabled=false","/go-settings","..data.expectingAds=false","/profile","[href^=\"https://whulsaux.com\"]","adRendered","steamBanner clickAds clickAdsUa clickAdsRu pushNotification","!storiesig","openUp",".result.timeline.*[?.type==\"ad\"]","/livestitch","protectsubrev.com","dispatchEvent(window.catchdo)","En(e-1)","!adShown","3200-","imageProbe","Promise.all","AdProvider","AdProvider.push","ads_","adClickThrough","..showAds=false","ad_blocker_detector","._$",".result.items.*[?.content*=\"'+'\"]","/comments","img[onerror]","localStorage[","KAA.state.revspot","KAA.state.popads","/popMagic|shield/","enforceVideoShield","startOrchestrator","/initPops|popLite|popunder/","__US_CONFIG__.ads.adblock_measure_enabled","__US_CONFIG__.ads.adblock_wall_enabled","__US_CONFIG__.ads.urls","[?.type==\"ads\"].visibility.status=\"hidden\"","..suppress_ads=true","messages.*.ads messages.*.renderedAdsHtml","TextDecoder.prototype.decode","/<template data-assistant-ads-html=\"\"><aside aria-label.+?<\\/aside><\\/template>/","/^\\{\"version\":1,\"type\":\"shared\",\"html\":\"<template[ \"<>=\\\\a-z-]+?assistant-ads.+?\\[\\{\\\\\"adDataToken\\\\\":\\\\\"eyJ[0-9A-Za-z]+$/","/^[0-9A-Za-z]+==\\\\\",\\\\\"body\\\\\".+?hideThisAd.+?<\\/template><\\/span><\\/template>\"\\}\\n/","\"type\":\"ads\",\"visibility\":{\"status\":\"allowed\"","\"type\":\"ads\",\"visibility\":{\"status\":\"hidden\"","Date.now","shouldRun","ad-ipd","smartclip","window.getComputedStyle","maddenwiped","/redirect.php?","*.*","/api/banners","checkBanners","__SSR_CONFIG__.monkey","__revCatchInitialized","json:\"none\"","Document.prototype.getElementById","/^[a-zA-Z]{15}$/","data.initPlaybackSession.adScenarios data.initPlaybackSession.adExperience.adExperienceTypes",".data.initPlaybackSession.adExperience.adsEnabled=false","ConFig.config.ads","json:{\"pause\":{\"state\":{}}}","Object.prototype.adblockPlugin","initializeNtvxSheet","fireAd","juicy_tags","!youtu","injectAd",".isAdFree=true","resumeGame","/admaven|adspyglass/","__tcfapi","ezRewardedAds.requestAndShow","timeout","__ahaEzoicLoaderError","__ahaEzoicInjectedAt",".value--","/eeea5e31|new\\s+Function/","timeLeft--","source.ads",".props.pageProps.globalData.publisherFeatureFlags.enableAdBlockDetection=false",".props.pageProps.globalData.publisherFeatureFlags.enableHardAdBlockDetection=false",".adsEnabled=false","/access","adsterraSmartLink adsterraSmartLink2","/^[a-zA-Z]{12}$/","/popup/i","length:1000-1010","/_0x|window\\.open/","Advert",".flags.rewardedAdsEnabled=false","/dashboard",".flags.noAds=true",".serverSource=\"freee\"","/context","popup-dialog-id","utilAds","/ADBLOCK|ADSENSE/","sponsor ad_provider","api.openlua.cloud","script-error","Element.prototype.remove","probe","HTMLElement.prototype.remove","/adsbygoogle|google-analytics|ads-twitter|doubleclick/","war:googlesyndication_adsbygoogle.js","=void 0","/\\{[a-z]+\\(\\)\\}/",".value||",".value&&","gsmAccessGate","bf-ad.net","protect","poseidonAdBootstrap.freestarReady","cue_points","/playback","..ads_enabled=\"0\"","data.promotions","__kbAdBait","OzB.adb","/offsetHeight|getComputedStyle/","Object.prototype.special","foxizParams.adDetectorMethod","/^\\/contact-us\\/$/","()=>e()","sponsored_ads","tag.min.js","..playGateQueue","playerHeadScriptSnippets","/api/config","shaman",".stories.*[?.storyType==\"ad\"]","cykloStories","innerHTML.length:0","isBlocked","/adblock|Error|getComputedStyle/","/click|pointerup/","handleUserAction",".bannerConfig..advertise.*","/\"features\":\\[/","\"features\":[\"ads-shutdown-nativeAds\",\"ads-shutdown-displayAds\",","/\\/owa\\/startupdata\\.ashx/","client=ca-pub-",".pub-slot-wrapper","top","0px","$..durationInSeconds=0","-ssai-vod-","Period:has(> EventStream[schemeIdUri=\"urn:sva:advertising-wg:ad-id-signaling\"])","/dash",".showModal","triggerPopunder","/getComputedStyle|offsetHeight/","ads-prebid",".data.*[?.hasAd==true]","/card/fill","just-detect-adblock","thistextshouldbethere","enforce","highperformanceformat","/^function\\([a-z]\\)\\{[a-z]\\([a-z]\\)\\}$|!1/","/bait|AdBlock/i","adb_failed","VVADS","FVPOA",".vast=0",".prerolls=0","data.advanced_settings","adblock_probe","dataset.namikoVisitProbe='ready'","/timed out|\\?\\?=/","*.props.videoPlayerAds *.props.postButtonAds","popupAdModal","checkJuicyPopBlocked","/offsetHeight|error\"/","/googlesyndication|doubleclick|favicon.ico/","__kgrun","Promise.prototype.then","toolxoxAdblock","data.ads_onload ads_onload","stream.ads data.ads_onload ads_onload","div[id^=\"maimunka-ad-\"]","40","data.ads_load","/api/stream","json:\"ln-en\"","pagehead","ResizeObserver","checkBait","!comix.","/try{[a-z]\\(\\)}catch\\([a-z]\\){}/","repl:/\"preRollAds\":/\"noPreRollAds\":/","preRollAds","join:;;length:8000-10000;;google","ssl.pstatic.net/tveta/libs/glad/prod/gfp-core.js","join:;;length:8000-10000;;naver.com","jso$","adblock_detector","showAdWithLogic","data.*.elements.edges.[].node.outboundLink","data.children.[].data.outbound_link","method:POST url:/logImpressions","rwt","_oEa","ADMITAD","body:browser","_hjSettings","/07c225f3\\.online|content-loader\\.com|css-load\\.com|html-load\\.com/","bmak.js_post","method:POST","log-sdk.ksapisrv.com/rest/wd/common/log/collect method:POST","firebase.analytics","require.0.3.0.__bbox.define.[].2.is_linkshim_supported","/(ping|score)Url","Object.prototype.updateModifiedCommerceUrl","HTMLAnchorElement.prototype.getAttribute","json:\"class\"","data-direct-ad","fingerprintjs-pro-react","flashvars.event_reporting","dataLayer.trackingId user.trackingId","Object.prototype.has_opted_out_tracking","cX_atfr","process","process.env","/VisitorAPI|AppMeasurement/","Visitor","''","?orgRef","analytics/bulk-pixel","eventing","/#rcmrclid=[a-zA-Z0-9]+/g","rcm.rambler.ru","send_gravity_event","send_recommendation_event","window.screen.height","method:POST body:zaraz","onclick|oncontextmenu|onmouseover","a[href][onclick*=\"this.href\"]","cmp.inmobi.com/geoip","method:POST url:pfanalytics.bentasker.co.uk","discord.com/api/v9/science","a[onclick=\"fire_download_click_tracking();\"]","adthrive._components.start","method:POST body:/content_view|impression|page_view/",".*[?.operationName==\"TrackEvent\"]","/v1/api","ftr__startScriptLoad","url:/undefined method:POST","linkfire.tracking","method:POST body:/pageview|engagement/","body:pageview method:POST","svc.webex.com/metrics","viewer.json","method:/POST/i timeline.json","{\"skipToString\":true}","viewer_context.json","faro.civitai.com","method:POST body:/\"track\"|adblock/","method:POST body:tracker","$[?.operationName==\"sendExperimentMeasurementReferences\"].*","AppLogBridge.hasStarted","AppLogBridge.onEventV3","AppLogBridge.profileSet","AppLogBridge.profileSetOnce","AppLogBridge.profileIncrement","AppLogBridge.profileUnset","AppLogBridge.profileAppend","miner","CoinNebula","blogherads","Math.sqrt","update","/(trace|beacon)\\.qq\\.com/","splunkcloud.com/services/collector","event-router.olympics.com","hostingcloud.racing","tvid.in/log/","excess.duolingo.com/batch","/eventLog.ajax","t.wayfair.com/b.php?","navigator.sendBeacon","segment.io","mparticle.com","ceros.com/a?data","pluto.smallpdf.com","method:/post/i url:/\\/\\/chatgpt\\.com\\/ces\\/v1\\/[a-z]$/","method:/post/i url:ab.chatgpt.com/v1/rgstr","/eventhub\\.\\w+\\.miro\\.com\\/api\\/stream/","logs.netflix.com","s73cloud.com/metrics/","igniteseurope.com/stats/","_startBeaconSending","litix.io","/hpyjmp|marzaent/","brightline.tv","_grx",".cdnurl=[\"data:video/mp4;base64,AAAAHGZ0eXBNNFYgAAACAGlzb21pc28yYXZjMQAAAAhmcmVlAAAGF21kYXTeBAAAbGliZmFhYyAxLjI4AABCAJMgBDIARwAAArEGBf//rdxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNDIgcjIgOTU2YzhkOCAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMTQgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDE6MHgxMTEgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTAgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz02IGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MCB3ZWlnaHRwPTAga2V5aW50PTI1MCBrZXlpbnRfbWluPTI1IHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCB2YnZfbWF4cmF0ZT03NjggdmJ2X2J1ZnNpemU9MzAwMCBjcmZfbWF4PTAuMCBuYWxfaHJkPW5vbmUgZmlsbGVyPTAgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAAFZliIQL8mKAAKvMnJycnJycnJycnXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXiEASZACGQAjgCEASZACGQAjgAAAAAdBmjgX4GSAIQBJkAIZACOAAAAAB0GaVAX4GSAhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZpgL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGagC/AySEASZACGQAjgAAAAAZBmqAvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZrAL8DJIQBJkAIZACOAAAAABkGa4C/AySEASZACGQAjgCEASZACGQAjgAAAAAZBmwAvwMkhAEmQAhkAI4AAAAAGQZsgL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGbQC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBm2AvwMkhAEmQAhkAI4AAAAAGQZuAL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGboC/AySEASZACGQAjgAAAAAZBm8AvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZvgL8DJIQBJkAIZACOAAAAABkGaAC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBmiAvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZpAL8DJIQBJkAIZACOAAAAABkGaYC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBmoAvwMkhAEmQAhkAI4AAAAAGQZqgL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGawC/AySEASZACGQAjgAAAAAZBmuAvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZsAL8DJIQBJkAIZACOAAAAABkGbIC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBm0AvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZtgL8DJIQBJkAIZACOAAAAABkGbgCvAySEASZACGQAjgCEASZACGQAjgAAAAAZBm6AnwMkhAEmQAhkAI4AhAEmQAhkAI4AhAEmQAhkAI4AhAEmQAhkAI4AAAAhubW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAABDcAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAzB0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+kAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAALAAAACQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPpAAAAAAABAAAAAAKobWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAB1MAAAdU5VxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAACU21pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAhNzdGJsAAAAr3N0c2QAAAAAAAAAAQAAAJ9hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAALAAkABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALWF2Y0MBQsAN/+EAFWdCwA3ZAsTsBEAAAPpAADqYA8UKkgEABWjLg8sgAAAAHHV1aWRraEDyXyRPxbo5pRvPAyPzAAAAAAAAABhzdHRzAAAAAAAAAAEAAAAeAAAD6QAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAABAAAAAQAAAIxzdHN6AAAAAAAAAAAAAAAeAAADDwAAAAsAAAALAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAAiHN0Y28AAAAAAAAAHgAAAEYAAANnAAADewAAA5gAAAO0AAADxwAAA+MAAAP2AAAEEgAABCUAAARBAAAEXQAABHAAAASMAAAEnwAABLsAAATOAAAE6gAABQYAAAUZAAAFNQAABUgAAAVkAAAFdwAABZMAAAWmAAAFwgAABd4AAAXxAAAGDQAABGh0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAABDcAAAAAAAAAAAAAAAEBAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAQkAAADcAABAAAAAAPgbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAC7gAAAykBVxAAAAAAALWhkbHIAAAAAAAAAAHNvdW4AAAAAAAAAAAAAAABTb3VuZEhhbmRsZXIAAAADi21pbmYAAAAQc21oZAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAADT3N0YmwAAABnc3RzZAAAAAAAAAABAAAAV21wNGEAAAAAAAAAAQAAAAAAAAAAAAIAEAAAAAC7gAAAAAAAM2VzZHMAAAAAA4CAgCIAAgAEgICAFEAVBbjYAAu4AAAADcoFgICAAhGQBoCAgAECAAAAIHN0dHMAAAAAAAAAAgAAADIAAAQAAAAAAQAAAkAAAAFUc3RzYwAAAAAAAAAbAAAAAQAAAAEAAAABAAAAAgAAAAIAAAABAAAAAwAAAAEAAAABAAAABAAAAAIAAAABAAAABgAAAAEAAAABAAAABwAAAAIAAAABAAAACAAAAAEAAAABAAAACQAAAAIAAAABAAAACgAAAAEAAAABAAAACwAAAAIAAAABAAAADQAAAAEAAAABAAAADgAAAAIAAAABAAAADwAAAAEAAAABAAAAEAAAAAIAAAABAAAAEQAAAAEAAAABAAAAEgAAAAIAAAABAAAAFAAAAAEAAAABAAAAFQAAAAIAAAABAAAAFgAAAAEAAAABAAAAFwAAAAIAAAABAAAAGAAAAAEAAAABAAAAGQAAAAIAAAABAAAAGgAAAAEAAAABAAAAGwAAAAIAAAABAAAAHQAAAAEAAAABAAAAHgAAAAIAAAABAAAAHwAAAAQAAAABAAAA4HN0c3oAAAAAAAAAAAAAADMAAAAaAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAACMc3RjbwAAAAAAAAAfAAAALAAAA1UAAANyAAADhgAAA6IAAAO+AAAD0QAAA+0AAAQAAAAEHAAABC8AAARLAAAEZwAABHoAAASWAAAEqQAABMUAAATYAAAE9AAABRAAAAUjAAAFPwAABVIAAAVuAAAFgQAABZ0AAAWwAAAFzAAABegAAAX7AAAGFwAAAGJ1ZHRhAAAAWm1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALWlsc3QAAAAlqXRvbwAAAB1kYXRhAAAAAQAAAABMYXZmNTUuMzMuMTAw\"]","/storage-resolve/files/audio/interactive","json:\"https://\"","data:video/mp4",".state_machine.tracks.*[?.metadata.uri^=\"spotify:ad:\"].manifest.file_urls_mp3.*.file_id=1","/track-playback",".state_machine.tracks.*[?.metadata.uri^=\"spotify:ad:\"].manifest.file_urls_mp3.*.file_url=\"data:video/mp4;base64,AAAAHGZ0eXBNNFYgAAACAGlzb21pc28yYXZjMQAAAAhmcmVlAAAGF21kYXTeBAAAbGliZmFhYyAxLjI4AABCAJMgBDIARwAAArEGBf//rdxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNDIgcjIgOTU2YzhkOCAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMTQgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDE6MHgxMTEgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTAgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz02IGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MCB3ZWlnaHRwPTAga2V5aW50PTI1MCBrZXlpbnRfbWluPTI1IHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCB2YnZfbWF4cmF0ZT03NjggdmJ2X2J1ZnNpemU9MzAwMCBjcmZfbWF4PTAuMCBuYWxfaHJkPW5vbmUgZmlsbGVyPTAgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAAFZliIQL8mKAAKvMnJycnJycnJycnXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXiEASZACGQAjgCEASZACGQAjgAAAAAdBmjgX4GSAIQBJkAIZACOAAAAAB0GaVAX4GSAhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZpgL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGagC/AySEASZACGQAjgAAAAAZBmqAvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZrAL8DJIQBJkAIZACOAAAAABkGa4C/AySEASZACGQAjgCEASZACGQAjgAAAAAZBmwAvwMkhAEmQAhkAI4AAAAAGQZsgL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGbQC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBm2AvwMkhAEmQAhkAI4AAAAAGQZuAL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGboC/AySEASZACGQAjgAAAAAZBm8AvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZvgL8DJIQBJkAIZACOAAAAABkGaAC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBmiAvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZpAL8DJIQBJkAIZACOAAAAABkGaYC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBmoAvwMkhAEmQAhkAI4AAAAAGQZqgL8DJIQBJkAIZACOAIQBJkAIZACOAAAAABkGawC/AySEASZACGQAjgAAAAAZBmuAvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZsAL8DJIQBJkAIZACOAAAAABkGbIC/AySEASZACGQAjgCEASZACGQAjgAAAAAZBm0AvwMkhAEmQAhkAI4AhAEmQAhkAI4AAAAAGQZtgL8DJIQBJkAIZACOAAAAABkGbgCvAySEASZACGQAjgCEASZACGQAjgAAAAAZBm6AnwMkhAEmQAhkAI4AhAEmQAhkAI4AhAEmQAhkAI4AhAEmQAhkAI4AAAAhubW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAABDcAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAzB0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+kAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAALAAAACQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPpAAAAAAABAAAAAAKobWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAB1MAAAdU5VxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAACU21pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAhNzdGJsAAAAr3N0c2QAAAAAAAAAAQAAAJ9hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAALAAkABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALWF2Y0MBQsAN/+EAFWdCwA3ZAsTsBEAAAPpAADqYA8UKkgEABWjLg8sgAAAAHHV1aWRraEDyXyRPxbo5pRvPAyPzAAAAAAAAABhzdHRzAAAAAAAAAAEAAAAeAAAD6QAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAABAAAAAQAAAIxzdHN6AAAAAAAAAAAAAAAeAAADDwAAAAsAAAALAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAAiHN0Y28AAAAAAAAAHgAAAEYAAANnAAADewAAA5gAAAO0AAADxwAAA+MAAAP2AAAEEgAABCUAAARBAAAEXQAABHAAAASMAAAEnwAABLsAAATOAAAE6gAABQYAAAUZAAAFNQAABUgAAAVkAAAFdwAABZMAAAWmAAAFwgAABd4AAAXxAAAGDQAABGh0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAABDcAAAAAAAAAAAAAAAEBAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAQkAAADcAABAAAAAAPgbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAC7gAAAykBVxAAAAAAALWhkbHIAAAAAAAAAAHNvdW4AAAAAAAAAAAAAAABTb3VuZEhhbmRsZXIAAAADi21pbmYAAAAQc21oZAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAADT3N0YmwAAABnc3RzZAAAAAAAAAABAAAAV21wNGEAAAAAAAAAAQAAAAAAAAAAAAIAEAAAAAC7gAAAAAAAM2VzZHMAAAAAA4CAgCIAAgAEgICAFEAVBbjYAAu4AAAADcoFgICAAhGQBoCAgAECAAAAIHN0dHMAAAAAAAAAAgAAADIAAAQAAAAAAQAAAkAAAAFUc3RzYwAAAAAAAAAbAAAAAQAAAAEAAAABAAAAAgAAAAIAAAABAAAAAwAAAAEAAAABAAAABAAAAAIAAAABAAAABgAAAAEAAAABAAAABwAAAAIAAAABAAAACAAAAAEAAAABAAAACQAAAAIAAAABAAAACgAAAAEAAAABAAAACwAAAAIAAAABAAAADQAAAAEAAAABAAAADgAAAAIAAAABAAAADwAAAAEAAAABAAAAEAAAAAIAAAABAAAAEQAAAAEAAAABAAAAEgAAAAIAAAABAAAAFAAAAAEAAAABAAAAFQAAAAIAAAABAAAAFgAAAAEAAAABAAAAFwAAAAIAAAABAAAAGAAAAAEAAAABAAAAGQAAAAIAAAABAAAAGgAAAAEAAAABAAAAGwAAAAIAAAABAAAAHQAAAAEAAAABAAAAHgAAAAIAAAABAAAAHwAAAAQAAAABAAAA4HN0c3oAAAAAAAAAAAAAADMAAAAaAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAACMc3RjbwAAAAAAAAAfAAAALAAAA1UAAANyAAADhgAAA6IAAAO+AAAD0QAAA+0AAAQAAAAEHAAABC8AAARLAAAEZwAABHoAAASWAAAEqQAABMUAAATYAAAE9AAABRAAAAUjAAAFPwAABVIAAAVuAAAFgQAABZ0AAAWwAAAFzAAABegAAAX7AAAGFwAAAGJ1ZHRhAAAAWm1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALWlsc3QAAAAlqXRvbwAAAB1kYXRhAAAAAQAAAABMYXZmNTUuMzMuMTAw\""];
+    const { functionRefs } = scriptletGlobals;
+    for ( const ref of todo ) {
+        if ( ref < 0 ) { continue; }
+        if ( todo.has(~ref) ) { continue; }
+        const arglist = JSON.parse(`[${arglists[ref]}]`);
+        const fn = functionRefs[arglist[0]];
+        try { fn(...arglist.slice(1).map(a => args[a])); }
+        catch { }
+    }
+}
+
+/******************************************************************************/
+
+// End of local scope
+})("e0f2eae4-d8e3-4584-98d4-c8cbed04882a");
+
+void 0;
+
+/*******************************************************************************
+
+    uBlock Origin Lite - a comprehensive, MV3-compliant content blocker
+    Copyright (C) 2014-present Raymond Hill
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see {http://www.gnu.org/licenses/}.
+
+    Home: https://github.com/gorhill/uBlock
+
+*/
+
+// Important!
+// Isolate from global scope
+
+// Start of local scope
+(function uBOL_scriptletFrameworkEnd($SECRET_ID$) {
+
+/******************************************************************************/
+
+const scriptletGlobals = self[$SECRET_ID$];
+delete self[$SECRET_ID$];
+scriptletGlobals.origins = undefined;
+scriptletGlobals.functionRefs = undefined
+
+/******************************************************************************/
+
+// End of local scope
+})("e0f2eae4-d8e3-4584-98d4-c8cbed04882a");
+
+void 0;

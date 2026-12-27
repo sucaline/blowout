@@ -342,6 +342,7 @@ version = "2.3.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
+ "gtk",
  "libloading 0.8.9",
  "rand 0.8.8",
  "regex",
@@ -355,6 +356,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "urlencoding",
+ "webkit2gtk",
  "whisper-rs",
  "zip",
 ]

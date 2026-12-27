@@ -1,5 +1,7 @@
 mod discord;
 mod link;
+#[cfg(target_os = "linux")]
+mod linux;
 mod lyrics;
 mod speech;
 mod transcribe;
@@ -13,7 +15,8 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{
     Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewBuilder, WebviewUrl,
     WindowBuilder,
@@ -22,12 +25,117 @@ use transcribe::{TranscribeRequest, TranscribeResponse, TranscribeUrlRequest, Tr
 
 const GUEST_TEMPLATE: &str = include_str!("guest.js");
 
+/// guest.js with this launch's token and, on Linux, the WebKitGTK audio fixes filled in.
+fn guest_script(token: &str, adblock: bool) -> String {
+    let script = GUEST_TEMPLATE.replace("__BLOWOUT_TOKEN__", token);
+    #[cfg(target_os = "linux")]
+    let script = {
+        let worklet = Value::from(include_str!("../../ui/pitch-worklet.js"));
+        script.replace(
+            "null /*__BLOWOUT_WEBKIT_AUDIO__*/",
+            &format!(
+                "(() => {{\n{}\nreturn makeWebkitAudio(URL.createObjectURL(new Blob([{worklet}], {{ type: 'text/javascript' }})));\n}})()",
+                include_str!("../../ui/webkit-audio.js"),
+            ),
+        )
+    };
+    if adblock {
+        adblock_script() + &script
+    } else {
+        script
+    }
+}
+
+/// uBlock Origin Lite's own page script and hiding rules, for YouTube only. WebKitGTK cannot install
+/// browser extensions, and this works the same in WebView2. See adblock/README.md.
+fn adblock_script() -> String {
+    #[cfg(target_os = "windows")]
+    let ubol = include_str!("../adblock/ubol-chromium.js");
+    #[cfg(not(target_os = "windows"))]
+    let ubol = include_str!("../adblock/ubol-webkit.js");
+    let css = Value::from(include_str!("../adblock/youtube.css"));
+    format!(
+        "if (/(^|\\.)youtube\\.com$/.test(location.hostname)) {{\n\
+           try {{ const s = new CSSStyleSheet(); s.replaceSync({css}); document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; }} catch {{}}\n\
+           {ubol}\n}}\n"
+    )
+}
+
 struct AppState {
     hub: Arc<LinkHub>,
     lyrics: Arc<LyricsService>,
     discord: Arc<DiscordRpc>,
     transcriber: Arc<Transcriber>,
     player_lock: tokio::sync::Mutex<()>,
+    adblock: AtomicBool,
+    opened: Mutex<Option<Opened>>,
+}
+
+/// Something the desktop asked us to open: a file from the file manager, or a link.
+enum Opened {
+    File(PathBuf),
+    Link(String),
+}
+
+impl Opened {
+    fn from_args(args: &[String], cwd: &std::path::Path) -> Option<Self> {
+        let arg = args.iter().skip(1).find(|a| !a.starts_with('-'))?;
+        if arg.starts_with("https://") || arg.starts_with("http://") {
+            return Some(Self::Link(arg.clone()));
+        }
+        let path = match arg.parse::<tauri::Url>() {
+            Ok(url) if url.scheme() == "file" => url.to_file_path().ok()?,
+            _ => cwd.join(arg),
+        };
+        path.is_file().then_some(Self::File(path))
+    }
+}
+
+/// What to open, if anything. A file stays pending until `read_opened` fetches its content, so the
+/// page can only ever read files the user picked.
+#[tauri::command]
+fn take_opened(state: State<'_, AppState>) -> Option<Value> {
+    let mut opened = state.opened.lock().unwrap_or_else(|e| e.into_inner());
+    match opened.as_ref()? {
+        Opened::File(path) => Some(json!({ "name": path.file_name()?.to_string_lossy() })),
+        Opened::Link(url) => {
+            let link = json!({ "url": url });
+            *opened = None;
+            Some(link)
+        }
+    }
+}
+
+#[tauri::command]
+async fn read_opened(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+    let opened = state.opened.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(Opened::File(path)) = opened else {
+        return Err("Nothing to open".to_string());
+    };
+    let bytes = tokio::fs::read(&path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Turn YouTube ad blocking on or off. The filters load with the player, so an open player is closed
+/// and its address returned for the UI to reopen.
+#[tauri::command]
+async fn player_adblock(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    on: bool,
+) -> Result<Option<String>, String> {
+    if state.adblock.swap(on, Ordering::Relaxed) == on {
+        return Ok(None);
+    }
+    let _guard = state.player_lock.lock().await;
+    let Some(wv) = app.get_webview("player") else {
+        return Ok(None);
+    };
+    let url = wv.url().map_err(|e| e.to_string())?;
+    wv.close().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    state.hub.detach_player().await;
+    Ok(Some(url.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -99,11 +207,17 @@ fn boost_ws_url(state: State<'_, AppState>) -> String {
 
 #[tauri::command]
 fn boost_show_extension(app: tauri::AppHandle) -> Result<(), String> {
-    let dir = resolve_extension_dir(&app);
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
+    open_folder(&resolve_extension_dir(&app))
+}
+
+fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    let program = if cfg!(target_os = "windows") { "explorer.exe" } else { "xdg-open" };
+    let mut child = std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map_err(|e| format!("Could not open {} with {program}: {e}", dir.display()))?;
+    // Collect the exit status so no zombie process stays behind on Linux
+    std::thread::spawn(move || child.wait());
     Ok(())
 }
 
@@ -114,11 +228,7 @@ fn boost_show_cookies_folder(app: tauri::AppHandle) -> Result<(), String> {
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
-    Ok(())
+    open_folder(&dir)
 }
 
 fn resolve_extension_dir(app: &tauri::AppHandle) -> PathBuf {
@@ -156,6 +266,14 @@ fn app_settings(app: tauri::AppHandle, settings: HostFlags) -> Result<(), String
                         .output();
                 }
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !cfg!(debug_assertions) {
+            let config_dir = app.path().config_dir().map_err(|e| e.to_string())?;
+            linux::set_open_at_login(&config_dir, settings.open_at_login)
+                .map_err(|e| format!("Could not update autostart: {e}"))?;
         }
     }
     Ok(())
@@ -255,8 +373,14 @@ async fn open_or_navigate_player(
     }
 
     let win = app.get_window("main").ok_or("Main window missing")?;
-    let init_js = GUEST_TEMPLATE.replace("__BLOWOUT_TOKEN__", state.hub.token());
-    let mut builder = WebviewBuilder::new("player", WebviewUrl::External(parsed))
+    let init_js = guest_script(state.hub.token(), state.adblock.load(Ordering::Relaxed));
+    // On Linux the page may only load once its native channel exists
+    let first_url = if cfg!(target_os = "linux") {
+        "about:blank".parse().map_err(|e| format!("Invalid URL: {e}"))?
+    } else {
+        parsed.clone()
+    };
+    let mut builder = WebviewBuilder::new("player", WebviewUrl::External(first_url))
         .initialization_script(&init_js)
         .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
 
@@ -277,6 +401,13 @@ async fn open_or_navigate_player(
             LogicalSize::new(init_w.max(1.0), init_h.max(1.0)),
         )
         .map_err(|e| format!("Failed creating embedded browser: {e}"))?;
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::attach_player_channel(&wv, state.hub.clone())
+            .map_err(|e| format!("Failed connecting embedded browser: {e}"))?;
+        wv.navigate(parsed).map_err(|e| format!("Failed navigating embedded browser: {e}"))?;
+    }
 
     apply_player_bounds(&wv, &bounds);
     Ok(())
@@ -386,10 +517,24 @@ pub fn run() {
     let token: String = (0..24)
         .map(|_| format!("{:02x}", rand::thread_rng().gen::<u8>()))
         .collect();
+    #[cfg(target_os = "linux")]
+    {
+        // Ties the window to blowout.desktop and its icon, whatever the program file is called
+        gtk::glib::set_prgname(Some("blowout"));
+        // The name volume mixers and media controls show
+        gtk::glib::set_application_name("BLOWOUT");
+    }
+
     let hub = LinkHub::new(token);
+    // whisper.cpp logs every decoded token to stderr otherwise
+    whisper_rs::install_logging_hooks();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            if let Some(opened) = Opened::from_args(&args, cwd.as_ref()) {
+                *app.state::<AppState>().opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened);
+                let _ = app.emit_to("ui", "app:opened", ());
+            }
             if let Some(win) = app.get_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
@@ -414,15 +559,35 @@ pub fn run() {
                 discord,
                 transcriber,
                 player_lock: tokio::sync::Mutex::new(()),
+                adblock: AtomicBool::new(true),
+                opened: Mutex::new(Opened::from_args(
+                    &std::env::args().collect::<Vec<_>>(),
+                    &std::env::current_dir().unwrap_or_default(),
+                )),
             });
+
+            #[cfg(target_os = "linux")]
+            if !cfg!(debug_assertions) {
+                if let Ok(dir) = app.path().data_dir() {
+                    std::thread::spawn(move || {
+                        if let Err(e) = linux::register_app(&dir) {
+                            eprintln!("BLOWOUT could not add itself to the app menu: {e}");
+                        }
+                    });
+                }
+            }
 
             // Build main window with the primary UI webview (multi-webview enables native child browser)
             let win = WindowBuilder::new(app, "main")
                 .title("BLOWOUT")
+                // the UI is dark, so the title bar should be too
+                .theme(cfg!(target_os = "linux").then_some(tauri::Theme::Dark))
                 .inner_size(1320.0, 820.0)
                 .min_inner_size(760.0, 560.0)
                 .background_color(tauri::window::Color(11, 12, 14, 255))
                 .build()?;
+            #[cfg(target_os = "linux")]
+            linux::quit_keys(&win)?;
 
             let ui_builder = WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
                 .background_color(tauri::window::Color(11, 12, 14, 255))
@@ -456,6 +621,9 @@ pub fn run() {
             lyrics_translate,
             transcribe_audio,
             transcribe_url,
+            player_adblock,
+            take_opened,
+            read_opened,
             web_open,
             web_bounds,
             web_back,
@@ -467,4 +635,27 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running BLOWOUT");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_files_and_links_from_arguments() {
+        let dir = std::env::temp_dir().join(format!("blowout-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("Tést & song #1.mp3");
+        std::fs::write(&song, b"x").unwrap();
+        let open = |arg: &str| Opened::from_args(&["blowout".into(), arg.into()], &dir);
+
+        // Relative, absolute (C:\... on Windows) and file:// forms all find the same file
+        let uri = tauri::Url::from_file_path(&song).unwrap();
+        for arg in ["Tést & song #1.mp3", song.to_str().unwrap(), uri.as_str()] {
+            assert!(matches!(open(arg), Some(Opened::File(p)) if p == song), "{arg}");
+        }
+        assert!(matches!(open("https://www.deezer.com/"), Some(Opened::Link(_))));
+        assert!(open("missing.mp3").is_none() && open("--flag").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

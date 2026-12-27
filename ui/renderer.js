@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 // ---------- settings (kept in this window's storage) ----------
-const OPT_DEFAULTS = { autonow: true, lyrics: true, alwaysTranscribe: false, calm: false, snow: false, top: false, login: false, ytmInApp: false, ytmAck: false };
+const OPT_DEFAULTS = { adblock: true, autonow: true, lyrics: true, alwaysTranscribe: false, calm: false, snow: false, top: false, login: false, ytmInApp: false, ytmAck: false };
 const opt = (name) => {
   const saved = localStorage.getItem('opt-' + name);
   return saved === null ? OPT_DEFAULTS[name] : saved === 'on';
@@ -224,7 +224,7 @@ function control(action, time) {
   }
 }
 
-const MUSIC_SITES = /^(music\.youtube\.com|open\.spotify\.com)$/;
+const MUSIC_SITES = /^(music\.youtube\.com|open\.spotify\.com|www\.deezer\.com)$/;
 window.boost.onTrack((info) => {
   if (info.via !== source) {
     // Something started playing in Chrome while nothing is playing here: follow it.
@@ -284,6 +284,13 @@ function openLink(text) {
   }
   const url = toUrl(raw);
   if (!url) return;
+  // Spotify's web player needs Widevine DRM, which WebKitGTK does not have
+  if (window.boost.isLinux && /^https?:\/\/open\.spotify\.com(\/|$)/i.test(url)) {
+    setView('empty', true);
+    $('link-steps').hidden = false;
+    showStatus("Spotify can't play inside BLOWOUT on Linux. Play it in Chrome with BLOWOUT Link instead.");
+    return;
+  }
   local.pause();
   window.boost.pause('chrome');
   source = 'web';
@@ -370,6 +377,8 @@ function openFile(file) {
   track = null;
   setTrack({ ...named, art: '' });
   setView('now');
+  // Names the song in the desktop's media controls
+  if (window.boost.isLinux) navigator.mediaSession.metadata = new MediaMetadata(named);
   local.src = objectUrl;
   local.play().catch(() => {});
 }
@@ -1428,6 +1437,12 @@ if ($('shader-color')) {
   $('shader-color').addEventListener('input', () => applyShader(shaderMode, $('shader-color').value));
 }
 
+const applyAdblock = async () => {
+  const url = await window.boost.adblock(opt('adblock'));
+  if (url) view.src = url;
+};
+bindSwitch('set-adblock', ...flip('adblock', applyAdblock));
+applyAdblock();
 bindSwitch('set-snow', ...flip('snow', syncSnow));
 bindSwitch('set-calm', ...flip('calm', calmBody));
 bindSwitch('set-autonow', ...flip('autonow'));
@@ -1435,6 +1450,18 @@ bindSwitch('set-lyrics', ...flip('lyrics', () => { if (track) loadLyrics(); }));
 bindSwitch('set-always-transcribe', ...flip('alwaysTranscribe', () => { if (track) loadLyrics(); }));
 bindSwitch('set-top', ...flip('top', hostFlags));
 bindSwitch('set-login', ...flip('login', hostFlags));
+if (window.boost.isLinux) {
+  $('set-login-name').textContent = 'Start at login';
+  $('set-login').setAttribute('aria-label', 'Start at login');
+  window.addEventListener('keydown', (e) => {
+    if (!e.ctrlKey || e.altKey || e.shiftKey) return;
+    const key = e.key.toLowerCase();
+    if (key === 'o') $('file-input').click();
+    else if (key === 'l') address.select();
+    else return;
+    e.preventDefault();
+  });
+}
 calmBody();
 syncSnow();
 applyShader(shaderMode, shaderColor);
@@ -2152,3 +2179,6 @@ renderYtmSettingsUi();
 if (opt('ytmInApp') && opt('ytmAck')) {
   setTimeout(() => ensureYtmEngine(), 700);
 }
+
+// Files and links opened from the desktop ("Open with BLOWOUT", or `blowout song.mp3`)
+window.boost.onOpened(({ file, url }) => (file ? openFile(file) : openLink(url)));

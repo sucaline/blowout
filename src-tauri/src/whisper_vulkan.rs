@@ -1,5 +1,5 @@
-// Native in-process Vulkan GPU Whisper engine (AMD / Intel / NVIDIA) via ggml-vulkan + whisper.dll.
-// Downloads the MIT-licensed Whisper.net.Runtime.Vulkan Windows x64 DLLs and GGML model once on first use,
+// Native in-process Vulkan GPU Whisper engine (AMD / Intel / NVIDIA) via ggml-vulkan + whisper.cpp.
+// Downloads the MIT-licensed Whisper.net.Runtime.Vulkan x64 libraries and GGML model once on first use,
 // keeps the installer ~2.5 MB, and streams decoded lyric lines in real time via new_segment_callback.
 use crate::transcribe::TranscribeLine;
 use futures_util::StreamExt;
@@ -14,13 +14,24 @@ use tokio::io::AsyncWriteExt;
 const NUPKG_VERSION: &str = "1.9.2-preview1";
 const NUPKG_URL: &str = "https://api.nuget.org/v3-flatcontainer/whisper.net.runtime.vulkan/1.9.2-preview1/whisper.net.runtime.vulkan.1.9.2-preview1.nupkg";
 
-const REQUIRED_DLLS: &[&str] = &[
+// In dependency order: each library only needs the ones before it.
+#[cfg(target_os = "windows")]
+const LIBS: [&str; 5] = [
     "ggml-base-whisper.dll",
-    "ggml-whisper.dll",
     "ggml-cpu-whisper.dll",
     "ggml-vulkan-whisper.dll",
+    "ggml-whisper.dll",
     "whisper.dll",
 ];
+#[cfg(not(target_os = "windows"))]
+const LIBS: [&str; 5] = [
+    "libggml-base-whisper.so",
+    "libggml-cpu-whisper.so",
+    "libggml-vulkan-whisper.so",
+    "libggml-whisper.so",
+    "libwhisper.so",
+];
+const PKG_DIR: &str = if cfg!(target_os = "windows") { "build/win-x64/" } else { "build/linux-x64/" };
 
 // Exact C ABI structs matching whisper.cpp commit d1be6fde11ac6e0407606b4e42fe72d34add8037
 // (used by Whisper.net.Runtime.Vulkan 1.9.2-preview1).
@@ -227,9 +238,11 @@ pub fn has_vulkan_runtime() -> bool {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         sys.join("System32").join("vulkan-1.dll").exists()
     }
+    // The package only has x86-64 Linux libraries
     #[cfg(not(target_os = "windows"))]
     {
-        false
+        cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && unsafe { Library::new("libvulkan.so.1") }.is_ok()
     }
 }
 
@@ -243,7 +256,7 @@ impl VulkanWhisperEngine {
     }
 
     fn runtime_installed(&self) -> bool {
-        REQUIRED_DLLS.iter().all(|name| {
+        LIBS.iter().all(|name| {
             let p = self.runtime_dir.join(name);
             p.exists() && std::fs::metadata(&p).map(|m| m.len() > 10_000).unwrap_or(false)
         })
@@ -303,8 +316,8 @@ impl VulkanWhisperEngine {
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
                 let name = entry.name().to_string();
-                if let Some(leaf) = name.strip_prefix("build/win-x64/") {
-                    if REQUIRED_DLLS.contains(&leaf) {
+                if let Some(leaf) = name.strip_prefix(PKG_DIR) {
+                    if LIBS.contains(&leaf) {
                         let dest = runtime_dir.join(leaf);
                         let mut dst_file =
                             std::fs::File::create(&dest).map_err(|e| e.to_string())?;
@@ -343,17 +356,16 @@ impl VulkanWhisperEngine {
         }
 
         unsafe {
-            // Load in dependency order with DLL_LOAD_DIR so Windows resolves sibling DLLs cleanly
-            let base = load_from_dir(&dir.join("ggml-base-whisper.dll"))
-                .map_err(|e| format!("Failed loading ggml-base-whisper.dll: {e}"))?;
-            let ggml = load_from_dir(&dir.join("ggml-whisper.dll"))
-                .map_err(|e| format!("Failed loading ggml-whisper.dll: {e}"))?;
-            let cpu = load_from_dir(&dir.join("ggml-cpu-whisper.dll"))
-                .map_err(|e| format!("Failed loading ggml-cpu-whisper.dll: {e}"))?;
-            let vk = load_from_dir(&dir.join("ggml-vulkan-whisper.dll"))
-                .map_err(|e| format!("Failed loading ggml-vulkan-whisper.dll: {e}"))?;
-            let whisper = load_from_dir(&dir.join("whisper.dll"))
-                .map_err(|e| format!("Failed loading whisper.dll: {e}"))?;
+            // Windows resolves sibling DLLs through DLL_LOAD_DIR; Linux matches each library's
+            // dependencies by soname against the ones already loaded, hence the order.
+            let mut loaded = Vec::with_capacity(LIBS.len());
+            for name in LIBS {
+                loaded.push(
+                    load_from_dir(&dir.join(name)).map_err(|e| format!("Failed loading {name}: {e}"))?,
+                );
+            }
+            let whisper = loaded.pop().ok_or("No Vulkan libraries")?;
+            let ggml = loaded.last().ok_or("No Vulkan libraries")?;
 
             // Silence noisy whisper.cpp stderr logs
             if let Ok(log_set) = whisper.get::<FnLogSet>(b"whisper_log_set\0") {
@@ -376,7 +388,7 @@ impl VulkanWhisperEngine {
                 .unwrap_or(false);
 
             *guard = Some(LoadedLibs {
-                _deps: vec![base, ggml, cpu, vk],
+                _deps: loaded,
                 whisper,
                 vulkan_ready,
             });
@@ -588,8 +600,8 @@ mod tests {
 
     #[test]
     fn verify_vulkan_dll_abi_and_registration() {
-        let dir = PathBuf::from(std::env::var("TEMP").unwrap()).join("wv-inspect");
-        if !dir.join("whisper.dll").exists() {
+        let dir = std::env::temp_dir().join("wv-inspect");
+        if !dir.join(LIBS[4]).exists() {
             return;
         }
         let engine = VulkanWhisperEngine {

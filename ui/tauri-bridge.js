@@ -27,6 +27,9 @@
     square: makeCurve((x) => Math.tanh(40 * x)),
   };
 
+  const isLinux = /Linux/.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent);
+  const webkitAudio = isLinux ? makeWebkitAudio('pitch-worklet.js') : null;
+
   let ctx = null;
   let input, shelf, drive, shaper, master, preClip, postClip, outTap, appliedCurve;
   const hooked = new Set();
@@ -115,11 +118,16 @@
       shaper.curve = curve;
       appliedCurve = curve;
     }
+    if (webkitAudio) {
+      const speed = Math.min(4, Math.max(0.25, Number(params.speed) || 1));
+      webkitAudio.route(ctx, input, shelf, params.keepPitch === false ? speed : 1);
+    }
   }
 
   function applyRate(el) {
     const speed = Math.min(4, Math.max(0.25, Number(params.speed) || 1));
-    const keep = params.keepPitch !== false;
+    // WebKitGTK must always keep the pitch; apply() shifts it back when that is unwanted
+    const keep = Boolean(webkitAudio) || params.keepPitch !== false;
     if (speed === 1) {
       if (!retimed.has(el)) return;
       retimed.delete(el);
@@ -143,7 +151,9 @@
       hooked.add(el);
       if (!ctx) build();
       try {
-        ctx.createMediaElementSource(el).connect(input);
+        const source = ctx.createMediaElementSource(el);
+        source.connect(input);
+        if (webkitAudio) webkitAudio.watch(el, source, ctx);
       } catch {
         return;
       }
@@ -302,6 +312,7 @@
 
   // ---------- Expose identical `window.boost` API ----------
   window.boost = {
+    isLinux,
     setParams: (next) => {
       params = next || NEUTRAL;
       apply(false);
@@ -314,6 +325,17 @@
       invoke('boost_control', { action, time: time ?? null, target }).catch(() => {});
     },
     linked: () => invoke('boost_linked').catch(() => false),
+    adblock: (on) => invoke('player_adblock', { on }).catch(() => null),
+    onOpened: (cb) => {
+      const check = async () => {
+        const opened = await invoke('take_opened').catch(() => null);
+        if (!opened) return;
+        if (opened.url) cb(opened);
+        else cb({ file: new File([await invoke('read_opened')], opened.name) });
+      };
+      listen('app:opened', check);
+      check();
+    },
     showExtension: () => { invoke('boost_show_extension').catch(() => {}); },
     showCookiesFolder: () => { invoke('boost_show_cookies_folder').catch(() => {}); },
     appSettings: (settings) => { invoke('app_settings', { settings }).catch(() => {}); },
