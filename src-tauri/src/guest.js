@@ -822,293 +822,7 @@
     return best.url || '';
   }
 
-  function findEndpoint(node, key) {
-    if (!node || typeof node !== 'object') return null;
-    if (node[key]) return node[key];
-    for (const v of Object.values(node)) {
-      if (v && typeof v === 'object') {
-        const hit = findEndpoint(v, key);
-        if (hit) return hit;
-      }
-    }
-    return null;
-  }
-
-  function parseTwoRow(r) {
-    if (!r) return null;
-    const title = runsText(r.title).trim();
-    if (!title) return null;
-    const subtitle = runsText(r.subtitle).trim();
-    const art = bestThumb(r.thumbnailRenderer);
-    const nav = r.navigationEndpoint || {};
-    const watch = nav.watchEndpoint || findEndpoint(r.thumbnailOverlay, 'watchEndpoint');
-    const watchPl = nav.watchPlaylistEndpoint || findEndpoint(r.thumbnailOverlay, 'watchPlaylistEndpoint');
-    const browse = nav.browseEndpoint;
-    if (watch && watch.videoId) {
-      return { type: 'song', videoId: watch.videoId, playlistId: watch.playlistId || '', browseId: '', title, subtitle, art, duration: '' };
-    }
-    if (browse && browse.browseId) {
-      const pid = (watchPl && watchPl.playlistId) || (browse.browseId.startsWith('VL') ? browse.browseId.slice(2) : '');
-      return { type: 'collection', videoId: '', playlistId: pid, browseId: browse.browseId, title, subtitle, art, duration: '' };
-    }
-    if (watchPl && watchPl.playlistId) {
-      return { type: 'collection', videoId: '', playlistId: watchPl.playlistId, browseId: 'VL' + watchPl.playlistId, title, subtitle, art, duration: '' };
-    }
-    return null;
-  }
-
-  function parseListItem(r, fallbackPlaylistId = '') {
-    if (!r) return null;
-    const cols = Array.isArray(r.flexColumns) ? r.flexColumns : [];
-    const col0 = cols[0] && cols[0].musicResponsiveListItemFlexColumnRenderer && cols[0].musicResponsiveListItemFlexColumnRenderer.text;
-    const col1 = cols[1] && cols[1].musicResponsiveListItemFlexColumnRenderer && cols[1].musicResponsiveListItemFlexColumnRenderer.text;
-    const col2 = cols[2] && cols[2].musicResponsiveListItemFlexColumnRenderer && cols[2].musicResponsiveListItemFlexColumnRenderer.text;
-    const title = runsText(col0).trim();
-    if (!title) return null;
-
-    const fixed = Array.isArray(r.fixedColumns) ? r.fixedColumns : [];
-    let duration = runsText(fixed[0] && fixed[0].musicResponsiveListItemFixedColumnRenderer && fixed[0].musicResponsiveListItemFixedColumnRenderer.text).trim();
-
-    const subRuns = (col1 && Array.isArray(col1.runs) ? col1.runs : []).map((x) => (x.text || '').trim()).filter((t) => t && t !== '•');
-    const artistParts = [];
-    for (const part of subRuns) {
-      if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(part)) {
-        if (!duration) duration = part;
-      } else if (!/^(Song|Video|Single|EP|Album|Playlist|\d[\d.,]*\s*(plays|views|songs?))$/i.test(part)) {
-        artistParts.push(part);
-      }
-    }
-    const artist = artistParts.slice(0, 2).join(' · ') || runsText(col2).trim();
-    const art = bestThumb(r.thumbnail);
-
-    const videoId =
-      (r.playlistItemData && r.playlistItemData.videoId)
-      || (r.navigationEndpoint && r.navigationEndpoint.watchEndpoint && r.navigationEndpoint.watchEndpoint.videoId)
-      || (findEndpoint(r.overlay, 'watchEndpoint') || {}).videoId
-      || (findEndpoint(col0, 'watchEndpoint') || {}).videoId
-      || '';
-    const watchEp =
-      (r.navigationEndpoint && r.navigationEndpoint.watchEndpoint)
-      || findEndpoint(r.overlay, 'watchEndpoint')
-      || findEndpoint(col0, 'watchEndpoint')
-      || {};
-    const browseEp =
-      (r.navigationEndpoint && r.navigationEndpoint.browseEndpoint)
-      || findEndpoint(col0, 'browseEndpoint');
-
-    if (videoId) {
-      return {
-        type: 'song',
-        videoId,
-        playlistId: watchEp.playlistId || fallbackPlaylistId || '',
-        browseId: '',
-        title,
-        subtitle: artist,
-        art,
-        duration,
-      };
-    }
-    if (browseEp && browseEp.browseId) {
-      const watchPl = findEndpoint(r.overlay, 'watchPlaylistEndpoint') || {};
-      const pid = watchPl.playlistId || (browseEp.browseId.startsWith('VL') ? browseEp.browseId.slice(2) : '');
-      return {
-        type: 'collection',
-        videoId: '',
-        playlistId: pid,
-        browseId: browseEp.browseId,
-        title,
-        subtitle: artist || runsText(col1).trim(),
-        art,
-        duration: '',
-      };
-    }
-    return null;
-  }
-
-  function parseHome(data) {
-    const sections = [];
-    const walk = (n) => {
-      if (!n || typeof n !== 'object') return;
-      if (n.musicCarouselShelfRenderer) {
-        const s = n.musicCarouselShelfRenderer;
-        const header = s.header && s.header.musicCarouselShelfBasicHeaderRenderer;
-        const title = runsText(header && header.title).trim() || 'Picks for you';
-        const items = [];
-        for (const c of (s.contents || [])) {
-          const item = c.musicTwoRowItemRenderer
-            ? parseTwoRow(c.musicTwoRowItemRenderer)
-            : c.musicResponsiveListItemRenderer
-              ? parseListItem(c.musicResponsiveListItemRenderer)
-              : null;
-          if (item) items.push(item);
-        }
-        if (items.length) sections.push({ title, items: items.slice(0, 18) });
-        return;
-      }
-      if (n.musicShelfRenderer) {
-        const s = n.musicShelfRenderer;
-        const title = runsText(s.title).trim() || 'Songs';
-        const items = [];
-        for (const c of (s.contents || [])) {
-          const item = c.musicResponsiveListItemRenderer ? parseListItem(c.musicResponsiveListItemRenderer) : null;
-          if (item) items.push(item);
-        }
-        if (items.length) sections.push({ title, items: items.slice(0, 18) });
-        return;
-      }
-      if (Array.isArray(n)) {
-        for (const x of n) walk(x);
-      } else {
-        for (const v of Object.values(n)) walk(v);
-      }
-    };
-    walk(data);
-    return { sections: sections.slice(0, 8) };
-  }
-
-  function parseLibrary(data) {
-    const items = [];
-    const seen = new Set();
-    const add = (it) => {
-      if (!it) return;
-      const k = it.browseId || it.playlistId || it.videoId;
-      if (!k || seen.has(k)) return;
-      seen.add(k);
-      items.push(it);
-    };
-    // Always surface Liked Music first
-    add({
-      type: 'collection',
-      browseId: 'VLLM',
-      playlistId: 'LM',
-      videoId: '',
-      title: 'Liked Music',
-      subtitle: 'Your liked songs',
-      art: '',
-      duration: '',
-      liked: true,
-    });
-    const walk = (n) => {
-      if (!n || typeof n !== 'object') return;
-      if (n.musicTwoRowItemRenderer) {
-        const it = parseTwoRow(n.musicTwoRowItemRenderer);
-        if (it && it.browseId && it.browseId !== 'FEmusic_library_privately_owned_tracks') add(it);
-        return;
-      }
-      if (n.musicResponsiveListItemRenderer) {
-        const it = parseListItem(n.musicResponsiveListItemRenderer);
-        if (it) add(it);
-        return;
-      }
-      if (Array.isArray(n)) for (const x of n) walk(x);
-      else for (const v of Object.values(n)) walk(v);
-    };
-    walk(data);
-    return { items };
-  }
-
-  function parsePlaylist(data, browseId = '') {
-    let title = '';
-    let subtitle = '';
-    let art = '';
-    let playlistId = browseId.startsWith('VL') ? browseId.slice(2) : '';
-    const tracks = [];
-    const walk = (n) => {
-      if (!n || typeof n !== 'object') return;
-      const hdr = n.musicResponsiveHeaderRenderer || n.musicDetailHeaderRenderer;
-      if (hdr && !title) {
-        title = runsText(hdr.title).trim();
-        subtitle = [runsText(hdr.subtitle), runsText(hdr.secondSubtitle)].filter(Boolean).join(' · ');
-        art = bestThumb(hdr.thumbnail);
-        const wp = findEndpoint(hdr, 'watchPlaylistEndpoint') || findEndpoint(hdr, 'watchEndpoint');
-        if (wp && wp.playlistId) playlistId = wp.playlistId;
-      }
-      if (n.musicResponsiveListItemRenderer) {
-        const it = parseListItem(n.musicResponsiveListItemRenderer, playlistId);
-        if (it && it.videoId) tracks.push(it);
-        return;
-      }
-      if (Array.isArray(n)) for (const x of n) walk(x);
-      else for (const v of Object.values(n)) walk(v);
-    };
-    walk(data);
-    return { title: title || 'Playlist', subtitle, art, playlistId, tracks };
-  }
-
-  function parseSearch(data) {
-    const songs = [];
-    const collections = [];
-    const seen = new Set();
-    const addItem = (it) => {
-      if (!it) return;
-      const k = it.videoId || it.browseId;
-      if (!k || seen.has(k)) return;
-      seen.add(k);
-      if (it.type === 'song' && it.videoId) songs.push(it);
-      else if (it.browseId) collections.push(it);
-    };
-    const walk = (n) => {
-      if (!n || typeof n !== 'object') return;
-      if (n.musicCardShelfRenderer) {
-        const c = n.musicCardShelfRenderer;
-        const title = runsText(c.title).trim();
-        const subtitle = runsText(c.subtitle).trim();
-        const art = bestThumb(c.thumbnail);
-        const w = findEndpoint(c.onTap, 'watchEndpoint') || findEndpoint(c.buttons, 'watchEndpoint');
-        const b = findEndpoint(c.onTap, 'browseEndpoint');
-        if (w && w.videoId && title) {
-          addItem({ type: 'song', videoId: w.videoId, playlistId: w.playlistId || '', browseId: '', title, subtitle, art, duration: '' });
-        } else if (b && b.browseId && title) {
-          addItem({ type: 'collection', videoId: '', playlistId: b.browseId.startsWith('VL') ? b.browseId.slice(2) : '', browseId: b.browseId, title, subtitle, art, duration: '' });
-        }
-        if (Array.isArray(c.contents)) for (const x of c.contents) walk(x);
-        return;
-      }
-      if (n.musicResponsiveListItemRenderer) {
-        addItem(parseListItem(n.musicResponsiveListItemRenderer));
-        return;
-      }
-      if (n.musicTwoRowItemRenderer) {
-        addItem(parseTwoRow(n.musicTwoRowItemRenderer));
-        return;
-      }
-      if (Array.isArray(n)) for (const x of n) walk(x);
-      else for (const v of Object.values(n)) walk(v);
-    };
-    walk(data);
-    return { songs: songs.slice(0, 24), collections: collections.slice(0, 12) };
-  }
-
-  function parseQueue(data) {
-    const items = [];
-    const seen = new Set();
-    const walk = (n) => {
-      if (!n || typeof n !== 'object') return;
-      if (n.playlistPanelVideoRenderer) {
-        const r = n.playlistPanelVideoRenderer;
-        const videoId = r.videoId || (r.navigationEndpoint && r.navigationEndpoint.watchEndpoint && r.navigationEndpoint.watchEndpoint.videoId) || '';
-        if (videoId && !seen.has(videoId)) {
-          seen.add(videoId);
-          items.push({
-            type: 'song',
-            videoId,
-            playlistId: (r.navigationEndpoint && r.navigationEndpoint.watchEndpoint && r.navigationEndpoint.watchEndpoint.playlistId) || '',
-            title: runsText(r.title).trim(),
-            subtitle: runsText(r.shortBylineText || r.longBylineText).trim(),
-            duration: runsText(r.lengthText).trim(),
-            art: bestThumb(r.thumbnail),
-            selected: Boolean(r.selected),
-          });
-        }
-        return;
-      }
-      if (Array.isArray(n)) for (const x of n) walk(x);
-      else for (const v of Object.values(n)) walk(v);
-    };
-    walk(data);
-    return { items: items.slice(0, 40) };
-  }
-
+  // All YouTube & YouTube Music Innertube JSON parsing runs natively in Rust (`src-tauri/src/innertube.rs`).
   function playYtmItem(payload) {
     const videoId = String(payload.videoId || '').trim();
     const playlistId = String(payload.playlistId || '').trim();
@@ -1242,195 +956,6 @@
     }
   }
 
-  function ytThumbFromSources(obj, videoId = '') {
-    const t = bestThumb(obj);
-    if (t) return t.startsWith('//') ? 'https:' + t : t;
-    const sources =
-      (obj && obj.image && obj.image.sources)
-      || (obj && obj.sources)
-      || (obj && obj.thumbnailViewModel && obj.thumbnailViewModel.image && obj.thumbnailViewModel.image.sources)
-      || [];
-    if (sources.length) {
-      let best = sources[0];
-      for (const s of sources) if ((s.width || 0) >= (best.width || 0)) best = s;
-      if (best.url) return best.url.startsWith('//') ? 'https:' + best.url : best.url;
-    }
-    return videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '';
-  }
-
-  function parseYtVideo(r) {
-    if (!r || typeof r !== 'object') return null;
-    const videoId =
-      r.videoId
-      || (r.navigationEndpoint && r.navigationEndpoint.watchEndpoint && r.navigationEndpoint.watchEndpoint.videoId)
-      || '';
-    if (!videoId || videoId.length !== 11) return null;
-    const title = runsText(r.title).trim();
-    if (!title) return null;
-    const channel = runsText(r.ownerText || r.shortBylineText || r.longBylineText).trim();
-    const views = runsText(r.shortViewCountText || r.viewCountText).trim();
-    const published = runsText(r.publishedTimeText).trim();
-    let duration = runsText(r.lengthText).trim();
-    if (!duration && Array.isArray(r.thumbnailOverlays)) {
-      for (const ov of r.thumbnailOverlays) {
-        const t = ov && ov.thumbnailOverlayTimeStatusRenderer && runsText(ov.thumbnailOverlayTimeStatusRenderer.text).trim();
-        if (t) { duration = t; break; }
-      }
-    }
-    const isLive = /live/i.test(duration)
-      || (Array.isArray(r.badges) && r.badges.some((b) => /live/i.test(runsText(b && b.metadataBadgeRenderer && b.metadataBadgeRenderer.label))));
-    const channelAvatar = ytThumbFromSources(
-      (r.channelThumbnailSupportedRenderers && r.channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer && r.channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer.thumbnail)
-      || r.channelThumbnail
-      || null
-    );
-    const thumb = ytThumbFromSources(r.thumbnail, videoId);
-    return {
-      videoId,
-      title,
-      channel,
-      channelAvatar,
-      views,
-      published,
-      duration: isLive ? 'LIVE' : duration,
-      isLive,
-      thumb,
-    };
-  }
-
-  function parseYtLockup(l) {
-    if (!l || typeof l !== 'object') return null;
-    const videoId =
-      l.contentId
-      || (findEndpoint(l.rendererContext, 'watchEndpoint') || {}).videoId
-      || '';
-    if (!videoId || videoId.length !== 11) return null;
-    const meta = l.metadata && l.metadata.lockupMetadataViewModel;
-    const title = (meta && meta.title && meta.title.content) || '';
-    if (!title) return null;
-    const rows = (meta && meta.metadata && meta.metadata.contentMetadataViewModel && meta.metadata.contentMetadataViewModel.metadataRows) || [];
-    const parts = [];
-    for (const row of rows) {
-      for (const p of (row.metadataParts || [])) {
-        const txt = p && p.text && p.text.content;
-        if (txt) parts.push(txt.trim());
-      }
-    }
-    const channel = parts[0] || '';
-    const views = parts.find((p) => /views|watching/i.test(p)) || parts[1] || '';
-    const published = parts.find((p) => /ago|streamed/i.test(p)) || parts[2] || '';
-    const imgModel = l.contentImage && (l.contentImage.thumbnailViewModel || l.contentImage.collectionThumbnailViewModel && l.contentImage.collectionThumbnailViewModel.primaryThumbnail && l.contentImage.collectionThumbnailViewModel.primaryThumbnail.thumbnailViewModel);
-    let duration = '';
-    if (imgModel && Array.isArray(imgModel.overlays)) {
-      for (const ov of imgModel.overlays) {
-        const badges = ov && ov.thumbnailBottomOverlayViewModel && ov.thumbnailBottomOverlayViewModel.badges;
-        if (Array.isArray(badges) && badges[0] && badges[0].thumbnailBadgeViewModel) {
-          duration = badges[0].thumbnailBadgeViewModel.text || '';
-          break;
-        }
-      }
-    }
-    const isLive = /live/i.test(duration);
-    const avatarSources = meta && meta.image && meta.image.decoratedAvatarViewModel && meta.image.decoratedAvatarViewModel.avatar && meta.image.decoratedAvatarViewModel.avatar.avatarViewModel && meta.image.decoratedAvatarViewModel.avatar.avatarViewModel.image;
-    const channelAvatar = ytThumbFromSources(avatarSources);
-    const thumb = ytThumbFromSources(imgModel, videoId);
-    return {
-      videoId,
-      title,
-      channel,
-      channelAvatar,
-      views,
-      published,
-      duration: isLive ? 'LIVE' : duration,
-      isLive,
-      thumb,
-    };
-  }
-
-  function parseYtFeed(data, limit = 36) {
-    const videos = [];
-    const seen = new Set();
-    const add = (v) => {
-      if (!v || !v.videoId || seen.has(v.videoId)) return;
-      seen.add(v.videoId);
-      videos.push(v);
-    };
-    const walk = (n) => {
-      if (!n || typeof n !== 'object' || videos.length >= limit) return;
-      if (n.videoRenderer) { add(parseYtVideo(n.videoRenderer)); return; }
-      if (n.gridVideoRenderer) { add(parseYtVideo(n.gridVideoRenderer)); return; }
-      if (n.compactVideoRenderer) { add(parseYtVideo(n.compactVideoRenderer)); return; }
-      if (n.playlistVideoRenderer) { add(parseYtVideo(n.playlistVideoRenderer)); return; }
-      if (n.lockupViewModel) { add(parseYtLockup(n.lockupViewModel)); return; }
-      if (Array.isArray(n)) { for (const x of n) walk(x); }
-      else { for (const v of Object.values(n)) walk(v); }
-    };
-    walk(data);
-    return { videos };
-  }
-
-  function parseYtWatchNext(data, videoId) {
-    let title = '';
-    let views = '';
-    let date = '';
-    let channel = '';
-    let channelAvatar = '';
-    let subscribers = '';
-    let description = '';
-    const related = [];
-    const seen = new Set([videoId]);
-
-    const walk = (n) => {
-      if (!n || typeof n !== 'object') return;
-      if (n.videoPrimaryInfoRenderer && !title) {
-        const p = n.videoPrimaryInfoRenderer;
-        title = runsText(p.title).trim();
-        views = runsText(p.viewCount && p.viewCount.videoViewCountRenderer && (p.viewCount.videoViewCountRenderer.shortViewCount || p.viewCount.videoViewCountRenderer.viewCount)).trim();
-        date = runsText(p.relativeDateText || p.dateText).trim();
-      }
-      if (n.videoSecondaryInfoRenderer && !channel) {
-        const s = n.videoSecondaryInfoRenderer;
-        const owner = s.owner && s.owner.videoOwnerRenderer;
-        if (owner) {
-          channel = runsText(owner.title).trim();
-          subscribers = runsText(owner.subscriberCountText).trim();
-          channelAvatar = ytThumbFromSources(owner.thumbnail);
-        }
-        description = (s.attributedDescription && s.attributedDescription.content) || runsText(s.description).trim();
-      }
-      if (n.compactVideoRenderer) {
-        const v = parseYtVideo(n.compactVideoRenderer);
-        if (v && !seen.has(v.videoId) && related.length < 24) {
-          seen.add(v.videoId);
-          related.push(v);
-        }
-        return;
-      }
-      if (n.lockupViewModel) {
-        const v = parseYtLockup(n.lockupViewModel);
-        if (v && !seen.has(v.videoId) && related.length < 24) {
-          seen.add(v.videoId);
-          related.push(v);
-        }
-        return;
-      }
-      if (Array.isArray(n)) { for (const x of n) walk(x); }
-      else { for (const v of Object.values(n)) walk(v); }
-    };
-    walk(data);
-    return {
-      videoId,
-      title,
-      views,
-      date,
-      channel,
-      channelAvatar,
-      subscribers,
-      description,
-      related,
-    };
-  }
-
   function playYtVideo(payload) {
     const videoId = String(payload.videoId || '').trim();
     if (!videoId) return { ok: false, error: 'Missing videoId' };
@@ -1513,20 +1038,20 @@
         result = playYtmItem(payload);
       } else if (action === 'home') {
         const data = await ytmApi('browse', { browseId: 'FEmusic_home' });
-        result = parseHome(data);
+        result = { raw: data };
       } else if (action === 'library') {
         const data = await ytmApi('browse', { browseId: 'FEmusic_liked_playlists' });
-        result = parseLibrary(data);
+        result = { raw: data };
       } else if (action === 'playlist') {
         const browseId = String(payload.browseId || (payload.playlistId ? 'VL' + payload.playlistId : 'VLLM'));
         const data = await ytmApi('browse', { browseId });
-        result = parsePlaylist(data, browseId);
+        result = { raw: data, browseId };
       } else if (action === 'search') {
         const query = String(payload.query || '').trim();
         if (!query) result = { songs: [], collections: [] };
         else {
           const data = await ytmApi('search', { query });
-          result = parseSearch(data);
+          result = { raw: data };
         }
       } else if (action === 'queue') {
         const mp = document.querySelector('#movie_player');
@@ -1538,18 +1063,18 @@
           const body = { videoId: curVid, isAudioOnly: true };
           if (curList) body.playlistId = curList;
           const data = await ytmApi('next', body);
-          result = parseQueue(data);
+          result = { raw: data };
         }
       } else if (action === 'yt_home') {
         const data = await ytApi('browse', { browseId: 'FEwhat_to_watch' });
-        result = parseYtFeed(data, 36);
+        result = { raw: data };
       } else if (action === 'yt_subs') {
         const loggedIn = readYtmCfg('LOGGED_IN') === true || Boolean(getCookie('__Secure-3PAPISID') || getCookie('SAPISID'));
         if (!loggedIn) {
           result = { requiresSignIn: true, videos: [] };
         } else {
           const data = await ytApi('browse', { browseId: 'FEsubscriptions' });
-          result = parseYtFeed(data, 36);
+          result = { raw: data };
         }
       } else if (action === 'yt_library') {
         const loggedIn = readYtmCfg('LOGGED_IN') === true || Boolean(getCookie('__Secure-3PAPISID') || getCookie('SAPISID'));
@@ -1557,27 +1082,27 @@
           result = { requiresSignIn: true, videos: [] };
         } else {
           const data = await ytApi('browse', { browseId: 'FEhistory' });
-          result = parseYtFeed(data, 36);
+          result = { raw: data };
         }
       } else if (action === 'yt_search') {
         const query = String(payload.query || '').trim();
         if (!query) result = { videos: [] };
         else {
           const data = await ytApi('search', { query });
-          result = parseYtFeed(data, 30);
+          result = { raw: data };
         }
       } else if (action === 'yt_watch') {
         const videoId = String(payload.videoId || '').trim();
         if (!videoId) throw new Error('Missing videoId');
         playYtVideo({ videoId });
         const data = await ytApi('next', { videoId });
-        result = parseYtWatchNext(data, videoId);
+        result = { raw: data, videoId };
       } else if (action === 'yt_watch_info') {
         const videoId = String(payload.videoId || getCurrentVideoId() || '').trim();
         if (!videoId) result = { videoId: '', title: '', related: [] };
         else {
           const data = await ytApi('next', { videoId });
-          result = parseYtWatchNext(data, videoId);
+          result = { raw: data, videoId };
         }
       } else if (action === 'yt_stage') {
         setYtStageMode(Boolean(payload && payload.on));

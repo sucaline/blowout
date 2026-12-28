@@ -1,2 +1,7 @@
 # Installed as is on Linux, where Windows line endings would break it
 *.desktop text eol=lf
+
+# Third-party vendored uBlock Origin Lite filter bundles & C/C++ whisper-rs-sys crate
+src-tauri/adblock/** linguist-vendored
+src-tauri/vendor/** linguist-vendored
+src-tauri/gen/** linguist-generated

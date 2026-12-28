@@ -1401,12 +1401,30 @@ setInterval(() => {
 let m3Mode = localStorage.getItem('m3-mode') === 'light' ? 'light' : 'dark';
 let currentAccent = localStorage.getItem('accent') || '#6496f0';
 
-function applyAccent(hex, mode = m3Mode) {
+let accentGen = 0;
+async function applyAccent(hex, mode = m3Mode) {
   currentAccent = hex.toLowerCase();
   m3Mode = mode === 'light' ? 'light' : 'dark';
   document.body.dataset.m3Mode = m3Mode;
+  localStorage.setItem('accent', currentAccent);
+  localStorage.setItem('m3-mode', m3Mode);
+  $('accent').value = currentAccent;
+  for (const s of document.querySelectorAll('[data-swatch]')) {
+    s.classList.toggle('active', s.dataset.swatch.toLowerCase() === currentAccent);
+  }
+  for (const b of document.querySelectorAll('#m3-brightness button')) {
+    b.classList.toggle('active', b.dataset.bright === m3Mode);
+  }
 
-  const scheme = window.MaterialHCT.materialScheme(currentAccent, m3Mode === 'dark');
+  const gen = ++accentGen;
+  const scheme = window.boost && window.boost.hctScheme
+    ? await window.boost.hctScheme(currentAccent, m3Mode === 'dark')
+    : null;
+  if (!scheme || gen !== accentGen) return;
+
+  if (Array.isArray(scheme.shaderStops) && scheme.shaderStops.length === 12) {
+    window.__blowoutShaderStops = scheme.shaderStops;
+  }
   const vars = {
     '--m-primary': scheme.primary,
     '--m-on-primary': scheme.onPrimary,
@@ -1430,15 +1448,6 @@ function applyAccent(hex, mode = m3Mode) {
     '--m-outline-variant': scheme.outlineVariant,
   };
   for (const [k, v] of Object.entries(vars)) document.body.style.setProperty(k, v);
-  localStorage.setItem('accent', currentAccent);
-  localStorage.setItem('m3-mode', m3Mode);
-  $('accent').value = currentAccent;
-  for (const s of document.querySelectorAll('[data-swatch]')) {
-    s.classList.toggle('active', s.dataset.swatch.toLowerCase() === currentAccent);
-  }
-  for (const b of document.querySelectorAll('#m3-brightness button')) {
-    b.classList.toggle('active', b.dataset.bright === m3Mode);
-  }
   applyLook(document.body.dataset.theme); // the meter reads its colors from the theme
 }
 

@@ -416,6 +416,10 @@
     ytInit: () => invoke('yt_init').catch((err) => ({ error: String(err) })),
     ytSignin: () => invoke('yt_signin', { bounds: getStageBounds() }).catch((err) => ({ error: String(err) })),
     ytRpc: (action, payload = {}) => invoke('yt_rpc', { action, payload }).catch((err) => ({ error: String(err) })),
+    hctScheme: (hex, dark = true) => invoke('hct_scheme', { hex, dark }).catch(() => null),
+    dspPresets: () => invoke('dsp_presets').catch(() => []),
+    resolveInput: (raw, activeView, ytInApp, ytmInApp) =>
+      invoke('dsp_resolve_input', { raw, activeView, ytInApp, ytmInApp }).catch(() => null),
     syncBounds: (immediate = false) => syncBounds(immediate),
   };
 })();

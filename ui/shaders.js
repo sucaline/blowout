@@ -157,18 +157,10 @@ void main() {
     return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
   }
 
-  // Build a calm, dark-mode-safe 4-stop palette from one user-selected hex color using HCT.
+  // Build a calm, dark-mode-safe 4-stop palette using precomputed Rust HCT stops when available.
   function paletteFromHex(hex) {
-    if (root.MaterialHCT) {
-      const hct = root.MaterialHCT.hctFromHex(hex);
-      const c = Math.max(24, Math.min(72, hct.chroma));
-      const h2 = (hct.hue + 28) % 360;
-      return [
-        ...rgb01(root.MaterialHCT.hctToHex(hct.hue, 12, 6)),
-        ...rgb01(root.MaterialHCT.hctToHex(hct.hue, c * 0.72, 16)),
-        ...rgb01(root.MaterialHCT.hctToHex(h2, c * 0.88, 30)),
-        ...rgb01(root.MaterialHCT.hctToHex(hct.hue, c, 46)),
-      ];
+    if (Array.isArray(root.__blowoutShaderStops) && root.__blowoutShaderStops.length === 12) {
+      return root.__blowoutShaderStops;
     }
     const [r, g, b] = rgb01(hex);
     return [

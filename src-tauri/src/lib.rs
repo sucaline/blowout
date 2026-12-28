@@ -1,4 +1,7 @@
 mod discord;
+mod dsp;
+mod hct;
+mod innertube;
 mod link;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -486,15 +489,34 @@ fn ytm_auth_state(state: State<'_, AppState>) -> Value {
 }
 
 #[tauri::command]
+fn hct_scheme(hex: String, dark: bool) -> hct::MaterialScheme {
+    hct::material_scheme(&hex, dark)
+}
+
+#[tauri::command]
+fn dsp_presets() -> Vec<dsp::DspPreset> {
+    dsp::presets()
+}
+
+#[tauri::command]
+fn dsp_resolve_input(
+    raw: String,
+    active_view: String,
+    yt_in_app: bool,
+    ytm_in_app: bool,
+) -> Option<dsp::ResolvedInput> {
+    dsp::resolve_input(&raw, &active_view, yt_in_app, ytm_in_app)
+}
+
+#[tauri::command]
 async fn ytm_rpc(
     state: State<'_, AppState>,
     action: String,
     payload: Option<Value>,
 ) -> Result<Value, String> {
-    state
-        .hub
-        .ytm_request(&action, payload.unwrap_or_else(|| json!({})))
-        .await
+    let body = payload.unwrap_or_else(|| json!({}));
+    let raw = state.hub.ytm_request(&action, body.clone()).await?;
+    Ok(innertube::parse_rpc_response(&action, raw, &body))
 }
 
 #[tauri::command]
@@ -531,10 +553,9 @@ async fn yt_rpc(
     action: String,
     payload: Option<Value>,
 ) -> Result<Value, String> {
-    state
-        .hub
-        .ytm_request(&action, payload.unwrap_or_else(|| json!({})))
-        .await
+    let body = payload.unwrap_or_else(|| json!({}));
+    let raw = state.hub.ytm_request(&action, body.clone()).await?;
+    Ok(innertube::parse_rpc_response(&action, raw, &body))
 }
 
 fn apply_player_bounds(wv: &tauri::Webview, bounds: &Bounds) {
@@ -675,6 +696,9 @@ pub fn run() {
             yt_init,
             yt_signin,
             yt_rpc,
+            hct_scheme,
+            dsp_presets,
+            dsp_resolve_input,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BLOWOUT");
