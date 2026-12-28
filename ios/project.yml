@@ -10,14 +10,6 @@ targets:
     platform: iOS
     sources:
       - path: BLOWOUT
-      # The same DSP engine the Chrome extension runs; injected into YouTube/YTM pages.
-      - path: ../extension/page.js
-        buildPhase: resources
-      # Bundled uBlock Origin Lite WebKit filters for ad-free YouTube & YouTube Music on iOS.
-      - path: ../src-tauri/adblock/ubol-webkit.js
-        buildPhase: resources
-      - path: ../src-tauri/adblock/youtube.css
-        buildPhase: resources
     info:
       path: Info.plist
       properties:
@@ -39,7 +31,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.sucaline.blowout
         MARKETING_VERSION: "2.3.0"
-        CURRENT_PROJECT_VERSION: "23"
+        CURRENT_PROJECT_VERSION: "24"
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

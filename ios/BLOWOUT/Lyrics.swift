@@ -162,26 +162,21 @@ final class LyricsModel: ObservableObject {
 }
 
 struct LyricsView: View {
-    @ObservedObject var browser: Browser
+    @ObservedObject var player: NativePlayer
     @ObservedObject var lyrics: LyricsModel
+    var onPrev: () -> Void
+    var onNext: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var now = Date()
-    private let tick = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
-
-    private var position: Double {
-        guard let t = browser.track else { return 0 }
-        return t.time + (t.paused ? 0 : now.timeIntervalSince(t.at) * t.rate)
-    }
 
     private var current: Int {
         guard lyrics.timed else { return -1 }
         var index = -1
-        for line in lyrics.lines where line.time <= position + 0.15 { index = line.id }
+        for line in lyrics.lines where line.time <= player.currentTime + 0.15 { index = line.id }
         return index
     }
 
     private var songKey: String {
-        guard let t = browser.track else { return "" }
+        guard let t = player.current else { return "" }
         return "\(t.title)|\(t.artist)"
     }
 
@@ -201,12 +196,12 @@ struct LyricsView: View {
                         LazyVStack(alignment: .leading, spacing: 16) {
                             ForEach(lyrics.lines) { line in
                                 Text(line.text.isEmpty ? "♪" : line.text)
-                                    .font(.system(size: 26, weight: .heavy))
+                                    .font(.system(size: 24, weight: .bold))
                                     .foregroundColor(color(for: line))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .id(line.id)
                                     .onTapGesture {
-                                        if lyrics.timed { browser.control("seek", time: line.time) }
+                                        if lyrics.timed { player.seek(to: line.time) }
                                     }
                             }
                         }
@@ -217,13 +212,23 @@ struct LyricsView: View {
                     }
                 }
             }
+            if player.duration > 0 {
+                Slider(
+                    value: Binding(
+                        get: { player.currentTime },
+                        set: { player.seek(to: $0) }
+                    ),
+                    in: 0...max(1, player.duration)
+                )
+                .tint(Theme.accent)
+                .padding(.horizontal, 20)
+            }
             controls
         }
         .background(Theme.surfaceLowest.ignoresSafeArea())
-        .onReceive(tick) { now = $0 }
         .task(id: songKey) {
-            if let t = browser.track {
-                await lyrics.load(title: t.title, artist: t.artist, duration: t.duration)
+            if let t = player.current, !t.isYouTubeVideo {
+                await lyrics.load(title: t.title, artist: t.artist, duration: player.duration)
             }
         }
     }
@@ -236,11 +241,11 @@ struct LyricsView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(browser.track?.title ?? "Nothing playing")
+                Text(player.current?.title ?? "Nothing playing")
                     .font(.system(size: 17, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                Text(browser.track?.artist ?? "")
+                Text(player.current?.artist ?? "")
                     .font(.system(size: 13))
                     .foregroundColor(Theme.textMuted)
                     .lineLimit(1)
@@ -257,10 +262,22 @@ struct LyricsView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 36) {
-            button("backward.fill") { browser.control("prev") }
-            button((browser.track?.paused ?? true) ? "play.fill" : "pause.fill") { browser.control("toggle") }
-            button("forward.fill") { browser.control("next") }
+        HStack(spacing: 28) {
+            button("backward.fill", action: onPrev)
+            Button { player.togglePlayPause() } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundColor(Theme.onAccent)
+                    .frame(width: 56, height: 56)
+                    .background(Theme.accent, in: Circle())
+            }
+            button("forward.fill", action: onNext)
+            Button { player.looping.toggle() } label: {
+                Image(systemName: "repeat")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(player.looping ? Theme.accent : Theme.textMuted)
+                    .frame(width: 44, height: 44)
+            }
         }
         .padding(.vertical, 14)
     }
@@ -268,9 +285,9 @@ struct LyricsView: View {
     private func button(_ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 22, weight: .bold))
                 .foregroundColor(.white)
-                .frame(width: 52, height: 52)
+                .frame(width: 48, height: 48)
         }
     }
 }
