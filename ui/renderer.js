@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 // ---------- settings (kept in this window's storage) ----------
-const OPT_DEFAULTS = { adblock: true, autonow: true, lyrics: true, alwaysTranscribe: false, calm: false, snow: false, top: false, login: false, ytmInApp: false, ytmAck: false };
+const OPT_DEFAULTS = { adblock: true, autonow: true, lyrics: true, alwaysTranscribe: false, calm: false, snow: false, top: false, login: false, ytInApp: true, ytmInApp: false, ytmAck: false };
 const opt = (name) => {
   const saved = localStorage.getItem('opt-' + name);
   return saved === null ? OPT_DEFAULTS[name] : saved === 'on';
@@ -97,19 +97,32 @@ const appShell = $('app-shell');
 function updateNav() {
   const activeView = stage.dataset.view;
   const isHome = activeView === 'empty' || activeView === 'now';
+  const isYt = activeView === 'yt';
   const isMusic = activeView === 'web' || activeView === 'ytm' || activeView === 'ytm-signin';
   for (const b of document.querySelectorAll('.nav-item[data-nav]')) {
-    const on = b.dataset.nav === 'home' ? isHome : b.dataset.nav === 'web' ? isMusic : b.dataset.nav === activeView;
+    const on = b.dataset.nav === 'home'
+      ? isHome
+      : b.dataset.nav === 'yt'
+        ? isYt
+        : b.dataset.nav === 'web'
+          ? isMusic
+          : b.dataset.nav === activeView;
     b.classList.toggle('active', on);
   }
   const webBtn = $('nav-web');
   if (webBtn) {
     webBtn.title = opt('ytmInApp') ? 'In-App YouTube Music' : 'Web Player (YouTube Music)';
   }
+  const ytBtn = $('nav-yt');
+  if (ytBtn) {
+    ytBtn.title = opt('ytInApp') ? 'YouTube' : 'YouTube (Web)';
+  }
   if (address) {
-    address.placeholder = (opt('ytmInApp') && opt('ytmAck'))
-      ? 'Search YouTube Music or paste a link…'
-      : 'Paste a link or search a song…';
+    address.placeholder = activeView === 'yt'
+      ? 'Search YouTube or paste a link…'
+      : (opt('ytmInApp') && opt('ytmAck'))
+        ? 'Search YouTube Music or paste a link…'
+        : 'Paste a link or search a song…';
   }
   syncShaderPause();
 }
@@ -171,7 +184,9 @@ function setTrack(info) {
   if (art) $('now-art').src = art;
   $('now-bg').style.backgroundImage = art ? `url(${JSON.stringify(art)})` : '';
   if ($('ytm-bg')) $('ytm-bg').style.backgroundImage = art ? `url(${JSON.stringify(art)})` : '';
+  if ($('yt-bg') && isYouTubeTrack(info)) $('yt-bg').style.backgroundImage = art ? `url(${JSON.stringify(art)})` : '';
   if (typeof syncYtmMini === 'function') syncYtmMini();
+  if (typeof syncYtMini === 'function') syncYtMini();
   $('now-page').hidden = source !== 'web';
   $('now-page').textContent = opt('ytmInApp') ? 'Music' : 'Source';
   $('loop').hidden = false;
@@ -224,6 +239,12 @@ function control(action, time) {
   }
 }
 
+function isYouTubeTrack(info = track) {
+  if (stage.dataset.view === 'yt' && source === 'web') return true;
+  const h = (info && info.host) || '';
+  return /^(www\.|m\.)?youtube\.com$/i.test(h);
+}
+
 const MUSIC_SITES = /^(music\.youtube\.com|open\.spotify\.com|www\.deezer\.com)$/;
 window.boost.onTrack((info) => {
   if (info.via !== source) {
@@ -235,12 +256,12 @@ window.boost.onTrack((info) => {
     source = 'chrome';
     track = null;
     setTrack({ ...info, at: performance.now() });
-    if (opt('autonow')) setView('now');
+    if (opt('autonow') && !isYouTubeTrack(info)) setView('now');
     return;
   }
   const fresh = setTrack({ ...info, at: performance.now() });
-  // Picking a song on a music site jumps to Now Playing; autoplay moving on doesn't yank you.
-  if (fresh && info.clicked && (source === 'chrome' || MUSIC_SITES.test(info.host)) && opt('autonow')) setView('now');
+  // Picking a song on a music site jumps to Now Playing; YouTube stays in the YouTube client (no lyrics).
+  if (fresh && info.clicked && !isYouTubeTrack(info) && (source === 'chrome' || MUSIC_SITES.test(info.host)) && opt('autonow')) setView('now');
 });
 
 // ---------- link to your real Chrome ----------
@@ -264,9 +285,27 @@ function toUrl(text) {
 function openLink(text) {
   const raw = String(text || '').trim();
   if (!raw) return;
+  const isDirectUrl = /^https?:\/\//i.test(raw) || /^spotify:/i.test(raw) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(raw);
+
+  // Route YouTube URLs (and searches while in YouTube) into the native In-App YouTube client
+  if (opt('ytInApp')) {
+    if (/^https?:\/\/(www\.|m\.)?youtube\.com\/?$/i.test(raw)) {
+      openYtView();
+      return;
+    }
+    const ytDirectVid = /^https?:\/\/(?:(?:www\.|m\.)?youtube\.com\/watch\?[^#]*\bv=|youtu\.be\/)([A-Za-z0-9_-]{11})/i.exec(raw);
+    if (ytDirectVid && !/^https?:\/\/music\.youtube\.com/i.test(raw)) {
+      watchYtVideo({ videoId: ytDirectVid[1] });
+      return;
+    }
+    if (!isDirectUrl && stage.dataset.view === 'yt') {
+      openYtSearch(raw);
+      return;
+    }
+  }
+
   // When In-App YouTube Music is enabled, searches & YouTube Music links stay inside the native player
   if (opt('ytmInApp') && opt('ytmAck')) {
-    const isDirectUrl = /^https?:\/\//i.test(raw) || /^spotify:/i.test(raw) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(raw);
     if (!isDirectUrl) {
       openYtmSearch(raw);
       return;
@@ -281,6 +320,10 @@ function openLink(text) {
       openYtmView();
       return;
     }
+  }
+  if (!isDirectUrl && opt('ytInApp')) {
+    openYtSearch(raw);
+    return;
   }
   const url = toUrl(raw);
   if (!url) return;
@@ -308,7 +351,22 @@ $('go-form').addEventListener('submit', (e) => {
 for (const b of document.querySelectorAll('[data-url]')) {
   b.addEventListener('click', () => openLink(b.dataset.url));
 }
-$('nav-home').addEventListener('click', () => setView(track ? 'now' : 'empty', true));
+$('nav-home').addEventListener('click', () => {
+  if (track && isYouTubeTrack() && opt('ytInApp')) {
+    openYtView();
+    return;
+  }
+  setView(track ? 'now' : 'empty', true);
+});
+if ($('nav-yt')) {
+  $('nav-yt').addEventListener('click', () => {
+    if (opt('ytInApp')) {
+      openYtView();
+      return;
+    }
+    openLink('https://www.youtube.com/');
+  });
+}
 $('nav-web').addEventListener('click', () => {
   if (opt('ytmInApp') && opt('ytmAck')) {
     openYtmView();
@@ -320,7 +378,9 @@ $('nav-web').addEventListener('click', () => {
 $('back').addEventListener('click', () => {
   if (stage.dataset.view === 'settings') toggleSettings();
   else if (stage.dataset.view === 'ytm-signin') setView(ytmSigninReturnView || 'ytm', true);
-  else if (stage.dataset.view === 'ytm' && ytmPlaylistStack) {
+  else if (stage.dataset.view === 'yt' && ytWatchVideoId) {
+    exitYtWatch();
+  } else if (stage.dataset.view === 'ytm' && ytmPlaylistStack) {
     ytmPlaylistStack = null;
     renderYtmTab();
   } else if (stage.dataset.view === 'now' && source === 'web') {
@@ -434,6 +494,8 @@ function setLooping(on) {
   local.loop = looping;
   $('loop').setAttribute('aria-pressed', String(looping));
   if ($('ytm-mini-loop')) $('ytm-mini-loop').setAttribute('aria-pressed', String(looping));
+  if ($('yt-mini-loop')) $('yt-mini-loop').setAttribute('aria-pressed', String(looping));
+  if ($('yt-watch-loop')) $('yt-watch-loop').setAttribute('aria-pressed', String(looping));
   window.boost.control('loop', looping ? 1 : 0, 'all');
   showStatus(looping ? 'Looping current song.' : 'Loop off.');
 }
@@ -582,6 +644,12 @@ function renderLyricsList(lines, timed, skipTranslate = false) {
 const lyricsCache = new Map();
 
 async function loadLyrics() {
+  if (isYouTubeTrack()) {
+    onlineLyrics = null;
+    showingTranscript = false;
+    lyricsNote('Lyrics are disabled for YouTube.', true);
+    return;
+  }
   const mine = track.key;
 
   // Option: skip online lookup and always transcribe locally
@@ -1256,11 +1324,12 @@ function draw() {
   }
 
   if (activeNow) drawNowPlaying(clipping);
-  else if (stage.dataset.view === 'ytm') {
+  else if (stage.dataset.view === 'ytm' || stage.dataset.view === 'yt') {
     const low = meter.bars.length ? meter.bars.slice(0, 8).reduce((a, b) => a + b, 0) / (8 * 255) : 0;
     bass += (low - bass) * (low > bass ? 0.5 : 0.12);
     if (shaderBg) shaderBg.setBass(opt('calm') ? 0 : bass);
     if ($('ytm-mini-play')) setText($('ytm-mini-play'), isPaused() ? '▶' : '❚❚');
+    if ($('yt-mini-play')) setText($('yt-mini-play'), isPaused() ? '▶' : '❚❚');
   } else if (shaderBg) shaderBg.setBass(0);
   drawRaf = requestAnimationFrame(draw);
 }
@@ -1623,10 +1692,13 @@ function syncYtmMini() {
   rescanSnowSoon();
 }
 
+let activeEngineHost = '';
+
 async function ensureYtmEngine() {
   if (!window.boost.ytmInit) return;
-  if (!ytmEngineBooted) {
+  if (!ytmEngineBooted || activeEngineHost !== 'ytm') {
     ytmEngineBooted = true;
+    activeEngineHost = 'ytm';
     await window.boost.ytmInit();
   }
   const st = await window.boost.ytmAuthState();
@@ -1637,15 +1709,23 @@ function applyYtmAuth(next) {
   const wasSignedIn = ytmAuth.signedIn;
   ytmAuth = { ...ytmAuth, ...(next || {}) };
   renderYtmSettingsUi();
+  if (typeof renderYtSettingsUi === 'function') renderYtSettingsUi();
   if (ytmAuth.signedIn && !wasSignedIn) {
     ytmHomeCache = null;
     ytmLibraryCache = null;
+    ytHomeCache = null;
+    ytSubsCache = null;
+    ytLibraryCache = null;
     if (stage.dataset.view === 'ytm-signin') {
-      showStatus(`Signed in${ytmAuth.name ? ` as ${ytmAuth.name}` : ''} — In-App YouTube Music is ready.`);
-      setView('ytm', true);
-      renderYtmTab(true);
+      const target = ytmSigninReturnView === 'yt' ? 'yt' : 'ytm';
+      showStatus(`Signed in${ytmAuth.name ? ` as ${ytmAuth.name}` : ''} — ready.`);
+      setView(target, true);
+      if (target === 'yt') renderYtTab(true);
+      else renderYtmTab(true);
     } else if (stage.dataset.view === 'ytm') {
       renderYtmTab(true);
+    } else if (stage.dataset.view === 'yt' && !ytWatchVideoId) {
+      renderYtTab(true);
     }
   }
   rescanSnowSoon();
@@ -2179,6 +2259,580 @@ renderYtmSettingsUi();
 if (opt('ytmInApp') && opt('ytmAck')) {
   setTimeout(() => ensureYtmEngine(), 700);
 }
+
+// ---------- In-App YouTube Client (Home, Subscriptions, Library, Search, Watch Stage — Lyrics Disabled) ----------
+let ytTab = 'home';
+let ytHomeCache = null;
+let ytSubsCache = null;
+let ytLibraryCache = null;
+let ytSearchQuery = '';
+let ytSearchCache = null;
+let ytWatchVideoId = '';
+let ytWatchMeta = null;
+let ytTheater = false;
+let ytLastNonSearchTab = 'home';
+let ytSearchDebounce = 0;
+
+const ytBody = $('yt-body');
+const ytToggle = $('set-yt-inapp');
+
+function renderYtSettingsUi() {
+  if (ytToggle) ytToggle.setAttribute('aria-checked', String(opt('ytInApp')));
+  const userName = $('yt-user-name');
+  const userAvatar = $('yt-user-avatar');
+  if (userName) userName.textContent = ytmAuth.signedIn ? (ytmAuth.name || ytmAuth.handle || 'YouTube') : 'Sign in';
+  if (userAvatar) {
+    if (ytmAuth.signedIn && ytmAuth.avatar && /^https:\/\//.test(ytmAuth.avatar)) {
+      userAvatar.src = ytmAuth.avatar;
+      userAvatar.hidden = false;
+    } else {
+      userAvatar.hidden = true;
+    }
+  }
+}
+
+function syncYtMini() {
+  const mini = $('yt-mini');
+  if (!mini) return;
+  const showingWatch = stage.dataset.view === 'yt' && Boolean(ytWatchVideoId);
+  if (!track || !isYouTubeTrack() || showingWatch) {
+    mini.hidden = true;
+    return;
+  }
+  mini.hidden = false;
+  setText($('yt-mini-title'), track.title || '');
+  setText($('yt-mini-channel'), track.artist || '');
+  setText($('yt-mini-play'), isPaused() ? '▶' : '❚❚');
+  const thumbEl = $('yt-mini-thumb');
+  const art = /^https:\/\//.test(track.art || '') ? track.art : '';
+  if (thumbEl) {
+    thumbEl.hidden = !art;
+    if (art) thumbEl.src = art;
+  }
+  if ($('yt-bg') && art) $('yt-bg').style.backgroundImage = `url(${JSON.stringify(art)})`;
+  rescanSnowSoon();
+}
+
+async function ensureYtEngine() {
+  if (!window.boost.ytInit) return;
+  if (activeEngineHost !== 'yt') {
+    activeEngineHost = 'yt';
+    await window.boost.ytInit();
+  }
+  const st = await window.boost.ytmAuthState();
+  if (st) {
+    applyYtmAuth(st);
+    renderYtSettingsUi();
+  }
+}
+
+async function ytRpcWithRetry(action, payload = {}, tries = 6) {
+  for (let i = 0; i < tries; i++) {
+    const res = await window.boost.ytRpc(action, payload);
+    if (res && !res.error) return res;
+    const msg = (res && res.error) || '';
+    if (/still starting|still loading|Not on YouTube/i.test(msg) && i < tries - 1) {
+      await new Promise((r) => setTimeout(r, 850));
+      continue;
+    }
+    return res || { error: 'No response from YouTube engine' };
+  }
+}
+
+function startYtSignin() {
+  ytmSigninReturnView = 'yt';
+  activeEngineHost = 'yt';
+  stage.dataset.ytWatch = '0';
+  setView('ytm-signin', true);
+  requestAnimationFrame(async () => {
+    if (!window.boost.ytSignin) return;
+    const res = await window.boost.ytSignin();
+    if (res && res.error) showStatus(`Sign-in error: ${res.error}`);
+  });
+}
+
+async function openYtView() {
+  if (!opt('ytInApp')) {
+    openLink('https://www.youtube.com/');
+    return;
+  }
+  setView('yt', true);
+  stage.dataset.ytWatch = ytWatchVideoId ? '1' : '0';
+  renderYtSettingsUi();
+  syncYtMini();
+  await ensureYtEngine();
+  if (ytWatchVideoId) {
+    renderYtWatchView();
+    if (window.boost.syncBounds) requestAnimationFrame(() => window.boost.syncBounds(true));
+  } else {
+    renderYtTab();
+  }
+}
+
+async function openYtSearch(query) {
+  ytSearchQuery = String(query || '').trim();
+  ytTab = 'search';
+  ytWatchVideoId = '';
+  stage.dataset.ytWatch = '0';
+  if ($('yt-search-input')) $('yt-search-input').value = ytSearchQuery;
+  if ($('yt-search-clear')) $('yt-search-clear').hidden = !ytSearchQuery;
+  await openYtView();
+  ytSearchCache = null;
+  renderYtTab(true);
+}
+
+function exitYtWatch() {
+  ytWatchVideoId = '';
+  stage.dataset.ytWatch = '0';
+  if (window.boost.syncBounds) window.boost.syncBounds(true);
+  renderYtTab();
+  syncYtMini();
+}
+
+function buildYtVideoCard(v) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'yt-card';
+
+  const thumbWrap = document.createElement('div');
+  thumbWrap.className = 'yt-thumb';
+  if (v.thumb && /^https:\/\//.test(v.thumb)) {
+    const img = document.createElement('img');
+    img.src = v.thumb;
+    img.alt = '';
+    img.loading = 'lazy';
+    thumbWrap.appendChild(img);
+  }
+  if (v.duration) {
+    const dur = document.createElement('span');
+    dur.className = 'yt-dur' + (v.isLive ? ' live' : '');
+    dur.textContent = v.duration;
+    thumbWrap.appendChild(dur);
+  }
+  const playDot = document.createElement('span');
+  playDot.className = 'yt-card-play';
+  playDot.textContent = '▶';
+  thumbWrap.appendChild(playDot);
+  btn.appendChild(thumbWrap);
+
+  const foot = document.createElement('div');
+  foot.className = 'yt-card-foot';
+  if (v.channelAvatar && /^https:\/\//.test(v.channelAvatar)) {
+    const av = document.createElement('img');
+    av.className = 'yt-ch-avatar';
+    av.src = v.channelAvatar;
+    av.alt = '';
+    av.loading = 'lazy';
+    foot.appendChild(av);
+  }
+  const meta = document.createElement('div');
+  meta.className = 'yt-card-meta';
+  const title = document.createElement('span');
+  title.className = 'yt-card-title';
+  title.textContent = v.title || 'Untitled';
+  const sub = document.createElement('span');
+  sub.className = 'yt-card-sub';
+  sub.textContent = [v.channel, v.views, v.published].filter(Boolean).join(' · ');
+  meta.append(title, sub);
+  foot.appendChild(meta);
+  btn.appendChild(foot);
+
+  btn.addEventListener('click', () => watchYtVideo(v));
+  return btn;
+}
+
+function renderYtWatchView() {
+  if (!ytBody) return;
+  ytBody.innerHTML = '';
+  ytBody.scrollTop = 0;
+
+  const bar = document.createElement('div');
+  bar.className = 'yt-watch-bar';
+
+  const backBtn = document.createElement('button');
+  backBtn.type = 'button';
+  backBtn.className = 'ghost-pill';
+  backBtn.textContent = '← Back to feed';
+  backBtn.addEventListener('click', exitYtWatch);
+
+  const actions = document.createElement('div');
+  actions.className = 'yt-watch-bar-actions';
+
+  const theaterBtn = document.createElement('button');
+  theaterBtn.type = 'button';
+  theaterBtn.className = 'ghost-pill';
+  theaterBtn.textContent = ytTheater ? 'Default view' : 'Theater';
+  theaterBtn.addEventListener('click', () => {
+    ytTheater = !ytTheater;
+    const layout = ytBody.querySelector('.yt-watch-layout');
+    if (layout) layout.classList.toggle('theater', ytTheater);
+    theaterBtn.textContent = ytTheater ? 'Default view' : 'Theater';
+    if (window.boost.syncBounds) requestAnimationFrame(() => window.boost.syncBounds(true));
+  });
+
+  const loopBtn = document.createElement('button');
+  loopBtn.id = 'yt-watch-loop';
+  loopBtn.type = 'button';
+  loopBtn.className = 'ghost-pill';
+  loopBtn.setAttribute('aria-pressed', String(looping));
+  loopBtn.textContent = 'Loop';
+  loopBtn.addEventListener('click', () => setLooping(!looping));
+
+  actions.append(theaterBtn, loopBtn);
+  bar.append(backBtn, actions);
+  ytBody.appendChild(bar);
+
+  const layout = document.createElement('div');
+  layout.className = 'yt-watch-layout' + (ytTheater ? ' theater' : '');
+
+  const mainCol = document.createElement('div');
+  mainCol.className = 'yt-watch-main';
+
+  const slot = document.createElement('div');
+  slot.id = 'yt-video-slot';
+  slot.className = 'yt-video-slot';
+  const hint = document.createElement('div');
+  hint.className = 'yt-video-slot-hint';
+  hint.textContent = 'Loading YouTube player…';
+  slot.appendChild(hint);
+  mainCol.appendChild(slot);
+
+  const info = document.createElement('div');
+  info.className = 'yt-info-card';
+  const titleEl = document.createElement('h2');
+  titleEl.className = 'yt-watch-title';
+  titleEl.textContent = (ytWatchMeta && ytWatchMeta.title) || (track && track.title) || 'Loading…';
+  info.appendChild(titleEl);
+
+  const metaRow = document.createElement('div');
+  metaRow.className = 'yt-watch-meta-row';
+  const chWrap = document.createElement('div');
+  chWrap.className = 'yt-watch-channel';
+  if (ytWatchMeta && ytWatchMeta.channelAvatar && /^https:\/\//.test(ytWatchMeta.channelAvatar)) {
+    const av = document.createElement('img');
+    av.src = ytWatchMeta.channelAvatar;
+    av.alt = '';
+    chWrap.appendChild(av);
+  }
+  const chText = document.createElement('div');
+  const chName = document.createElement('div');
+  chName.className = 'yt-watch-ch-name';
+  chName.textContent = (ytWatchMeta && ytWatchMeta.channel) || (track && track.artist) || '';
+  chText.appendChild(chName);
+  if (ytWatchMeta && ytWatchMeta.subscribers) {
+    const chSubs = document.createElement('div');
+    chSubs.className = 'yt-watch-ch-subs';
+    chSubs.textContent = ytWatchMeta.subscribers;
+    chText.appendChild(chSubs);
+  }
+  chWrap.appendChild(chText);
+
+  const stats = document.createElement('div');
+  stats.className = 'yt-watch-stats';
+  stats.textContent = ytWatchMeta ? [ytWatchMeta.views, ytWatchMeta.date].filter(Boolean).join(' · ') : '';
+  metaRow.append(chWrap, stats);
+  info.appendChild(metaRow);
+
+  if (ytWatchMeta && ytWatchMeta.description) {
+    const desc = document.createElement('p');
+    desc.className = 'yt-watch-desc';
+    desc.textContent = ytWatchMeta.description;
+    desc.title = 'Click to expand or collapse description';
+    desc.addEventListener('click', () => desc.classList.toggle('expanded'));
+    info.appendChild(desc);
+  }
+  mainCol.appendChild(info);
+  layout.appendChild(mainCol);
+
+  const upNext = document.createElement('div');
+  upNext.className = 'yt-upnext';
+  const upHead = document.createElement('div');
+  upHead.className = 'yt-upnext-head';
+  upHead.textContent = 'Up Next';
+  upNext.appendChild(upHead);
+
+  const related = (ytWatchMeta && ytWatchMeta.related) || [];
+  if (!related.length) {
+    const loading = document.createElement('div');
+    loading.className = 'yt-card-sub';
+    loading.textContent = ytWatchMeta ? 'No related videos.' : 'Loading Up Next…';
+    upNext.appendChild(loading);
+  } else {
+    for (const rv of related) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'yt-upnext-card';
+      const th = document.createElement('div');
+      th.className = 'yt-upnext-thumb';
+      if (rv.thumb && /^https:\/\//.test(rv.thumb)) {
+        const img = document.createElement('img');
+        img.src = rv.thumb;
+        img.alt = '';
+        img.loading = 'lazy';
+        th.appendChild(img);
+      }
+      if (rv.duration) {
+        const d = document.createElement('span');
+        d.className = 'yt-dur' + (rv.isLive ? ' live' : '');
+        d.textContent = rv.duration;
+        th.appendChild(d);
+      }
+      const rm = document.createElement('div');
+      rm.className = 'yt-upnext-meta';
+      const rt = document.createElement('span');
+      rt.className = 'yt-upnext-title';
+      rt.textContent = rv.title;
+      const rs = document.createElement('span');
+      rs.className = 'yt-upnext-sub';
+      rs.textContent = [rv.channel, rv.views].filter(Boolean).join(' · ');
+      rm.append(rt, rs);
+      card.append(th, rm);
+      card.addEventListener('click', () => watchYtVideo(rv));
+      upNext.appendChild(card);
+    }
+  }
+  layout.appendChild(upNext);
+  ytBody.appendChild(layout);
+
+  if (window.boost.syncBounds) {
+    requestAnimationFrame(() => window.boost.syncBounds(true));
+    setTimeout(() => window.boost.syncBounds(true), 120);
+  }
+  rescanSnowSoon();
+}
+
+async function watchYtVideo(item) {
+  if (!item || !item.videoId) return;
+  local.pause();
+  window.boost.pause('chrome');
+  source = 'web';
+  hasWeb = true;
+  ytWatchVideoId = item.videoId;
+  ytWatchMeta = {
+    videoId: item.videoId,
+    title: item.title || '',
+    channel: item.channel || '',
+    channelAvatar: item.channelAvatar || '',
+    views: item.views || '',
+    date: item.published || '',
+    description: '',
+    related: [],
+  };
+  if ($('yt-bg') && item.thumb) $('yt-bg').style.backgroundImage = `url(${JSON.stringify(item.thumb)})`;
+  setView('yt', true);
+  stage.dataset.ytWatch = '1';
+  syncYtMini();
+  renderYtWatchView();
+  await ensureYtEngine();
+  const res = await ytRpcWithRetry('yt_watch', { videoId: item.videoId });
+  if (res && !res.error && ytWatchVideoId === item.videoId) {
+    ytWatchMeta = { ...ytWatchMeta, ...res };
+    renderYtWatchView();
+  } else if (res && res.error) {
+    showStatus(`Could not load video: ${res.error}`);
+  }
+}
+
+async function renderYtTab(force = false) {
+  if (!ytBody) return;
+  for (const b of document.querySelectorAll('.yt-tab[data-yt-tab]')) {
+    const on = b.dataset.ytTab === ytTab && !ytWatchVideoId;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+  if (ytWatchVideoId) {
+    renderYtWatchView();
+    return;
+  }
+
+  const showMsg = (msg, withSignIn = false) => {
+    ytBody.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'yt-empty';
+    const p = document.createElement('p');
+    p.textContent = msg;
+    box.appendChild(p);
+    if (withSignIn) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-volt';
+      btn.textContent = 'Sign in with Google';
+      btn.addEventListener('click', startYtSignin);
+      box.appendChild(btn);
+    }
+    ytBody.appendChild(box);
+  };
+
+  const renderGrid = (videos, emptyMsg) => {
+    ytBody.innerHTML = '';
+    if (!videos || !videos.length) {
+      showMsg(emptyMsg);
+      return;
+    }
+    const grid = document.createElement('div');
+    grid.className = 'yt-grid';
+    for (const v of videos) grid.appendChild(buildYtVideoCard(v));
+    ytBody.appendChild(grid);
+    rescanSnowSoon();
+  };
+
+  if (ytTab === 'home') {
+    if (!ytHomeCache || force) {
+      showMsg('Loading YouTube Home…');
+      const res = await ytRpcWithRetry('yt_home');
+      if (res && res.error) return showMsg(`Could not load Home: ${res.error}`);
+      ytHomeCache = res;
+    }
+    renderGrid(ytHomeCache && ytHomeCache.videos, 'No videos found. Try searching above.');
+  } else if (ytTab === 'subs') {
+    if (!ytSubsCache || force) {
+      showMsg('Loading Subscriptions…');
+      const res = await ytRpcWithRetry('yt_subs');
+      if (res && res.error) return showMsg(`Could not load Subscriptions: ${res.error}`);
+      ytSubsCache = res;
+    }
+    if (ytSubsCache && ytSubsCache.requiresSignIn) {
+      return showMsg('Sign in with your Google account to see your Subscriptions.', true);
+    }
+    renderGrid(ytSubsCache && ytSubsCache.videos, 'No recent subscription videos.');
+  } else if (ytTab === 'library') {
+    if (!ytLibraryCache || force) {
+      showMsg('Loading Watch History…');
+      const res = await ytRpcWithRetry('yt_library');
+      if (res && res.error) return showMsg(`Could not load Library: ${res.error}`);
+      ytLibraryCache = res;
+    }
+    if (ytLibraryCache && ytLibraryCache.requiresSignIn) {
+      return showMsg('Sign in with your Google account to see your Watch History.', true);
+    }
+    renderGrid(ytLibraryCache && ytLibraryCache.videos, 'Your Watch History is empty.');
+  } else if (ytTab === 'search') {
+    if (!ytSearchQuery) {
+      showMsg('Type in the search bar above to search YouTube.');
+      return;
+    }
+    if (!ytSearchCache || force) {
+      showMsg(`Searching YouTube for "${ytSearchQuery}"…`);
+      const res = await ytRpcWithRetry('yt_search', { query: ytSearchQuery });
+      if (res && res.error) return showMsg(`Search failed: ${res.error}`);
+      ytSearchCache = res;
+    }
+    renderGrid(ytSearchCache && ytSearchCache.videos, `No results for "${ytSearchQuery}".`);
+  }
+}
+
+if (ytToggle) {
+  ytToggle.addEventListener('click', () => {
+    const next = !opt('ytInApp');
+    setOpt('ytInApp', next);
+    renderYtSettingsUi();
+    updateNav();
+  });
+}
+
+for (const b of document.querySelectorAll('.yt-tab[data-yt-tab]')) {
+  b.addEventListener('click', () => {
+    ytTab = b.dataset.ytTab;
+    if (ytTab !== 'search') ytLastNonSearchTab = ytTab;
+    ytWatchVideoId = '';
+    stage.dataset.ytWatch = '0';
+    if (window.boost.syncBounds) window.boost.syncBounds(true);
+    renderYtTab();
+    syncYtMini();
+  });
+}
+
+if ($('yt-refresh')) {
+  $('yt-refresh').addEventListener('click', () => {
+    if (ytWatchVideoId) {
+      watchYtVideo({ videoId: ytWatchVideoId, title: ytWatchMeta && ytWatchMeta.title });
+      return;
+    }
+    if (ytTab === 'home') ytHomeCache = null;
+    else if (ytTab === 'subs') ytSubsCache = null;
+    else if (ytTab === 'library') ytLibraryCache = null;
+    else if (ytTab === 'search') ytSearchCache = null;
+    renderYtTab(true);
+  });
+}
+
+if ($('yt-user-btn')) {
+  $('yt-user-btn').addEventListener('click', () => {
+    if (!ytmAuth.signedIn) startYtSignin();
+    else setView('settings', true);
+  });
+}
+
+function runInlineYtSearch(q, immediate = false) {
+  clearTimeout(ytSearchDebounce);
+  const clean = String(q || '').trim();
+  if ($('yt-search-clear')) $('yt-search-clear').hidden = !clean;
+  if (!clean) {
+    ytSearchQuery = '';
+    ytSearchCache = null;
+    if (ytTab === 'search' && !ytWatchVideoId) {
+      ytTab = ytLastNonSearchTab || 'home';
+      renderYtTab();
+    }
+    return;
+  }
+  const exec = () => {
+    if (ytTab !== 'search') ytLastNonSearchTab = ytTab;
+    ytTab = 'search';
+    ytWatchVideoId = '';
+    stage.dataset.ytWatch = '0';
+    if (window.boost.syncBounds) window.boost.syncBounds(true);
+    ytSearchQuery = clean;
+    ytSearchCache = null;
+    renderYtTab(true);
+    syncYtMini();
+  };
+  if (immediate) exec();
+  else ytSearchDebounce = setTimeout(exec, 360);
+}
+
+if ($('yt-search-form')) {
+  $('yt-search-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    runInlineYtSearch($('yt-search-input').value, true);
+  });
+}
+if ($('yt-search-input')) {
+  $('yt-search-input').addEventListener('input', () => {
+    runInlineYtSearch($('yt-search-input').value, false);
+  });
+}
+if ($('yt-search-clear')) {
+  $('yt-search-clear').addEventListener('click', () => {
+    if ($('yt-search-input')) {
+      $('yt-search-input').value = '';
+      $('yt-search-input').focus();
+    }
+    runInlineYtSearch('', true);
+  });
+}
+if (ytBody) {
+  ytBody.addEventListener('scroll', () => rescanSnowSoon(), { passive: true });
+}
+const reopenYtWatch = () => {
+  const m = /[?&]v=([A-Za-z0-9_-]{11})/.exec((track && track.url) || '');
+  const vid = ytWatchVideoId || (ytWatchMeta && ytWatchMeta.videoId) || (m && m[1]) || '';
+  if (vid) {
+    ytWatchVideoId = vid;
+    stage.dataset.ytWatch = '1';
+    setView('yt', true);
+    renderYtWatchView();
+    syncYtMini();
+  }
+};
+if ($('yt-mini-open')) $('yt-mini-open').addEventListener('click', reopenYtWatch);
+if ($('yt-mini-watch')) $('yt-mini-watch').addEventListener('click', reopenYtWatch);
+if ($('yt-mini-prev')) $('yt-mini-prev').addEventListener('click', () => control('prev'));
+if ($('yt-mini-play')) $('yt-mini-play').addEventListener('click', () => control('toggle'));
+if ($('yt-mini-next')) $('yt-mini-next').addEventListener('click', () => control('next'));
+if ($('yt-mini-loop')) $('yt-mini-loop').addEventListener('click', () => setLooping(!looping));
+
+renderYtSettingsUi();
 
 // Files and links opened from the desktop ("Open with BLOWOUT", or `blowout song.mp3`)
 window.boost.onOpened(({ file, url }) => (file ? openFile(file) : openLink(url)));

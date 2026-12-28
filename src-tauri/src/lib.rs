@@ -497,6 +497,46 @@ async fn ytm_rpc(
         .await
 }
 
+#[tauri::command]
+async fn yt_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let hidden_bounds = Bounds {
+        x: 0.0,
+        y: 0.0,
+        width: 480.0,
+        height: 320.0,
+        visible: false,
+    };
+    if let Some(wv) = app.get_webview("player") {
+        let _guard = state.player_lock.lock().await;
+        apply_player_bounds(&wv, &hidden_bounds);
+        let _ = wv.eval("if (location.host !== 'www.youtube.com') location.href = 'https://www.youtube.com/';");
+        return Ok(());
+    }
+    open_or_navigate_player(&app, &state, "https://www.youtube.com/".to_string(), hidden_bounds).await
+}
+
+#[tauri::command]
+async fn yt_signin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    bounds: Bounds,
+) -> Result<(), String> {
+    let url = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F".to_string();
+    open_or_navigate_player(&app, &state, url, bounds).await
+}
+
+#[tauri::command]
+async fn yt_rpc(
+    state: State<'_, AppState>,
+    action: String,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    state
+        .hub
+        .ytm_request(&action, payload.unwrap_or_else(|| json!({})))
+        .await
+}
+
 fn apply_player_bounds(wv: &tauri::Webview, bounds: &Bounds) {
     if bounds.visible && bounds.width > 10.0 && bounds.height > 10.0 {
         let _ = wv.set_position(LogicalPosition::new(bounds.x, bounds.y));
@@ -632,6 +672,9 @@ pub fn run() {
             ytm_signout,
             ytm_auth_state,
             ytm_rpc,
+            yt_init,
+            yt_signin,
+            yt_rpc,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BLOWOUT");

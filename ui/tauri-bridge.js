@@ -246,12 +246,36 @@
     return btoa(bin);
   }
 
-  // ---------- Native Child WebView2 Proxy for `#view` ----------
+  // ---------- Native Child WebView2 Proxy for `#view` & `#yt-video-slot` ----------
   function getStageBounds() {
     const stage = document.getElementById('stage');
     if (!stage) return { x: 0, y: 0, width: 1, height: 1, visible: false };
     const r = stage.getBoundingClientRect();
     const viewMode = stage.dataset.view;
+    if (viewMode === 'yt' && stage.dataset.ytWatch === '1') {
+      const slot = document.getElementById('yt-video-slot');
+      const body = document.getElementById('yt-body');
+      if (slot && !slot.hidden) {
+        const sr = slot.getBoundingClientRect();
+        const clip = body ? body.getBoundingClientRect() : r;
+        const left = Math.max(sr.left, clip.left);
+        const top = Math.max(sr.top, clip.top);
+        const right = Math.min(sr.right, clip.right);
+        const bottom = Math.min(sr.bottom, clip.bottom);
+        const w = Math.round(right - left);
+        const h = Math.round(bottom - top);
+        if (w > 40 && h > 40) {
+          return {
+            x: Math.round(left),
+            y: Math.round(top),
+            width: w,
+            height: h,
+            visible: true,
+          };
+        }
+      }
+      return { x: 0, y: 0, width: 1, height: 1, visible: false };
+    }
     const isSignin = viewMode === 'ytm-signin';
     const topOffset = isSignin ? 52 : 0;
     return {
@@ -264,8 +288,12 @@
   }
 
   let boundsTimer = 0;
-  function syncBounds() {
+  function syncBounds(immediate = false) {
     clearTimeout(boundsTimer);
+    if (immediate) {
+      invoke('web_bounds', { bounds: getStageBounds() }).catch(() => {});
+      return;
+    }
     boundsTimer = setTimeout(() => {
       invoke('web_bounds', { bounds: getStageBounds() }).catch(() => {});
     }, 16);
@@ -291,9 +319,14 @@
     viewEl.goBack = () => { invoke('web_back').catch(() => {}); };
     viewEl.getURL = () => currentUrl;
 
-    new ResizeObserver(syncBounds).observe(stage);
-    new MutationObserver(syncBounds).observe(stage, { attributes: true, attributeFilter: ['data-view'] });
-    window.addEventListener('resize', syncBounds);
+    new ResizeObserver(() => syncBounds()).observe(stage);
+    new MutationObserver(() => syncBounds()).observe(stage, { attributes: true, attributeFilter: ['data-view', 'data-yt-watch'] });
+    window.addEventListener('resize', () => syncBounds());
+    const ytBody = document.getElementById('yt-body');
+    if (ytBody) {
+      ytBody.addEventListener('scroll', () => syncBounds(true), { passive: true });
+      new ResizeObserver(() => syncBounds()).observe(ytBody);
+    }
 
     listen('web:url', (ev) => {
       currentUrl = ev.payload || currentUrl;
@@ -380,5 +413,9 @@
     ytmAuthState: () => invoke('ytm_auth_state').catch(() => ({ signedIn: false, ready: false })),
     onYtmAuth: (cb) => { listen('ytm:auth', (e) => cb(e.payload)); },
     ytmRpc: (action, payload = {}) => invoke('ytm_rpc', { action, payload }).catch((err) => ({ error: String(err) })),
+    ytInit: () => invoke('yt_init').catch((err) => ({ error: String(err) })),
+    ytSignin: () => invoke('yt_signin', { bounds: getStageBounds() }).catch((err) => ({ error: String(err) })),
+    ytRpc: (action, payload = {}) => invoke('yt_rpc', { action, payload }).catch((err) => ({ error: String(err) })),
+    syncBounds: (immediate = false) => syncBounds(immediate),
   };
 })();

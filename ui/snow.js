@@ -31,6 +31,12 @@
     '.ytm-tab',
     '.ytm-search-box',
     '.ytm-pl-art',
+    '.yt-card',
+    '.yt-mini',
+    '.yt-tab',
+    '.yt-search-box',
+    '.yt-info-card',
+    '.yt-upnext-card',
   ].join(',');
 
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -159,7 +165,7 @@
         if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.15) continue;
 
         // Skip elements clipped outside a scrolled container (Settings cards, Lyrics, YTM scroll area)
-        const scrollParent = el.closest('.pane-settings, .lyrics, .ytm-body');
+        const scrollParent = el.closest('.pane-settings, .lyrics, .ytm-body, .yt-body');
         if (scrollParent) {
           const sr = scrollParent.getBoundingClientRect();
           if (r.top < sr.top + 8 || r.top > sr.bottom - 4) continue;
@@ -529,9 +535,9 @@
       raf = 0;
       if (!enabled || paused || document.hidden) return;
       raf = requestAnimationFrame(step);
-      if (lastTs && now - lastTs < 30) return;
 
-      const dt = lastTs ? clamp((now - lastTs) / 16.667, 0.4, 2.5) : 1;
+      // Run at the display's native refresh rate (60Hz / 120Hz / 144Hz / 240Hz+) with dt-normalized physics
+      const dt = lastTs ? clamp((now - lastTs) / 16.667, 0.05, 2.5) : 1;
       lastTs = now;
 
       scanSurfaces(false);
@@ -544,8 +550,9 @@
         }
         const rawVx = (cursor.x - cursor.lastX) / dt;
         const rawVy = (cursor.y - cursor.lastY) / dt;
-        cursor.vx = cursor.vx * 0.45 + clamp(rawVx, -18, 18) * 0.55;
-        cursor.vy = cursor.vy * 0.45 + clamp(rawVy, -18, 18) * 0.55;
+        const cKeep = Math.pow(0.45, dt);
+        cursor.vx = cursor.vx * cKeep + clamp(rawVx, -18, 18) * (1 - cKeep);
+        cursor.vy = cursor.vy * cKeep + clamp(rawVy, -18, 18) * (1 - cKeep);
         cursor.speed = Math.hypot(cursor.vx, cursor.vy);
 
         if (cursor.speed > 0.35) {
@@ -554,8 +561,9 @@
         cursor.lastX = cursor.x;
         cursor.lastY = cursor.y;
       } else {
-        cursor.vx *= 0.7;
-        cursor.vy *= 0.7;
+        const outDamp = Math.pow(0.7, dt);
+        cursor.vx *= outDamp;
+        cursor.vy *= outDamp;
         cursor.speed = 0;
       }
 
@@ -581,16 +589,16 @@
             const d = Math.sqrt(d2);
             const falloff = (1 - d / WAKE_R) * (1 - d / WAKE_R);
             const push = Math.min(1, cursor.speed / 12) * falloff;
-            // Gentle radial parting + slight drag in cursor direction
-            f.vx += ((dx / d) * 0.42 + cursor.vx * 0.045) * push;
-            f.vy += ((dy / d) * 0.22 + cursor.vy * 0.03) * push;
+            // Gentle radial parting + slight drag in cursor direction (scaled by dt)
+            f.vx += ((dx / d) * 0.42 + cursor.vx * 0.045) * push * dt;
+            f.vy += ((dy / d) * 0.22 + cursor.vy * 0.03) * push * dt;
           }
         }
 
         // Clamp and damp back to calm snowfall velocity
         f.vx = clamp(f.vx, -2.6, 2.6) * Math.pow(0.92, dt);
         f.vy = clamp(f.vy, -1.2, 2.8);
-        f.vy += (f.baseVy - f.vy) * 0.08 * dt;
+        f.vy += (f.baseVy - f.vy) * (1 - Math.pow(0.92, dt));
 
         const sway = Math.sin(timeSec * f.swayFreq + f.phase) * f.swayAmp;
         f.x += (f.vx + sway) * dt;
