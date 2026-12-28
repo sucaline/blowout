@@ -219,7 +219,7 @@ struct LyricsView: View {
             }
             controls
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Theme.surfaceLowest.ignoresSafeArea())
         .onReceive(tick) { now = $0 }
         .task(id: songKey) {
             if let t = browser.track {
@@ -230,25 +230,28 @@ struct LyricsView: View {
 
     private func color(for line: LyricLine) -> Color {
         if !lyrics.timed { return Color.white.opacity(0.85) }
-        return line.id == current ? Theme.yellow : Color.white.opacity(0.3)
+        return line.id == current ? Theme.accent : Color.white.opacity(0.32)
     }
 
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(browser.track?.title ?? "Nothing playing")
-                    .font(.system(size: 17, weight: .heavy))
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                 Text(browser.track?.artist ?? "")
                     .font(.system(size: 13))
-                    .foregroundColor(Color.white.opacity(0.6))
+                    .foregroundColor(Theme.textMuted)
                     .lineLimit(1)
             }
             Spacer()
-            Button("DONE") { dismiss() }
-                .font(.system(size: 13, weight: .heavy))
-                .foregroundColor(Theme.yellow)
+            Button("Done") { dismiss() }
+                .font(.system(size: 13.5, weight: .semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Theme.surfaceHigh, in: Capsule())
+                .foregroundColor(Theme.accent)
         }
         .padding(16)
     }
