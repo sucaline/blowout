@@ -171,34 +171,59 @@ final class YouTubeEngine: ObservableObject {
     // MARK: - Direct Stream Resolution (Native AVPlayer, Zero Ads, Zero WebKit)
 
     func resolveStream(videoId: String, preferVideo: Bool) async -> ResolvedStream? {
-        // Try IOS Innertube client first (returns direct HTTPS HLS/MP4 URLs without JS cipher)
-        let clients: [(name: String, version: String, ua: String)] = [
-            ("IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"),
-            ("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+        // Use verified mobile Innertube clients WITHOUT web cookies (sending web cookies/SAPISIDHASH
+        // to IOS/ANDROID_VR causes YouTube to reject the player request).
+        let clients: [(id: String, name: String, version: String, ua: String, clientObj: [String: Any])] = [
+            (
+                "5", "IOS", "20.10.4",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                [
+                    "clientName": "IOS",
+                    "clientVersion": "20.10.4",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "hl": "en",
+                    "gl": "US",
+                ]
+            ),
+            (
+                "28", "ANDROID_VR", "1.61.48",
+                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                [
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.61.48",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32,
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "hl": "en",
+                    "gl": "US",
+                ]
+            ),
         ]
-        for client in clients {
+
+        // Prefer ANDROID_VR first for pure audio (fast M4A) and IOS first for video (HLS 1080p/4K).
+        let ordered = preferVideo ? clients : Array(clients.reversed())
+
+        for client in ordered {
             guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { continue }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = 12
+            req.httpShouldHandleCookies = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(client.ua, forHTTPHeaderField: "User-Agent")
-            if !cookieHeader.isEmpty { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
-            if let auth = sapisidAuth(origin: "https://www.youtube.com") {
-                req.setValue(auth, forHTTPHeaderField: "Authorization")
-            }
+            req.setValue(client.id, forHTTPHeaderField: "X-YouTube-Client-Name")
+            req.setValue(client.version, forHTTPHeaderField: "X-YouTube-Client-Version")
+
             let payload: [String: Any] = [
                 "videoId": videoId,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
-                "context": [
-                    "client": [
-                        "clientName": client.name,
-                        "clientVersion": client.version,
-                        "hl": "en",
-                        "gl": "US",
-                    ]
-                ],
+                "context": ["client": client.clientObj],
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
             guard let (data, resp) = try? await URLSession.shared.data(for: req),
