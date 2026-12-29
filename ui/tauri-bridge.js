@@ -405,6 +405,7 @@
       },
     }).catch((err) => ({ error: String(err) })),
     onTranscribeProgress: (cb) => { listen('transcribe:progress', (e) => cb(e.payload)); },
+    unloadTranscriber: () => invoke('transcribe_unload').catch(() => {}),
     setCapture: (active, target) => { invoke('boost_capture', { active: Boolean(active), target }).catch(() => {}); },
     onPcm: (cb) => { pcmListeners.add(cb); },
     ytmInit: () => invoke('ytm_init').catch((err) => ({ error: String(err) })),

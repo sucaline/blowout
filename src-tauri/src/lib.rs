@@ -323,6 +323,11 @@ async fn transcribe_audio(
 }
 
 #[tauri::command]
+fn transcribe_unload(state: State<'_, AppState>) {
+    state.transcriber.unload();
+}
+
+#[tauri::command]
 async fn transcribe_url(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -682,6 +687,7 @@ pub fn run() {
             lyrics_translate,
             transcribe_audio,
             transcribe_url,
+            transcribe_unload,
             player_adblock,
             take_opened,
             read_opened,

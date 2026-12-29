@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 // ---------- settings (kept in this window's storage) ----------
-const OPT_DEFAULTS = { adblock: true, autonow: true, lyrics: true, alwaysTranscribe: false, calm: false, snow: false, top: false, login: false, ytInApp: true, ytmInApp: false, ytmAck: false };
+const OPT_DEFAULTS = { adblock: true, autonow: true, lyrics: true, transcribeEnabled: true, alwaysTranscribe: false, calm: false, snow: false, top: false, login: false, ytInApp: true, ytmInApp: false, ytmAck: false };
 const opt = (name) => {
   const saved = localStorage.getItem('opt-' + name);
   return saved === null ? OPT_DEFAULTS[name] : saved === 'on';
@@ -653,7 +653,7 @@ async function loadLyrics() {
   const mine = track.key;
 
   // Option: skip online lookup and always transcribe locally
-  if (opt('alwaysTranscribe')) {
+  if (opt('transcribeEnabled') && opt('alwaysTranscribe')) {
     startTranscribe();
     return;
   }
@@ -666,7 +666,8 @@ async function loadLyrics() {
     if (cached.instrumental) return lyricsNote('Instrumental. Just vibes.', true);
     if (!cached.lines) {
       onlineLyrics = null;
-      startTranscribe();
+      if (opt('transcribeEnabled')) startTranscribe();
+      else lyricsNote('No lyrics found.', true);
       return;
     }
     onlineLyrics = { lines: cached.lines, timed: cached.timed };
@@ -698,7 +699,8 @@ async function loadLyrics() {
   if (!hit || (!hit.synced && !hit.plain)) {
     lyricsCache.set(mine, { lines: null });
     onlineLyrics = null;
-    startTranscribe();
+    if (opt('transcribeEnabled')) startTranscribe();
+    else lyricsNote('No lyrics found.', true);
     return;
   }
 
@@ -733,6 +735,7 @@ const ytCookies = () => localStorage.getItem('yt-cookies') || 'auto';
 function updateTranscribeBtn() {
   const btn = $('transcribe');
   if (!btn) return;
+  btn.hidden = !opt('transcribeEnabled');
   const activeState = transcribingFile || liveTranscribing || showingTranscript;
   btn.setAttribute('aria-pressed', String(activeState));
   if (transcribingFile) {
@@ -1032,6 +1035,10 @@ function startLiveCapture() {
 }
 
 function startTranscribe(fromUserClick = false) {
+  if (!opt('transcribeEnabled')) {
+    if (fromUserClick) showStatus('Local AI transcription is turned off in Settings.');
+    return;
+  }
   if (!track) return;
   if (transcribingFile) return;
   if (liveTranscribing) {
@@ -1525,7 +1532,25 @@ bindSwitch('set-snow', ...flip('snow', syncSnow));
 bindSwitch('set-calm', ...flip('calm', calmBody));
 bindSwitch('set-autonow', ...flip('autonow'));
 bindSwitch('set-lyrics', ...flip('lyrics', () => { if (track) loadLyrics(); }));
+const syncTranscribeEnabled = () => {
+  const on = opt('transcribeEnabled');
+  if ($('set-always-transcribe')) $('set-always-transcribe').setAttribute('aria-disabled', String(!on));
+  updateTranscribeBtn();
+  if (!on) {
+    transcribeGen++;
+    transcribingFile = false;
+    showingTranscript = false;
+    stopLiveTranscribe();
+    if (window.boost.unloadTranscriber) window.boost.unloadTranscriber();
+    if (track) loadLyrics();
+  } else if (track) {
+    loadLyrics();
+  }
+};
+bindSwitch('set-transcribe-enabled', ...flip('transcribeEnabled', syncTranscribeEnabled));
 bindSwitch('set-always-transcribe', ...flip('alwaysTranscribe', () => { if (track) loadLyrics(); }));
+if ($('set-always-transcribe')) $('set-always-transcribe').setAttribute('aria-disabled', String(!opt('transcribeEnabled')));
+updateTranscribeBtn();
 bindSwitch('set-top', ...flip('top', hostFlags));
 bindSwitch('set-login', ...flip('login', hostFlags));
 if (window.boost.isLinux) {

@@ -651,6 +651,19 @@ impl Transcriber {
         })
     }
 
+    /// Immediately cancel any pending idle-unload, drop the loaded Whisper model & GPU/CPU state,
+    /// and trim the process working set so RAM drops right away when the user disables transcription.
+    pub fn unload(&self) {
+        self.job_seq.fetch_add(1, Ordering::SeqCst);
+        let loaded = Arc::clone(&self.loaded);
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(mut guard) = loaded.lock() {
+                *guard = None;
+            }
+            trim_process_memory();
+        });
+    }
+
     /// Release Whisper's ~380 MB RAM + ~950 MB VRAM state after 30s of inactivity so BLOWOUT
     /// returns to minimal idle memory while keeping back-to-back song switches instant.
     fn schedule_idle_unload(&self, expected_seq: u64) {
