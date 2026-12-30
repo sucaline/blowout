@@ -809,8 +809,8 @@ struct SegmentCtx {
     total_sec: f64,
     backend: String,
     speech_dur: std::time::Duration,
+    locked_lang: Option<String>,
     last_norm: String,
-    repeat_count: usize,
 }
 
 extern "C" {
@@ -827,6 +827,97 @@ extern "C" {
         state: *mut whisper_rs::WhisperSysState,
         i_segment: std::ffi::c_int,
     ) -> i64;
+    fn whisper_full_get_segment_no_speech_prob_from_state(
+        state: *mut whisper_rs::WhisperSysState,
+        i_segment: std::ffi::c_int,
+    ) -> f32;
+}
+
+/// Detect the song's primary language once from the highest-energy 30s window (avoiding quiet
+/// instrumental intros) so Whisper never flip-flops between scripts mid-song.
+fn detect_song_language(state: &mut WhisperState, audio: &[f32], threads: usize) -> Option<String> {
+    const WIN: usize = 16_000 * 30;
+    if audio.len() < 16_000 * 3 {
+        return None;
+    }
+    let slice: &[f32] = if audio.len() <= WIN {
+        audio
+    } else {
+        // Sample candidate 30s windows across the song and pick the loudest (most likely vocals).
+        let max_start = audio.len() - WIN;
+        let candidates = [
+            max_start / 4,
+            max_start / 2,
+            (max_start * 3) / 4,
+            0,
+        ];
+        let mut best_start = 0usize;
+        let mut best_energy = -1.0f64;
+        for start in candidates {
+            let mut sum = 0.0f64;
+            // Subsample every 32nd sample for speed
+            let win = &audio[start..start + WIN];
+            for s in win.iter().step_by(32) {
+                let v = *s as f64;
+                sum += v * v;
+            }
+            if sum > best_energy {
+                best_energy = sum;
+                best_start = start;
+            }
+        }
+        &audio[best_start..best_start + WIN]
+    };
+
+    if state.pcm_to_mel(slice, threads).is_err() {
+        return None;
+    }
+    let (lang_id, probs) = state.lang_detect(0, threads).ok()?;
+    let conf = probs.get(lang_id as usize).copied().unwrap_or(0.0);
+    // Only lock if Whisper has meaningful confidence in the detected language
+    if conf < 0.25 {
+        return None;
+    }
+    whisper_rs::get_lang_str(lang_id).map(|s| s.to_string())
+}
+
+fn is_latin_language(code: &str) -> bool {
+    matches!(
+        code,
+        "en" | "es" | "fr" | "de" | "it" | "pt" | "nl" | "sv" | "no" | "da" | "fi" | "pl" | "cs" | "ro" | "tr" | "id" | "ms" | "tl" | "vi"
+    )
+}
+
+/// Drop obvious cross-script hallucinations (e.g. random Japanese/Korean tokens inside an English song).
+fn has_script_mismatch(text: &str, locked_lang: Option<&str>) -> bool {
+    let Some(lang) = locked_lang else {
+        return false;
+    };
+    if !is_latin_language(lang) {
+        return false;
+    }
+    let mut bad_script = 0usize;
+    let mut total_alpha = 0usize;
+    for c in text.chars() {
+        let u = c as u32;
+        if c.is_alphabetic() {
+            total_alpha += 1;
+            let is_foreign_script = matches!(
+                u,
+                0x3040..=0x30FF // Hiragana / Katakana
+                | 0x4E00..=0x9FFF // CJK Unified Ideographs
+                | 0xAC00..=0xD7AF // Hangul
+                | 0x0400..=0x04FF // Cyrillic
+                | 0x0600..=0x06FF // Arabic
+                | 0x0900..=0x097F // Devanagari
+                | 0x0E00..=0x0E7F // Thai
+            );
+            if is_foreign_script {
+                bad_script += 1;
+            }
+        }
+    }
+    total_alpha > 0 && bad_script * 2 >= total_alpha
 }
 
 unsafe extern "C" fn whisper_segment_cb(
@@ -842,20 +933,35 @@ unsafe extern "C" fn whisper_segment_cb(
     let n_segments = whisper_full_n_segments_from_state(state);
     let s0 = (n_segments - n_new).max(0);
     for i in s0..n_segments {
-        let ptr = whisper_full_get_segment_text_from_state(state, i);
-        if ptr.is_null() {
-            continue;
-        }
-        let raw = std::ffi::CStr::from_ptr(ptr).to_string_lossy();
-        let t0 = whisper_full_get_segment_t0_from_state(state, i);
+        let no_speech = whisper_full_get_segment_no_speech_prob_from_state(state, i);
         let t1 = whisper_full_get_segment_t1_from_state(state, i);
-        let text = clean_lyric_line(&raw);
         let done_sec = ((ctx.offset_sec + (t1 as f64 / 100.0) * ctx.speed_scale)
             .min(ctx.total_sec)
             * 10.0)
             .round()
             / 10.0;
-        if text.is_empty() || speech::is_phantom_transcript(&text, ctx.speech_dur) {
+        let ptr = whisper_full_get_segment_text_from_state(state, i);
+        if ptr.is_null() || no_speech > 0.65 {
+            let _ = ctx.app.emit_to(
+                "ui",
+                "transcribe:progress",
+                json!({
+                    "status": "chunk",
+                    "lines": [],
+                    "doneSec": done_sec,
+                    "totalSec": ctx.total_sec,
+                    "backend": ctx.backend
+                }),
+            );
+            continue;
+        }
+        let raw = std::ffi::CStr::from_ptr(ptr).to_string_lossy();
+        let t0 = whisper_full_get_segment_t0_from_state(state, i);
+        let text = clean_lyric_line(&raw);
+        if text.is_empty()
+            || speech::is_phantom_transcript(&text, ctx.speech_dur)
+            || has_script_mismatch(&text, ctx.locked_lang.as_deref())
+        {
             let _ = ctx.app.emit_to(
                 "ui",
                 "transcribe:progress",
@@ -871,14 +977,9 @@ unsafe extern "C" fn whisper_segment_cb(
         }
         let norm = text.to_lowercase();
         if norm == ctx.last_norm {
-            ctx.repeat_count += 1;
-            if ctx.repeat_count >= 2 {
-                continue;
-            }
-        } else {
-            ctx.last_norm = norm;
-            ctx.repeat_count = 0;
+            continue;
         }
+        ctx.last_norm = norm;
         let t = ((ctx.offset_sec + (t0 as f64 / 100.0) * ctx.speed_scale) * 100.0).round() / 100.0;
         let _ = ctx.app.emit_to(
             "ui",
@@ -920,10 +1021,18 @@ fn run_whisper_streaming(
         audio
     };
 
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8) as i32)
         .unwrap_or(4);
+
+    // If language is Auto, detect once from the loudest 30s window and lock it for the entire song
+    // so Whisper never switches between English/Japanese/Korean mid-track.
+    let locked_lang: Option<String> = match language {
+        Some(l) if !l.is_empty() => Some(l.to_string()),
+        _ => detect_song_language(&mut resident.state, decode_audio, threads as usize),
+    };
+
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_n_threads(threads);
     params.set_no_context(true);
     params.set_temperature(0.0);
@@ -935,14 +1044,14 @@ fn run_whisper_streaming(
     }
     params.set_suppress_blank(true);
     params.set_suppress_nst(true);
-    params.set_no_speech_thold(0.62);
+    params.set_no_speech_thold(0.58);
     params.set_entropy_thold(2.2);
     params.set_logprob_thold(-1.0);
     params.set_print_progress(false);
     params.set_print_special(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
-    params.set_language(language);
+    params.set_language(locked_lang.as_deref());
 
     let speech_dur = hooks
         .as_ref()
@@ -966,8 +1075,8 @@ fn run_whisper_streaming(
             total_sec: h.total_sec,
             backend: h.backend,
             speech_dur,
+            locked_lang: locked_lang.clone(),
             last_norm: String::new(),
-            repeat_count: 0,
         });
         unsafe {
             params.set_abort_callback(Some(whisper_abort_cb));
@@ -998,14 +1107,14 @@ fn run_whisper_streaming(
     let mut out = Vec::new();
     for seg in resident.state.as_iter() {
         // Drop instrumental-only hallucinated segments where Whisper itself has high no_speech_prob
-        if seg.no_speech_probability() > 0.72 {
+        if seg.no_speech_probability() > 0.65 {
             continue;
         }
         let Ok(raw) = seg.to_str_lossy() else {
             continue;
         };
         let text = clean_lyric_line(&raw);
-        if text.is_empty() {
+        if text.is_empty() || has_script_mismatch(&text, locked_lang.as_deref()) {
             continue;
         }
         let t = ((offset_sec + (seg.start_timestamp() as f64 / 100.0) * speed_scale) * 100.0)
@@ -1027,28 +1136,22 @@ fn clean_lyric_line(raw: &str) -> String {
     s.replace('♪', "").trim().to_string()
 }
 
-/// Remove phantom phrases, repetitive token loops, and >2 identical consecutive duplicate lines.
+/// Remove phantom phrases and consecutive duplicate lines.
 fn dedupe_and_filter(
     lines: Vec<TranscribeLine>,
     speech_dur: std::time::Duration,
 ) -> Vec<TranscribeLine> {
     let mut out: Vec<TranscribeLine> = Vec::with_capacity(lines.len());
     let mut last_norm = String::new();
-    let mut streak = 0usize;
     for line in lines {
         if speech::is_phantom_transcript(&line.text, speech_dur) {
             continue;
         }
         let norm = line.text.to_lowercase();
         if norm == last_norm {
-            streak += 1;
-            if streak >= 2 {
-                continue;
-            }
-        } else {
-            last_norm = norm;
-            streak = 0;
+            continue;
         }
+        last_norm = norm;
         out.push(line);
     }
     out
@@ -1057,6 +1160,16 @@ fn dedupe_and_filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_cross_script_hallucinations_only_for_latin_tracks() {
+        assert!(has_script_mismatch("ドアに降っていていて", Some("en")));
+        assert!(has_script_mismatch("하여튼,", Some("en")));
+        assert!(!has_script_mismatch("But if you were to let me know", Some("en")));
+        assert!(!has_script_mismatch("ドアに降っていていて", Some("ja")));
+        assert!(!has_script_mismatch("하여튼,", Some("ko")));
+        assert!(!has_script_mismatch("ドアに降っていていて", None));
+    }
 
     #[test]
     fn live_clide_cuda_whisper_smoke_test() {

@@ -161,70 +161,118 @@ pub async fn fetch_youtube_pcm16k(
         .filter(|p| p.is_file());
 
     let downloaded_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        let mut cmd = std::process::Command::new(&ytdlp);
-        cmd.env("PYTHONUTF8", "1");
-        cmd.args([
-            "--no-playlist",
-            "--no-warnings",
-            "--no-part",
-            "--print",
-            "after_move:filepath",
-            "-f",
-            "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio",
-        ]);
-        if let Some(ref browser) = cookies_browser {
-            cmd.args(["--cookies-from-browser", browser.as_str()]);
-        } else if let Some(ref path) = cookies_txt {
-            cmd.args(["--cookies", path.to_string_lossy().as_ref()]);
-        }
-        cmd.args(["-o", &template_str, &target_owned]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Failed running yt-dlp: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let lower = stderr.to_lowercase();
-            if lower.contains("sign in to confirm") || lower.contains("not a bot") {
-                return Err(
-                    "YouTube asked to sign in for full-song fetch (add cookies in Settings -> Lyrics)"
-                        .to_string(),
-                );
+        let run_ytdlp = |mode: &str, extra_args: &[&str]| -> Result<PathBuf, String> {
+            let mut cmd = std::process::Command::new(&ytdlp);
+            cmd.env("PYTHONUTF8", "1");
+            cmd.args([
+                "--no-playlist",
+                "--no-warnings",
+                "--no-part",
+                "--print",
+                "after_move:filepath",
+                "-f",
+                "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio",
+            ]);
+            cmd.args(extra_args);
+            match mode {
+                "browser" => {
+                    if let Some(ref browser) = cookies_browser {
+                        cmd.args(["--cookies-from-browser", browser.as_str()]);
+                    }
+                }
+                "file" => {
+                    if let Some(ref path) = cookies_txt {
+                        cmd.args(["--cookies", path.to_string_lossy().as_ref()]);
+                    }
+                }
+                _ => {}
             }
-            if lower.contains("could not copy") && lower.contains("cookie")
-                || lower.contains("dpapi")
-                || lower.contains("app-bound")
+            cmd.args(["-o", &template_str, &target_owned]);
+            #[cfg(target_os = "windows")]
             {
-                return Err(
-                    "Browser locked its cookies while open — export cookies.txt into BLOWOUT's cookies folder in Settings -> Lyrics"
-                        .to_string(),
-                );
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            let msg = stderr
+
+            let output = cmd
+                .output()
+                .map_err(|e| format!("Failed running yt-dlp: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(stderr.to_string());
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let path_line = stdout
                 .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
-                .unwrap_or("yt-dlp failed to fetch audio");
-            return Err(format!("YouTube fetch failed: {msg}"));
+                .ok_or_else(|| "yt-dlp did not report an output file".to_string())?
+                .trim();
+            let path = PathBuf::from(path_line);
+            if !path.is_file() {
+                return Err(format!("Downloaded audio file missing: {}", path.display()));
+            }
+            Ok(path)
+        };
+
+        // Build ordered attempts so Chromium cookie locks / App-Bound v20 DPAPI errors never kill
+        // full-song transcription: try user's cookie source first, then cookies.txt, then cookieless
+        // android_vr/ios clients, then default cookieless.
+        let mut attempts: Vec<(&str, &[&str])> = Vec::new();
+        if cookies_browser.is_some() {
+            attempts.push(("browser", &[]));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let path_line = stdout
+        if cookies_txt.is_some() {
+            attempts.push(("file", &[]));
+        }
+        attempts.push(("none", &["--extractor-args", "youtube:player_client=android_vr,ios"]));
+        attempts.push(("none", &[]));
+
+        let mut last_err = String::new();
+        let mut saw_cookie_lock = false;
+        for (mode, extra) in attempts {
+            match run_ytdlp(mode, extra) {
+                Ok(path) => return Ok(path),
+                Err(stderr) => {
+                    let lower = stderr.to_lowercase();
+                    if (lower.contains("could not copy") && lower.contains("cookie"))
+                        || lower.contains("dpapi")
+                        || lower.contains("app-bound")
+                        || lower.contains("failed to decrypt")
+                    {
+                        saw_cookie_lock = true;
+                    }
+                    last_err = stderr;
+                }
+            }
+        }
+
+        let lower = last_err.to_lowercase();
+        if lower.contains("sign in to confirm") || lower.contains("not a bot") {
+            if saw_cookie_lock {
+                return Err(
+                    "Browser blocked cookie access (Chromium lock / App-Bound encryption) and YouTube asked to sign in — export cookies.txt into BLOWOUT's cookies folder in Settings -> Lyrics"
+                        .to_string(),
+                );
+            }
+            return Err(
+                "YouTube asked to sign in for full-song fetch (add cookies.txt in Settings -> Lyrics)"
+                    .to_string(),
+            );
+        }
+        if saw_cookie_lock {
+            return Err(
+                "Browser blocked cookie access (Chromium lock / App-Bound encryption) — switch Browser Cookies to None or export cookies.txt in Settings -> Lyrics"
+                    .to_string(),
+            );
+        }
+        let msg = last_err
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .ok_or_else(|| "yt-dlp did not report an output file".to_string())?
-            .trim();
-        let path = PathBuf::from(path_line);
-        if !path.is_file() {
-            return Err(format!("Downloaded audio file missing: {}", path.display()));
-        }
-        Ok(path)
+            .unwrap_or("yt-dlp failed to fetch audio");
+        Err(format!("YouTube fetch failed: {msg}"))
     })
     .await
     .map_err(|e| format!("Fetch task failed: {e}"))??;
