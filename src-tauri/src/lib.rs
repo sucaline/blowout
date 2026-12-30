@@ -70,6 +70,7 @@ struct AppState {
     discord: Arc<DiscordRpc>,
     transcriber: Arc<Transcriber>,
     player_lock: tokio::sync::Mutex<()>,
+    last_player_bounds: Mutex<Option<Bounds>>,
     adblock: AtomicBool,
     opened: Mutex<Option<Opened>>,
 }
@@ -136,12 +137,13 @@ async fn player_adblock(
     };
     let url = wv.url().map_err(|e| e.to_string())?;
     wv.close().map_err(|e| e.to_string())?;
+    *state.last_player_bounds.lock().unwrap_or_else(|e| e.into_inner()) = None;
     #[cfg(target_os = "linux")]
     state.hub.detach_player().await;
     Ok(Some(url.to_string()))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 struct Bounds {
     x: f64,
     y: f64,
@@ -249,26 +251,34 @@ fn resolve_extension_dir(app: &tauri::AppHandle) -> PathBuf {
 }
 
 #[tauri::command]
-fn app_settings(app: tauri::AppHandle, settings: HostFlags) -> Result<(), String> {
+async fn app_settings(app: tauri::AppHandle, settings: HostFlags) -> Result<(), String> {
     if let Some(win) = app.get_window("main") {
         let _ = win.set_always_on_top(settings.always_on_top);
     }
     #[cfg(target_os = "windows")]
     {
         if !cfg!(debug_assertions) {
-            if let Ok(exe) = std::env::current_exe() {
-                let exe_str = exe.to_string_lossy().to_string();
-                let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-                if settings.open_at_login {
-                    let _ = std::process::Command::new("reg")
-                        .args(["add", key, "/v", "BLOWOUT", "/t", "REG_SZ", "/d", &format!("\"{exe_str}\""), "/f"])
-                        .output();
-                } else {
-                    let _ = std::process::Command::new("reg")
-                        .args(["delete", key, "/v", "BLOWOUT", "/f"])
-                        .output();
+            let open_at_login = settings.open_at_login;
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                if let Ok(exe) = std::env::current_exe() {
+                    let exe_str = exe.to_string_lossy().to_string();
+                    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+                    if open_at_login {
+                        let _ = std::process::Command::new("reg")
+                            .args(["add", key, "/v", "BLOWOUT", "/t", "REG_SZ", "/d", &format!("\"{exe_str}\""), "/f"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                    } else {
+                        let _ = std::process::Command::new("reg")
+                            .args(["delete", key, "/v", "BLOWOUT", "/f"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                    }
                 }
-            }
+            })
+            .await;
         }
     }
     #[cfg(target_os = "linux")]
@@ -283,19 +293,19 @@ fn app_settings(app: tauri::AppHandle, settings: HostFlags) -> Result<(), String
 }
 
 #[tauri::command]
-fn discord_config(state: State<'_, AppState>, config: DiscordConfig) -> Result<(), String> {
+async fn discord_config(state: State<'_, AppState>, config: DiscordConfig) -> Result<(), String> {
     state.discord.configure(config);
     Ok(())
 }
 
 #[tauri::command]
-fn discord_presence(state: State<'_, AppState>, presence: Option<Presence>) -> Result<(), String> {
+async fn discord_presence(state: State<'_, AppState>, presence: Option<Presence>) -> Result<(), String> {
     state.discord.update(presence);
     Ok(())
 }
 
 #[tauri::command]
-fn discord_state(state: State<'_, AppState>) -> Result<String, String> {
+async fn discord_state(state: State<'_, AppState>) -> Result<String, String> {
     Ok(state.discord.state())
 }
 
@@ -376,7 +386,7 @@ async fn open_or_navigate_player(
 
     if let Some(wv) = app.get_webview("player") {
         wv.navigate(parsed).map_err(|e| format!("Failed navigating embedded browser: {e}"))?;
-        apply_player_bounds(&wv, &bounds);
+        apply_player_bounds(&state.last_player_bounds, &wv, &bounds);
         return Ok(());
     }
 
@@ -417,7 +427,7 @@ async fn open_or_navigate_player(
         wv.navigate(parsed).map_err(|e| format!("Failed navigating embedded browser: {e}"))?;
     }
 
-    apply_player_bounds(&wv, &bounds);
+    apply_player_bounds(&state.last_player_bounds, &wv, &bounds);
     Ok(())
 }
 
@@ -432,9 +442,9 @@ async fn web_open(
 }
 
 #[tauri::command]
-fn web_bounds(app: tauri::AppHandle, bounds: Bounds) -> Result<(), String> {
+fn web_bounds(app: tauri::AppHandle, state: State<'_, AppState>, bounds: Bounds) -> Result<(), String> {
     if let Some(wv) = app.get_webview("player") {
-        apply_player_bounds(&wv, &bounds);
+        apply_player_bounds(&state.last_player_bounds, &wv, &bounds);
     }
     Ok(())
 }
@@ -458,7 +468,7 @@ async fn ytm_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(
     };
     if let Some(wv) = app.get_webview("player") {
         let _guard = state.player_lock.lock().await;
-        apply_player_bounds(&wv, &hidden_bounds);
+        apply_player_bounds(&state.last_player_bounds, &wv, &hidden_bounds);
         let _ = wv.eval("if (location.host !== 'music.youtube.com') location.href = 'https://music.youtube.com/';");
         return Ok(());
     }
@@ -535,7 +545,7 @@ async fn yt_init(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()
     };
     if let Some(wv) = app.get_webview("player") {
         let _guard = state.player_lock.lock().await;
-        apply_player_bounds(&wv, &hidden_bounds);
+        apply_player_bounds(&state.last_player_bounds, &wv, &hidden_bounds);
         let _ = wv.eval("if (location.host !== 'www.youtube.com') location.href = 'https://www.youtube.com/';");
         return Ok(());
     }
@@ -563,18 +573,46 @@ async fn yt_rpc(
     Ok(innertube::parse_rpc_response(&action, raw, &body))
 }
 
-fn apply_player_bounds(wv: &tauri::Webview, bounds: &Bounds) {
-    if bounds.visible && bounds.width > 10.0 && bounds.height > 10.0 {
-        let _ = wv.set_position(LogicalPosition::new(bounds.x, bounds.y));
-        let _ = wv.set_size(LogicalSize::new(bounds.width, bounds.height));
-        let _ = wv.show();
-        let _ = wv.set_focus();
+fn apply_player_bounds(cache: &Mutex<Option<Bounds>>, wv: &tauri::Webview, bounds: &Bounds) {
+    let normalized = if bounds.visible && bounds.width > 10.0 && bounds.height > 10.0 {
+        Bounds {
+            x: bounds.x.round(),
+            y: bounds.y.round(),
+            width: bounds.width.round(),
+            height: bounds.height.round(),
+            visible: true,
+        }
     } else {
-        // Keep the child WebView2 parked off-screen instead of SetIsVisible(false) so YouTube
-        // Music and Web Audio never suspend playback when running as a background audio engine.
-        let _ = wv.set_position(LogicalPosition::new(-4000.0, -4000.0));
-        let _ = wv.set_size(LogicalSize::new(480.0, 320.0));
-        let _ = wv.show();
+        Bounds {
+            x: -4000.0,
+            y: -4000.0,
+            width: 480.0,
+            height: 320.0,
+            visible: false,
+        }
+    };
+
+    let (changed, became_visible) = {
+        let mut last = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&normalized) {
+            (false, false)
+        } else {
+            let was_vis = last.as_ref().map(|b| b.visible).unwrap_or(false);
+            *last = Some(normalized.clone());
+            (true, normalized.visible && !was_vis)
+        }
+    };
+    if !changed {
+        return;
+    }
+
+    // Keep the child WebView2 parked off-screen instead of SetIsVisible(false) so YouTube
+    // Music and Web Audio never suspend playback when running as a background audio engine.
+    let _ = wv.set_position(LogicalPosition::new(normalized.x, normalized.y));
+    let _ = wv.set_size(LogicalSize::new(normalized.width, normalized.height));
+    let _ = wv.show();
+    if became_visible {
+        let _ = wv.set_focus();
     }
 }
 
@@ -625,6 +663,7 @@ pub fn run() {
                 discord,
                 transcriber,
                 player_lock: tokio::sync::Mutex::new(()),
+                last_player_bounds: Mutex::new(None),
                 adblock: AtomicBool::new(true),
                 opened: Mutex::new(Opened::from_args(
                     &std::env::args().collect::<Vec<_>>(),

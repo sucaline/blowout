@@ -1,10 +1,14 @@
 // Discord Rich Presence over the local discord-ipc named pipe (Windows) or Unix socket (Linux),
 // with zero external crates.
+//
+// All blocking pipe I/O runs exclusively on a single dedicated background thread that owns the
+// Pipe handle directly. The shared Mutex only protects tiny in-memory state (config, presence,
+// status string) and is NEVER held across any I/O, so Tauri UI/command threads can never stall.
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(not(unix))]
@@ -34,191 +38,233 @@ pub struct Presence {
     pub duration: f64,
 }
 
-struct Inner {
+struct Shared {
     config: DiscordConfig,
     presence: Option<Presence>,
     state: String,
-    pipe: Option<Pipe>,
-    nonce: u64,
+    need_reconnect: bool,
+    need_push: bool,
 }
 
 pub struct DiscordRpc {
-    inner: Arc<Mutex<Inner>>,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
     app: AppHandle,
 }
 
 impl DiscordRpc {
     pub fn new(app: AppHandle) -> Arc<Self> {
         let rpc = Arc::new(Self {
-            inner: Arc::new(Mutex::new(Inner {
-                config: DiscordConfig::default(),
-                presence: None,
-                state: "off".to_string(),
-                pipe: None,
-                nonce: 0,
-            })),
+            shared: Arc::new((
+                Mutex::new(Shared {
+                    config: DiscordConfig::default(),
+                    presence: None,
+                    state: "off".to_string(),
+                    need_reconnect: false,
+                    need_push: false,
+                }),
+                Condvar::new(),
+            )),
             app,
         });
 
-        // Periodic reconnect loop when Discord isn't running yet
-        let bg = rpc.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
-            loop {
-                interval.tick().await;
-                let need = {
-                    let g = bg.inner.lock().unwrap();
-                    g.config.enabled && g.state == "no-discord"
-                };
-                if need {
-                    let r = bg.clone();
-                    let _ = tokio::task::spawn_blocking(move || r.connect_sync()).await;
-                }
-            }
-        });
+        let worker = rpc.clone();
+        let _ = std::thread::Builder::new()
+            .name("discord-rpc".to_string())
+            .spawn(move || worker.worker_loop());
 
         rpc
     }
 
     pub fn state(&self) -> String {
-        self.inner.lock().unwrap().state.clone()
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).state.clone()
     }
 
     fn set_state(&self, next: &str) {
-        {
-            let mut g = self.inner.lock().unwrap();
+        let changed = {
+            let (lock, _) = &*self.shared;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             if g.state == next {
-                return;
+                false
+            } else {
+                g.state = next.to_string();
+                true
             }
-            g.state = next.to_string();
+        };
+        if changed {
+            let _ = self.app.emit("discord:state", next);
         }
-        let _ = self.app.emit("discord:state", next);
     }
 
     pub fn configure(self: &Arc<Self>, next: DiscordConfig) {
-        let changed = {
-            let mut g = self.inner.lock().unwrap();
-            let id = next.client_id.trim().to_string();
-            let c = g.config.enabled != next.enabled || g.config.client_id != id;
-            g.config = DiscordConfig { enabled: next.enabled, client_id: id };
-            c
-        };
-        if changed {
-            let r = self.clone();
-            tauri::async_runtime::spawn_blocking(move || r.connect_sync());
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let id = next.client_id.trim().to_string();
+        if g.config.enabled != next.enabled || g.config.client_id != id {
+            g.config = DiscordConfig {
+                enabled: next.enabled,
+                client_id: id,
+            };
+            g.need_reconnect = true;
+            cvar.notify_one();
         }
     }
 
     pub fn update(self: &Arc<Self>, next: Option<Presence>) {
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.presence = next;
-        }
-        let r = self.clone();
-        tauri::async_runtime::spawn_blocking(move || r.push_sync());
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.presence = next;
+        g.need_push = true;
+        cvar.notify_one();
     }
 
-    fn connect_sync(&self) {
-        let (enabled, client_id) = {
-            let mut g = self.inner.lock().unwrap();
-            g.pipe = None;
-            (g.config.enabled, g.config.client_id.clone())
-        };
-        if !enabled {
-            self.set_state("off");
-            return;
-        }
-        let valid_id = (15..=25).contains(&client_id.len()) && client_id.chars().all(|c| c.is_ascii_digit());
-        if !valid_id {
-            self.set_state("bad-id");
-            return;
-        }
-        self.set_state("connecting");
+    fn worker_loop(&self) {
+        let mut pipe: Option<Pipe> = None;
+        let mut nonce: u64 = 0;
+        let mut last_reconnect_attempt = Instant::now() - Duration::from_secs(60);
 
-        let mut connected: Option<Pipe> = None;
-        for path in pipe_paths() {
-            if let Ok(mut f) = open_pipe(&path) {
-                let hs = json!({ "v": 1, "client_id": client_id }).to_string();
-                if write_frame(&mut f, 0, &hs).is_ok() && read_frame(&mut f).is_ok() {
-                    connected = Some(f);
-                    break;
+        loop {
+            let (do_reconnect, do_push, config, presence) = {
+                let (lock, cvar) = &*self.shared;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let wait_dur = if g.config.enabled && pipe.is_none() && g.state == "no-discord" {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(60)
+                };
+                if !g.need_reconnect && !g.need_push {
+                    let (guard, _) = cvar
+                        .wait_timeout(g, wait_dur)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = guard;
+                }
+
+                let mut reconnect = std::mem::take(&mut g.need_reconnect);
+                let push = std::mem::take(&mut g.need_push);
+                if !reconnect
+                    && g.config.enabled
+                    && pipe.is_none()
+                    && g.state == "no-discord"
+                    && last_reconnect_attempt.elapsed() >= Duration::from_secs(15)
+                {
+                    reconnect = true;
+                }
+                (reconnect, push, g.config.clone(), g.presence.clone())
+            };
+
+            if do_reconnect {
+                pipe = None;
+                last_reconnect_attempt = Instant::now();
+                if !config.enabled {
+                    self.set_state("off");
+                    continue;
+                }
+                let valid_id = (15..=25).contains(&config.client_id.len())
+                    && config.client_id.chars().all(|c| c.is_ascii_digit());
+                if !valid_id {
+                    self.set_state("bad-id");
+                    continue;
+                }
+                self.set_state("connecting");
+
+                let mut connected: Option<Pipe> = None;
+                for path in pipe_paths() {
+                    if let Ok(mut f) = open_pipe(&path) {
+                        let hs = json!({ "v": 1, "client_id": config.client_id }).to_string();
+                        if write_frame(&mut f, 0, &hs).is_ok()
+                            && read_frame_with_timeout(&mut f, Duration::from_secs(2)).is_ok()
+                        {
+                            connected = Some(f);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(f) = connected {
+                    pipe = Some(f);
+                    self.set_state("on");
+                    // Re-read the freshest presence after handshake
+                    let latest = {
+                        let (lock, _) = &*self.shared;
+                        lock.lock().unwrap_or_else(|e| e.into_inner()).presence.clone()
+                    };
+                    if let Some(p) = pipe.as_mut() {
+                        nonce += 1;
+                        if push_payload(p, nonce, latest.as_ref()).is_err() {
+                            pipe = None;
+                            self.set_state("no-discord");
+                        }
+                    }
+                } else {
+                    self.set_state("no-discord");
+                }
+                continue;
+            }
+
+            if do_push {
+                if let Some(p) = pipe.as_mut() {
+                    nonce += 1;
+                    if push_payload(p, nonce, presence.as_ref()).is_err() {
+                        pipe = None;
+                        self.set_state("no-discord");
+                    }
                 }
             }
         }
-
-        if let Some(f) = connected {
-            self.inner.lock().unwrap().pipe = Some(f);
-            self.set_state("on");
-            self.push_sync();
-        } else {
-            self.set_state("no-discord");
-        }
     }
+}
 
-    fn push_sync(&self) {
-        let mut g = self.inner.lock().unwrap();
-        if g.pipe.is_none() || g.state != "on" {
-            return;
-        }
-        g.nonce += 1;
-        let nonce = g.nonce.to_string();
-        let pid = std::process::id();
+fn push_payload(pipe: &mut Pipe, nonce: u64, presence: Option<&Presence>) -> std::io::Result<()> {
+    let pid = std::process::id();
+    let activity = match presence {
+        Some(p) if !p.title.is_empty() => {
+            let details: String = p.title.chars().take(120).collect();
+            let base_state = if p.artist.is_empty() {
+                "BLOWOUT".to_string()
+            } else {
+                format!("by {}", p.artist)
+            };
+            let state: String = if p.paused {
+                format!("{base_state} (paused)").chars().take(128).collect()
+            } else {
+                base_state.chars().take(120).collect()
+            };
 
-        let activity = match &g.presence {
-            Some(p) if !p.title.is_empty() => {
-                let details: String = p.title.chars().take(120).collect();
-                let base_state = if p.artist.is_empty() {
-                    "BLOWOUT".to_string()
-                } else {
-                    format!("by {}", p.artist)
-                };
-                let state: String = if p.paused {
-                    format!("{base_state} (paused)").chars().take(128).collect()
-                } else {
-                    base_state.chars().take(120).collect()
-                };
-
-                let mut act = json!({
-                    "type": 2,
-                    "details": details,
-                    "state": state,
-                    "instance": false
+            let mut act = json!({
+                "type": 2,
+                "details": details,
+                "state": state,
+                "instance": false
+            });
+            if p.art.starts_with("https://") && p.art.len() < 256 {
+                act["assets"] = json!({
+                    "large_image": p.art,
+                    "large_text": "BLOWOUT: bass boosted and loud"
                 });
-                if p.art.starts_with("https://") && p.art.len() < 256 {
-                    act["assets"] = json!({
-                        "large_image": p.art,
-                        "large_text": "BLOWOUT: bass boosted and loud"
-                    });
-                }
-                if !p.paused && p.duration > 0.0 {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as f64)
-                        .unwrap_or(0.0);
-                    let start = (now_ms - p.position * 1000.0).round() as i64;
-                    let end = (start as f64 + p.duration * 1000.0).round() as i64;
-                    act["timestamps"] = json!({ "start": start, "end": end });
-                }
-                act
             }
-            _ => serde_json::Value::Null,
-        };
-
-        let payload = json!({
-            "cmd": "SET_ACTIVITY",
-            "args": { "pid": pid, "activity": activity },
-            "nonce": nonce
-        })
-        .to_string();
-
-        if let Some(pipe) = g.pipe.as_mut() {
-            if drain_replies(pipe).and_then(|_| write_frame(pipe, 1, &payload)).is_err() {
-                g.pipe = None;
-                drop(g);
-                self.set_state("no-discord");
+            if !p.paused && p.duration > 0.0 {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as f64)
+                    .unwrap_or(0.0);
+                let start = (now_ms - p.position * 1000.0).round() as i64;
+                let end = (start as f64 + p.duration * 1000.0).round() as i64;
+                act["timestamps"] = json!({ "start": start, "end": end });
             }
+            act
         }
-    }
+        _ => serde_json::Value::Null,
+    };
+
+    let payload = json!({
+        "cmd": "SET_ACTIVITY",
+        "args": { "pid": pid, "activity": activity },
+        "nonce": nonce.to_string()
+    })
+    .to_string();
+
+    drain_replies(pipe)?;
+    write_frame(pipe, 1, &payload)
 }
 
 #[cfg(not(unix))]
@@ -257,13 +303,65 @@ fn open_pipe(path: &std::path::Path) -> std::io::Result<Pipe> {
 #[cfg(unix)]
 fn open_pipe(path: &std::path::Path) -> std::io::Result<Pipe> {
     let sock = Pipe::connect(path)?;
-    let limit = Some(std::time::Duration::from_secs(5));
+    let limit = Some(Duration::from_secs(5));
     sock.set_read_timeout(limit)?;
     sock.set_write_timeout(limit)?;
     Ok(sock)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn peek_available(pipe: &Pipe) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(
+            hNamedPipe: *mut std::ffi::c_void,
+            lpBuffer: *mut u8,
+            nBufferSize: u32,
+            lpBytesRead: *mut u32,
+            lpTotalBytesAvail: *mut u32,
+            lpBytesLeftThisMessage: *mut u32,
+        ) -> i32;
+    }
+
+    let mut avail: u32 = 0;
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(avail)
+    }
+}
+
+/// Discord answers every SET_ACTIVITY frame. On Windows, unread replies eventually fill the
+/// named pipe buffer and make WriteFile block forever. Drain any queued bytes via PeekNamedPipe.
+#[cfg(windows)]
+fn drain_replies(pipe: &mut Pipe) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    loop {
+        let avail = peek_available(pipe)?;
+        if avail == 0 {
+            return Ok(());
+        }
+        let to_read = (avail as usize).min(buf.len());
+        let n = pipe.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn drain_replies(_pipe: &mut Pipe) -> std::io::Result<()> {
     Ok(())
 }
@@ -300,9 +398,32 @@ fn read_frame(f: &mut Pipe) -> std::io::Result<String> {
     f.read_exact(&mut header)?;
     let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
     if len > 1_048_576 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
     }
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(windows)]
+fn read_frame_with_timeout(f: &mut Pipe, timeout: Duration) -> std::io::Result<String> {
+    let start = Instant::now();
+    while peek_available(f)? < 8 {
+        if start.elapsed() >= timeout {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "discord handshake timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    read_frame(f)
+}
+
+#[cfg(not(windows))]
+fn read_frame_with_timeout(f: &mut Pipe, _timeout: Duration) -> std::io::Result<String> {
+    read_frame(f)
 }

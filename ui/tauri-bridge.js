@@ -288,15 +288,27 @@
   }
 
   let boundsTimer = 0;
+  let boundsRaf = 0;
+  let lastBoundsKey = '';
+  function pushBounds() {
+    const b = getStageBounds();
+    const key = b.visible ? `1:${b.x},${b.y},${b.width},${b.height}` : '0';
+    if (key === lastBoundsKey) return;
+    lastBoundsKey = key;
+    invoke('web_bounds', { bounds: b }).catch(() => {});
+  }
   function syncBounds(immediate = false) {
     clearTimeout(boundsTimer);
     if (immediate) {
-      invoke('web_bounds', { bounds: getStageBounds() }).catch(() => {});
+      if (!boundsRaf) {
+        boundsRaf = requestAnimationFrame(() => {
+          boundsRaf = 0;
+          pushBounds();
+        });
+      }
       return;
     }
-    boundsTimer = setTimeout(() => {
-      invoke('web_bounds', { bounds: getStageBounds() }).catch(() => {});
-    }, 16);
+    boundsTimer = setTimeout(pushBounds, 16);
   }
 
   function setupViewProxy() {

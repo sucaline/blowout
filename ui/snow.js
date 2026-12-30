@@ -719,11 +719,24 @@
       }
     }
 
+    let scrollScanRaf = 0;
+    let lastScrollScan = 0;
+    function scheduleScrollScan() {
+      if (!enabled || paused || scrollScanRaf) return;
+      scrollScanRaf = requestAnimationFrame(() => {
+        scrollScanRaf = 0;
+        const now = performance.now();
+        if (now - lastScrollScan < 80) return;
+        lastScrollScan = now;
+        if (enabled && !paused) scanSurfaces(true);
+      });
+    }
+
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
     window.addEventListener('blur', onPointerLeave, { passive: true });
     window.addEventListener('resize', () => { if (enabled) resize(); }, { passive: true });
-    window.addEventListener('scroll', () => { if (enabled && !paused) scanSurfaces(true); }, { passive: true, capture: true });
+    window.addEventListener('scroll', scheduleScrollScan, { passive: true, capture: true });
     document.addEventListener('visibilitychange', syncLoop);
 
     return {
