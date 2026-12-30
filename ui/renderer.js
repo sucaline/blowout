@@ -1622,6 +1622,18 @@ if ($('open-cookies-folder')) {
     if (window.boost.showCookiesFolder) window.boost.showCookiesFolder();
   });
 }
+if ($('clear-lyrics-cache')) {
+  $('clear-lyrics-cache').addEventListener('click', async () => {
+    lyricsCache.clear();
+    transcriptCache.clear();
+    onlineLyrics = null;
+    showingTranscript = false;
+    lyrics = null;
+    if (window.boost.clearLyricsCache) await window.boost.clearLyricsCache();
+    showStatus('Cleared cached lyrics, transcripts, and translations.');
+    if (track) loadLyrics();
+  });
+}
 
 function toggleSettings() {
   if (stage.dataset.view === 'settings') return setView(viewBefore, true);

@@ -324,6 +324,12 @@ async fn lyrics_translate(
 }
 
 #[tauri::command]
+async fn lyrics_clear(state: State<'_, AppState>) -> Result<(), String> {
+    state.lyrics.clear_cache().await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn transcribe_audio(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -724,6 +730,7 @@ pub fn run() {
             discord_state,
             lyrics_get,
             lyrics_translate,
+            lyrics_clear,
             transcribe_audio,
             transcribe_url,
             transcribe_unload,

@@ -393,6 +393,7 @@
     onTrack: (cb) => { trackListeners.add(cb); },
     lyrics: (track) => invoke('lyrics_get', { track }).catch(() => null),
     translate: (lines, lang) => invoke('lyrics_translate', { lines, lang }).catch(() => null),
+    clearLyricsCache: () => invoke('lyrics_clear').catch(() => {}),
     transcribe: (payload) => invoke('transcribe_audio', {
       payload: {
         pcm: bytesToBase64(payload.pcm),

@@ -87,6 +87,12 @@ impl LyricsService {
         res.json::<Value>().await.ok()
     }
 
+    pub async fn clear_cache(&self) {
+        self.found.write().await.clear();
+        self.translations.write().await.clear();
+        let _ = std::fs::remove_file(&self.cache_path);
+    }
+
     pub async fn get_lyrics(&self, q: TrackQuery) -> Option<LyricsResult> {
         let key = format!("{}|{}|{}|{}", q.title, q.artist, q.duration.round() as i64, q.strict);
         if let Some(hit) = self.found.read().await.get(&key) {
