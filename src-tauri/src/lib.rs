@@ -37,6 +37,12 @@ const SHARED_BROWSER_ARGS: &str = "\
 --disable-background-timer-throttling \
 --disable-renderer-backgrounding \
 --disable-backgrounding-occluded-windows \
+--in-process-gpu \
+--enable-low-end-device-mode \
+--num-raster-threads=1 \
+--disable-gpu-memory-buffer-video-frames \
+--disable-gpu-shader-disk-cache \
+--disable-zero-copy \
 --disable-extensions \
 --disable-component-update \
 --disable-background-networking \
@@ -44,10 +50,12 @@ const SHARED_BROWSER_ARGS: &str = "\
 --disable-translate \
 --disable-domain-reliability \
 --disable-breakpad \
+--disable-crash-reporter \
+--enable-aggressive-domstorage-flushing \
 --renderer-process-limit=1 \
---disk-cache-size=10485760 \
---media-cache-size=10485760 \
---js-flags=--max-old-space-size=192 \
+--disk-cache-size=8388608 \
+--media-cache-size=8388608 \
+--js-flags=--max-old-space-size=128,--optimize-for-size \
 --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,BackForwardCache";
 
 /// guest.js with this launch's token and, on Linux, the WebKitGTK audio fixes filled in.
