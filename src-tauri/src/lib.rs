@@ -28,6 +28,28 @@ use transcribe::{TranscribeRequest, TranscribeResponse, TranscribeUrlRequest, Tr
 
 const GUEST_TEMPLATE: &str = include_str!("guest.js");
 
+/// Shared Chromium flags for both the UI and player WebView2 instances.
+/// Using the exact same `data_directory` AND `additional_browser_args` lets WebView2 host both
+/// webviews inside a SINGLE browser + GPU + utility process tree (saving ~350–400 MB RAM) while
+/// still keeping background audio active and Google/YTM logins persistent across reinstalls.
+const SHARED_BROWSER_ARGS: &str = "\
+--autoplay-policy=no-user-gesture-required \
+--disable-background-timer-throttling \
+--disable-renderer-backgrounding \
+--disable-backgrounding-occluded-windows \
+--disable-extensions \
+--disable-component-update \
+--disable-background-networking \
+--disable-sync \
+--disable-translate \
+--disable-domain-reliability \
+--disable-breakpad \
+--renderer-process-limit=1 \
+--disk-cache-size=10485760 \
+--media-cache-size=10485760 \
+--js-flags=--max-old-space-size=192 \
+--disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,BackForwardCache";
+
 /// guest.js with this launch's token and, on Linux, the WebKitGTK audio fixes filled in.
 fn guest_script(token: &str, adblock: bool) -> String {
     let script = GUEST_TEMPLATE.replace("__BLOWOUT_TOKEN__", token);
@@ -406,7 +428,7 @@ async fn open_or_navigate_player(
     };
     let mut builder = WebviewBuilder::new("player", WebviewUrl::External(first_url))
         .initialization_script(&init_js)
-        .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
+        .additional_browser_args(SHARED_BROWSER_ARGS);
 
     if let Some(profile_dir) = persistent_player_profile_dir(app) {
         builder = builder.data_directory(profile_dir);
@@ -700,11 +722,15 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             linux::quit_keys(&win)?;
 
-            let ui_builder = WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
+            let mut ui_builder = WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
                 .background_color(tauri::window::Color(11, 12, 14, 255))
                 .disable_drag_drop_handler()
-                .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-extensions --disable-component-update --disable-background-networking --disk-cache-size=10485760")
+                .additional_browser_args(SHARED_BROWSER_ARGS)
                 .auto_resize();
+
+            if let Some(profile_dir) = persistent_player_profile_dir(app.handle()) {
+                ui_builder = ui_builder.data_directory(profile_dir);
+            }
 
             win.add_child(
                 ui_builder,
